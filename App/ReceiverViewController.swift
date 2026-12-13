@@ -2867,7 +2867,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         orientationControl.isEnabled = value
         resolutionControl.isEnabled = value
         aspectRatioControl.isEnabled = value
-        frameRateSlider.isEnabled = value
+        // 帧率滑杆运行中也可调，下次协商生效
+        frameRateSlider.isEnabled = true
         codecControl.isEnabled = value
         [sizeModeControl, iconSizeControl, performanceControl].forEach { $0.isEnabled = value }
         [autoRestartSwitch, showTouchesSwitch, carButtonSwitch].forEach { $0.isEnabled = value }
