@@ -4,7 +4,7 @@ import AppIntents
 
 @available(iOS 16.0, *)
 struct OpenCarWithinIntent: AppIntent {
-    static let title: LocalizedStringResource = "打开 CarWithin"
+    static let title: LocalizedStringResource = "打开 DuylCarPlay"
     static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {
@@ -15,7 +15,7 @@ struct OpenCarWithinIntent: AppIntent {
 
 @available(iOS 16.0, *)
 struct StartLocalCarPlayIntent: AppIntent {
-    static let title: LocalizedStringResource = "启动本机 CarPlay"
+    static let title: LocalizedStringResource = "启动 DuylCarPlay"
     static let openAppWhenRun = true
 
     @MainActor
@@ -27,7 +27,7 @@ struct StartLocalCarPlayIntent: AppIntent {
 
 @available(iOS 16.0, *)
 struct StopCarPlayIntent: AppIntent {
-    static let title: LocalizedStringResource = "停止 CarPlay"
+    static let title: LocalizedStringResource = "停止 DuylCarPlay"
     static let openAppWhenRun = true
 
     @MainActor
@@ -41,11 +41,18 @@ struct StopCarPlayIntent: AppIntent {
 struct CarWithinShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: StartLocalCarPlayIntent(), phrases: [
-            "\(.applicationName) 启动本机 CarPlay"
-        ], shortTitle: "启动本机 CarPlay", systemImageName: "play.fill")
+            "\(.applicationName) 启动",
+            "启动 \(.applicationName)",
+            "\(.applicationName) 启动 CarPlay"
+        ], shortTitle: "启动 DuylCarPlay", systemImageName: "play.fill")
         AppShortcut(intent: StopCarPlayIntent(), phrases: [
+            "\(.applicationName) 停止",
+            "停止 \(.applicationName)",
             "\(.applicationName) 停止 CarPlay"
-        ], shortTitle: "停止 CarPlay", systemImageName: "stop.fill")
+        ], shortTitle: "停止 DuylCarPlay", systemImageName: "stop.fill")
+        AppShortcut(intent: OpenCarWithinIntent(), phrases: [
+            "打开 \(.applicationName)"
+        ], shortTitle: "打开 DuylCarPlay", systemImageName: "car.fill")
     }
 }
 #endif

@@ -390,6 +390,41 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let bluetoothSetupSwitch = UISwitch()
     private var needsNetworkDetails: Bool { modeControl.selectedSegmentIndex != 0 || bluetoothSetupSwitch.isOn }
     private let startButton = UIButton(type: .system)
+    // 个性化：壁纸 + 界面风格 + 状态栏样式（1.4.0）
+    private let wallpaperImageView = UIImageView()
+    private let wallpaperDimView = UIView()
+    private var heroCard: UIStackView?
+    private var heroIconView: UIImageView?
+    private var statusIconView: UIImageView?
+    private var statusRowView: UIStackView?
+    private var pickingWallpaper = false
+    private let styleControl = ChoiceMenu(items: ["青绿夜行", "深蓝巡航", "曜橙竞速", "绯红激情", "紫电霓虹"])
+    private let statusBarStyleControl = ChoiceMenu(items: ["深色背景（浅字）", "浅色背景（深字）", "跟随壁纸"])
+    private let wallpaperDimSlider = UISlider()
+    private let wallpaperDimLabel = UILabel()
+    private static let styleKey = "duylStylePreset"
+    private static let statusBarStyleKey = "duylStatusBarStyle"
+    private static let wallpaperDimKey = "duylWallpaperDim"
+    private var stylePreset: Int { min(4, max(0, UserDefaults.standard.integer(forKey: Self.styleKey))) }
+    private var accentColor: UIColor {
+        [UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1),
+         UIColor(red: 0.30, green: 0.65, blue: 1.00, alpha: 1),
+         UIColor(red: 1.00, green: 0.62, blue: 0.15, alpha: 1),
+         UIColor(red: 1.00, green: 0.35, blue: 0.40, alpha: 1),
+         UIColor(red: 0.72, green: 0.45, blue: 1.00, alpha: 1)][stylePreset]
+    }
+    private var styleBackground: UIColor {
+        [UIColor(red: 0.04, green: 0.06, blue: 0.08, alpha: 1),
+         UIColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1),
+         UIColor(red: 0.10, green: 0.06, blue: 0.03, alpha: 1),
+         UIColor(red: 0.11, green: 0.04, blue: 0.05, alpha: 1),
+         UIColor(red: 0.08, green: 0.04, blue: 0.13, alpha: 1)][stylePreset]
+    }
+    private var wallpaperURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("duyl-wallpaper.jpg")
+    }
+    private var hasWallpaper: Bool { FileManager.default.fileExists(atPath: wallpaperURL.path) }
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
@@ -645,6 +680,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private weak var fullscreenExitButton: UIButton?
     private var fullscreenFadeTimer: Timer?
     override var prefersStatusBarHidden: Bool { fullscreenContainer != nil }
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        switch UserDefaults.standard.integer(forKey: Self.statusBarStyleKey) {
+        case 1: return .darkContent
+        case 2:
+            // 跟随壁纸：按壁纸平均亮度决定深浅字，无壁纸时浅字。
+            guard let image = wallpaperImageView.image,
+                  let avg = Self.averageColor(of: image) else { return .lightContent }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            avg.getRed(&r, green: &g, blue: &b, alpha: &a)
+            return (0.299 * r + 0.587 * g + 0.114 * b) > 0.6 ? .darkContent : .lightContent
+        default: return .lightContent
+        }
+    }
+    private static func averageColor(of image: UIImage) -> UIColor? {
+        guard let cg = image.cgImage else { return nil }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let ctx = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+                                  bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return UIColor(red: CGFloat(pixel[0]) / 255, green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255, alpha: 1)
+    }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
     private var identity: AccessoryIdentity?
@@ -692,7 +750,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     func handleProjectionURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "carwithin",
+        guard ["duylcarplay", "carwithin"].contains(url.scheme?.lowercased() ?? ""),
               url.path.isEmpty, url.query == nil, url.fragment == nil,
               url.user == nil, url.password == nil, url.port == nil else { return }
         switch url.host?.lowercased() {
@@ -862,7 +920,25 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
         overrideUserInterfaceStyle = .dark
-        view.backgroundColor = UIColor(red: 0.04, green: 0.06, blue: 0.08, alpha: 1)
+        view.backgroundColor = styleBackground
+        wallpaperImageView.contentMode = .scaleAspectFill
+        wallpaperImageView.clipsToBounds = true
+        wallpaperImageView.translatesAutoresizingMaskIntoConstraints = false
+        wallpaperDimView.backgroundColor = .black
+        wallpaperDimView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(wallpaperImageView)
+        view.addSubview(wallpaperDimView)
+        NSLayoutConstraint.activate([
+            wallpaperImageView.topAnchor.constraint(equalTo: view.topAnchor),
+            wallpaperImageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            wallpaperImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wallpaperImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wallpaperDimView.topAnchor.constraint(equalTo: view.topAnchor),
+            wallpaperDimView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            wallpaperDimView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wallpaperDimView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        loadWallpaper()
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "gearshape.fill"), style: .plain, target: self, action: #selector(toggleSettings))
         navigationItem.rightBarButtonItem?.accessibilityLabel = CWL("设置")
         locationManager.delegate = self
@@ -898,6 +974,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         connectionHelp.textColor = .secondaryLabel; connectionHelp.numberOfLines = 0
         receiverPicker.configuration = .bordered(); receiverPicker.showsMenuAsPrimaryAction = true
         let heroIcon = UIImageView(image: UIImage(systemName: "car.side.fill"))
+        heroIconView = heroIcon
         heroIcon.tintColor = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
         heroIcon.contentMode = .scaleAspectFit
         heroIcon.widthAnchor.constraint(equalToConstant: 48).isActive = true
@@ -905,6 +982,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let titleStack = UIStackView(arrangedSubviews: [heroIcon, heading])
         titleStack.axis = .horizontal; titleStack.alignment = .center; titleStack.spacing = 14
         let statusIcon = UIImageView(image: UIImage(systemName: "circle.fill"))
+        statusIconView = statusIcon
         statusIcon.tintColor = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
         statusIcon.contentMode = .scaleAspectFit
         statusIcon.widthAnchor.constraint(equalToConstant: 9).isActive = true
@@ -926,6 +1004,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
         heroStack.backgroundColor = UIColor(red: 0.08, green: 0.11, blue: 0.14, alpha: 1)
         heroStack.layer.cornerRadius = 24; heroStack.layer.cornerCurve = .continuous
+        heroCard = heroStack
+        statusRowView = statusRow
         let stack = UIStackView(arrangedSubviews: [heroStack])
         configureSettingsControls()
         if #available(iOS 17.0, *) {
@@ -948,6 +1028,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return attributes
         }
         heroStack.addArrangedSubview(startButton)
+        applyPersonalization()
 
         let browserIcon = UIImageView(image: UIImage(systemName: "globe"))
         browserIcon.tintColor = .systemGreen; browserIcon.contentMode = .scaleAspectFit
@@ -3841,6 +3922,7 @@ extension ReceiverViewController {
                     }) { [unowned self] in self.soundPage() },
                     .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("方向盘按键"), icon: ("steeringwheel", .systemTeal)) { [unowned self] in self.steeringPage() },
+                    .page(CWL("个性化"), icon: ("paintpalette.fill", .systemPink)) { [unowned self] in self.personalizationPage() },
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                 ]),
                 SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › DuylCarPlay」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
@@ -4350,6 +4432,133 @@ extension ReceiverViewController {
             sections.append(SettingsSection(CWL("CarPlay 车辆按钮"), footer: footer, button))
             return sections
         }
+    }
+
+
+    // MARK: 个性化（壁纸 / 风格 / 状态栏）
+
+    private func loadWallpaper() {
+        if let data = try? Data(contentsOf: wallpaperURL), let image = UIImage(data: data) {
+            wallpaperImageView.image = image
+        } else {
+            wallpaperImageView.image = nil
+        }
+        applyPersonalization()
+    }
+
+    private func applyPersonalization() {
+        let accent = accentColor
+        view.backgroundColor = styleBackground
+        statusLabel.textColor = accent
+        heroIconView?.tintColor = accent
+        statusIconView?.tintColor = accent
+        statusRowView?.backgroundColor = accent.withAlphaComponent(0.12)
+        startButton.configuration?.baseBackgroundColor = accent
+        navigationController?.navigationBar.tintColor = accent
+        let dim = UserDefaults.standard.object(forKey: Self.wallpaperDimKey) as? Double ?? 0.55
+        wallpaperDimView.alpha = hasWallpaper ? CGFloat(dim) : 0
+        wallpaperImageView.isHidden = !hasWallpaper
+        heroCard?.backgroundColor = UIColor(red: 0.08, green: 0.11, blue: 0.14, alpha: hasWallpaper ? 0.72 : 1)
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    private func personalizationPage() -> SettingsPageController {
+        page(CWL("个性化")) { [unowned self] in
+            styleControl.selectedSegmentIndex = stylePreset
+            styleControl.removeTarget(self, action: #selector(styleChanged), for: .valueChanged)
+            styleControl.addTarget(self, action: #selector(styleChanged), for: .valueChanged)
+            statusBarStyleControl.selectedSegmentIndex = min(2, max(0, UserDefaults.standard.integer(forKey: Self.statusBarStyleKey)))
+            statusBarStyleControl.removeTarget(self, action: #selector(statusBarStyleChanged), for: .valueChanged)
+            statusBarStyleControl.addTarget(self, action: #selector(statusBarStyleChanged), for: .valueChanged)
+            wallpaperDimSlider.minimumValue = 0
+            wallpaperDimSlider.maximumValue = 0.85
+            wallpaperDimSlider.value = Float(UserDefaults.standard.object(forKey: Self.wallpaperDimKey) as? Double ?? 0.55)
+            wallpaperDimSlider.removeTarget(self, action: #selector(wallpaperDimChanged), for: .valueChanged)
+            wallpaperDimSlider.addTarget(self, action: #selector(wallpaperDimChanged), for: .valueChanged)
+            wallpaperDimLabel.text = "\(Int(wallpaperDimSlider.value * 100))%"
+            wallpaperDimLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+            wallpaperDimLabel.textColor = .secondaryLabel
+            if wallpaperDimLabel.constraints.isEmpty {
+                wallpaperDimLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            }
+            let dimTitle = UILabel(); dimTitle.text = CWL("壁纸遮罩")
+            dimTitle.setContentHuggingPriority(.required, for: .horizontal)
+            wallpaperDimSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            wallpaperDimSlider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let dimRow = UIStackView(arrangedSubviews: [dimTitle, wallpaperDimSlider, wallpaperDimLabel])
+            dimRow.axis = .horizontal; dimRow.spacing = 12; dimRow.alignment = .center
+            var wallpaperRows: [SettingsRow] = [
+                .action(hasWallpaper ? CWL("更换壁纸") : CWL("选择壁纸"), icon: ("photo.fill", .systemPink)) { [unowned self] in self.pickWallpaper() }
+            ]
+            if hasWallpaper {
+                wallpaperRows.append(.action(CWL("清除壁纸"), icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
+                    try? FileManager.default.removeItem(at: self.wallpaperURL)
+                    self.loadWallpaper()
+                    self.reloadVisibleSettings()
+                })
+                wallpaperRows.append(.view(dimRow))
+            }
+            return [
+                SettingsSection(CWL("壁纸"), footer: CWL("壁纸显示在 App 主界面背景，遮罩保证文字可读。"), wallpaperRows),
+                SettingsSection(CWL("图标与界面风格"), footer: CWL("风格改变主界面强调色与按钮配色。桌面图标暂无备选图标包，换图标需后续版本内置。"), [
+                    .control(CWL("风格"), icon: ("paintpalette.fill", .systemPink), styleControl)
+                ]),
+                SettingsSection(CWL("状态栏"), footer: CWL("此处为 App 内状态栏。车机 CarPlay 状态栏由 iOS 系统绘制，本 App 无法修改。"), [
+                    .control(CWL("状态栏样式"), icon: ("rectangle.topthird.inset.filled", .systemIndigo), statusBarStyleControl)
+                ])
+            ]
+        }
+    }
+
+    @objc private func styleChanged() {
+        UserDefaults.standard.set(styleControl.selectedSegmentIndex, forKey: Self.styleKey)
+        applyPersonalization()
+    }
+    @objc private func statusBarStyleChanged() {
+        UserDefaults.standard.set(statusBarStyleControl.selectedSegmentIndex, forKey: Self.statusBarStyleKey)
+        setNeedsStatusBarAppearanceUpdate()
+    }
+    @objc private func wallpaperDimChanged() {
+        UserDefaults.standard.set(Double(wallpaperDimSlider.value), forKey: Self.wallpaperDimKey)
+        wallpaperDimLabel.text = "\(Int(wallpaperDimSlider.value * 100))%"
+        applyPersonalization()
+    }
+
+    private func pickWallpaper() {
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .images
+        configuration.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        pickingWallpaper = true
+        (settingsNavigation ?? self).present(picker, animated: true)
+    }
+
+    private func importWallpaper(from provider: NSItemProvider, typeIdentifier: String) {
+        provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, _ in
+            let jpeg = url.flatMap(Self.wallpaperJPEG(at:))
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let jpeg else {
+                    self.alert(CWL("无法读取图片"), CWL("请选择另一张照片再试。"))
+                    return
+                }
+                try? jpeg.write(to: self.wallpaperURL, options: .atomic)
+                self.loadWallpaper()
+                self.reloadVisibleSettings()
+            }
+        }
+    }
+
+    private static func wallpaperJPEG(at url: URL) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1600,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.85)
     }
 
     private func pickVehicleIcon() {
@@ -5570,13 +5779,20 @@ extension ReceiverViewController: UIAdaptivePresentationControllerDelegate {
 extension ReceiverViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         guard let provider = results.first?.itemProvider else {
+            pickingWallpaper = false
             picker.dismiss(animated: true)
             return
         }
         let identifier = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
             ?? UTType.image.identifier
         picker.dismiss(animated: true) { [weak self] in
-            self?.importVehicleIcon(from: provider, typeIdentifier: identifier)
+            guard let self else { return }
+            if self.pickingWallpaper {
+                self.pickingWallpaper = false
+                self.importWallpaper(from: provider, typeIdentifier: identifier)
+            } else {
+                self.importVehicleIcon(from: provider, typeIdentifier: identifier)
+            }
         }
     }
 
