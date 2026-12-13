@@ -1,0 +1,59 @@
+name: DuylCarPlay unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show Xcode
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+      - name: Placeholder AppIcon if missing
+        run: |
+          ICON="App/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          if [ ! -f "$ICON" ]; then
+            python3 - "$ICON" <<'PY'
+          import struct, sys, zlib
+          w = h = 1024
+          raw = b"".join(b"\x00" + b"\x1a\x1a\x2e\xff" * w for _ in range(h))
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(raw))
+          png += chunk(b"IEND", b"")
+          open(sys.argv[1], "wb").write(png)
+          print("placeholder icon written")
+          PY
+          fi
+      - name: Generate project
+        run: python3 Tools/generate_project.py
+      - name: Build unsigned
+        run: |
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "app: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r DuylCarPlay-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DuylCarPlay-unsigned
+          path: DuylCarPlay-unsigned.ipa
