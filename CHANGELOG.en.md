@@ -1,0 +1,85 @@
+# Release Changelog
+
+**English** · [简体中文](CHANGELOG.md) · [Back to Project Home](README.en.md)
+
+For release packages, checksums, and full release assets, see [GitHub Releases](https://github.com/xmz28/CarWithin/releases).
+
+## 1.1.2 Updates
+
+- Added an experimental preset for the 2025 Wuyang Honda NWT150 Pro 7-inch dashboard.
+- Fixed reconnect loops on the NWG150, improved frame pacing on the Voge 250RR, and adjusted the CFMOTO 800MT-X portrait layout.
+- Added Debug Mode for viewing, exporting, and clearing diagnostic logs. Fixed stale primary data after an auxiliary read times out on YanYang BMS.
+
+## 1.1.1 Updates
+
+- **Importable vehicle presets:** Import `.cwprofile` packages from files, GitHub links, or QR codes under Settings → Vehicle Presets, with single or grouped menus, swipe-to-delete, and automatic GitHub Release update checks.
+- **Declarative protocol engine:** Describe bounded TCP/UDP control handshakes, heartbeats, length-framed replies, UDP video packetization (H.264 or JPEG), and an independent CarPlay source canvas. See the [vehicle preset specification](docs/vehicle-presets.md).
+- Verified on-vehicle video output with a declarative preset on a Ninebot 5-inch dashboard. Reconnection, extended sessions, and other models and display sizes still need testing.
+
+## 1.1.0 Updates
+
+- Start or stop CarPlay directly from Shortcuts. Fixed the overlay left behind when closing Picture in Picture.
+- Added experimental CFMOTO 800MT-X, Voge 250RR, and direct CarLink output. Expanded dashboard auto-start.
+- Improved CarPlay startup and ANT reconnection, and reduced the download size.
+
+## What’s new in iOS 1.0.11
+
+- Added experimental presets for TAILG 7-inch, Zontes 150D, and ZEEHO AE3 / AE3i 5-inch dashboards.
+- Corrected the initial canvas for ZEEHO AE5i Pro and the generic 2024 Benelli 552X preset.
+- Improved reconnects for Ninebot 5- and 7-inch dashboards, handling of Shouqu connection loss, and auto-start after CFMoto and ZEEHO 6.2-inch recovery timeouts.
+- Live Activities are off by default on new installations. Existing preferences are retained.
+
+See [source builds and MFi identity](SOURCE-BUILD.md#ios) for development.
+
+## What’s new in iOS 1.0.10
+
+- Added ZXMOTO 820R and ZEEHO AE6 Pro, plus experimental presets for Wuyang Honda NWG150 and Haojue UFR150 VVL. The two experimental presets still need extended vehicle testing.
+- Improved reconnection on KOVE 450RR Isle of Man II (H.264), ZEEHO 6.2-inch, and CFMOTO 5- and 6.2-inch dashboards.
+- Added Shortcuts and Live Activities, independent BMS display options, and customizable volume-button controls.
+- Stabilized the order of Bluetooth scan results and extended support for legacy ANT battery telemetry.
+
+## What’s new in 1.0.9
+
+- **Ninebot auto-start and reconnect:** Once auto-start is enabled, return to the vehicle, connect your iPhone to the dashboard Wi-Fi, and open CarWithin to start CarPlay automatically. Pair the vehicle first if it requires Bluetooth wake-up. Automatic recovery after returning to the vehicle was tested on 4.3-inch and 5-inch dashboards. The 4.3-inch, 5-inch, and 7-inch profiles save paired vehicles separately and select them automatically after pairing.
+- The browser receiver retries unresponsive connections and requests fresh video on reconnect. Repeated background reconnects were tested.
+- **Dashboard auto-start:** Available on supported ZEEHO, CFMOTO, and Ninebot models, plus 4.3-inch Tailing and Shouqu dashboards. Turn it on in Connection Settings or Diagnostics & Experiments. It is off by default.
+- Added a KOVE 800X Hard profile with 592×800 portrait H.264 output. The contributor confirmed projection on a vehicle with the public iOS release.
+- Updated Shouqu recovery and experimental profiles. Vehicle testing is still pending.
+- Improved first-frame recovery and ANT data reconnection. First-frame compatibility passed on a newer iPhone. Older iPhones and ANT hardware still need testing.
+
+## What’s new in 1.0.8
+
+- Shouqu 4.3-inch resends static JPEG frames. Experimental 5-inch and 6.2-inch profiles are available. The 6.2-inch profile accepts 1024×512 or 1024×544 as reported by the dashboard. Sustained projection still needs vehicle testing.
+- Reduced frame scheduling delay on Ninebot 4.3-inch, verified on a vehicle.
+- Fixed an early disconnect on dashboards using the ZEEHO AE4i Pro+ preset. Added ZEEHO AE5i Pro, Honda NS150GX (2025), Cyclone RT150E, ten experimental dashboard presets contributed by Leon, and a separate KOVE 450RR Isle of Man II H.264 preset.
+- Renamed the vehicle settings page and updated contributor credits.
+
+## What’s new in 1.0.7
+
+- Fixed the KOVE 625X dashboard handshake. Projection was confirmed on one bike.
+- Ninebot 4.3-inch adds BLE pairing and auto-wake. Video starts after a valid dashboard heartbeat and stops if contact is lost.
+- Set per-output margins in Settings → Display → CarPlay display area.
+- Added experimental dashboard profiles for Honda NS150LA, NS125LA ABS with the 5-inch TFT, and 2025/2026 ZXMOTO 500RR.
+- BMS cards add large-value and draggable layouts and remaining/total capacity. Added read-only Dianling support and Xiaoha battery-level broadcasts.
+- Fixed a case where Picture in Picture could not reopen after being closed.
+
+Contributors reported successful projection on both Honda models. Long-running Ninebot black screens, ZXMOTO variants, and the new BMS devices still require hardware follow-up.
+
+## What’s new in 1.0.6
+
+- Added support for Shouqu 480×208 instrument projection.
+- Added a ZEEHO AE4i Pro+ profile and improved CFMOTO dimension negotiation, connection retries and encoder recovery.
+- Expanded optional BMS cards and access for multiple battery brands. New models still require hardware validation.
+- Added more motorcycle instrument profiles and improved connection diagnostics.
+
+The Shouqu report covers the tested instrument only. Other models, firmware, lock-screen behavior and extended use need separate testing.
+
+## What is new in 1.0.5
+
+- Added output profiles for ZEEHO SE+ 5/5.5-inch, AE2 Pro 5-inch, and CFMOTO 5/6.2-inch dashboards, with a reorganized output menu.
+- Added optional ANT BMS telemetry and battery cards, disabled by default.
+- Added English app and browser-receiver interfaces; some new dashboard messages still fall back to Chinese.
+- Improved saved Wi-Fi passwords, CarLife discovery and AirPlay recovery, and added supporter and contributor views.
+- Added Feedback & Suggestions between Diagnostics and experiments and About.
+
+The maintainer checked existing functionality for regressions. The new ZEEHO, CFMOTO and ANT BMS paths still need corresponding hardware testing by the maintainer; builds and simulated protocol tests do not establish compatibility with every model.

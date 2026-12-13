@@ -1,0 +1,39 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+  "Battery status": {
+    "localizations": {
+      "zh-Hans": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "电池状态"
+        }
+      }
+    }
+  },
+  "Waiting for battery data": {
+    "localizations": {
+      "zh-Hans": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "等待电池数据"
+        }
+      }
+    }
+  },
+  "Waiting": {
+    "localizations": {
+      "zh-Hans": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "等待数据"
+        }
+      }
+    }
+  },
+    "CarPlay video active": { "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "CarPlay 画面已就绪" } } } },
+    "Connecting": { "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接中" } } } },
+    "Reconnecting": { "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "重连中" } } } }
+  },
+  "version": "1.0"
+}
