@@ -201,6 +201,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let mode = ZeehoVideoMode(rawValue: zeehoSEPlusVideoModeControl.selectedSegmentIndex) ?? .transcode
         return mode.effective(for: selectedZeehoFrameRate)
     }
+    /// DuylCarPlay MyLife 式声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线）
+    private let audioRouteControl = ChoiceMenu(items: [CWL("自动"), CWL("车机蓝牙"), CWL("iPhone 扬声器"), CWL("MyLife（有线）")])
+    private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
+    private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
+    private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
+    private let audioRouteCallControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private var audioRouteDescription: String {
         AVAudioSession.sharedInstance().currentRoute.outputs.map { "\($0.portName)（\($0.portType.rawValue)）" }.joined(separator: "、")
     }
@@ -3185,6 +3191,16 @@ extension ReceiverViewController {
         }
         driveControl.selectedSegmentIndex = defaults.bool(forKey: "rightHandDrive") ? 1 : 0
         driveControl.addTarget(self, action: #selector(driveChanged), for: .valueChanged)
+        audioRouteControl.selectedSegmentIndex = min(3, max(0, defaults.object(forKey: "duylAudioRoute") as? Int ?? 0))
+        audioRouteControl.addTarget(self, action: #selector(audioRouteChanged), for: .valueChanged)
+        for (control, key) in [(audioRouteMusicControl, "duylAudioRouteMusic"), (audioRouteNavControl, "duylAudioRouteNav"),
+                               (audioRouteSiriControl, "duylAudioRouteSiri"), (audioRouteCallControl, "duylAudioRouteCall")] {
+            control.selectedSegmentIndex = min(2, max(0, defaults.object(forKey: key) as? Int ?? 0))
+            control.addAction(UIAction { [weak control] _ in
+                guard let control else { return }
+                UserDefaults.standard.set(control.selectedSegmentIndex, forKey: key)
+            }, for: .valueChanged)
+        }
         orientationControl.selectedSegmentIndex = defaults.bool(forKey: "portraitDisplay") ? 1 : 0
         orientationControl.addTarget(self, action: #selector(orientationChanged), for: .valueChanged)
         resolutionControl.selectedSegmentIndex = min(ReceiverConfiguration.resolutions.count - 1, max(0,
@@ -3824,6 +3840,7 @@ extension ReceiverViewController {
                         }
                     }) { [unowned self] in self.soundPage() },
                     .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
+                    .page(CWL("方向盘按键"), icon: ("steeringwheel", .systemTeal)) { [unowned self] in self.steeringPage() },
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                 ]),
                 SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › DuylCarPlay」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
@@ -4051,15 +4068,65 @@ extension ReceiverViewController {
 
     // MARK: 声音 / 车辆
 
+    @objc private func audioRouteChanged() {
+        let route = audioRouteControl.selectedSegmentIndex
+        UserDefaults.standard.set(route, forKey: "duylAudioRoute")
+        let session = AVAudioSession.sharedInstance()
+        switch route {
+        case 2:
+            try? session.overrideOutputAudioPort(.speaker)
+            log(CWL("声音出口已切换：iPhone 扬声器"))
+        case 1:
+            try? session.overrideOutputAudioPort(.none)
+            log(CWL("声音出口已切换：车机蓝牙（需已配对并选中车机蓝牙）"))
+        case 3:
+            try? session.overrideOutputAudioPort(.none)
+            log(CWL("声音出口已选择 MyLife（有线）：底座暂无 CarLife 音频通道，待协议接入，当前按自动走系统路由"))
+        default:
+            try? session.overrideOutputAudioPort(.none)
+            log(CWL("声音出口已切换：自动"))
+        }
+    }
+
+    fileprivate func steeringPage() -> SettingsPageController {
+        page(CWL("方向盘按键")) { [unowned self] in
+            let detect = savedSwitch("duylKeyDetect") { [weak self] on in
+                self?.log(on ? CWL("方向盘按键检测已开启：按方向盘按键，键码会打到运行日志") : CWL("方向盘按键检测已关闭"))
+            }
+            return [
+                SettingsSection(footer: CWL("开启后连接车机，逐个按方向盘按键，运行日志会显示键码和名称；按键照常生效。自定义映射等实测到思域键码后再加。"), [
+                    .control(CWL("按键检测"), icon: ("steeringwheel", .systemTeal), detect)
+                ]),
+                SettingsSection(CWL("标准映射（CarLife 码）"), [
+                    .info(CWL("播放/暂停"), "79 / 85"),
+                    .info(CWL("下一曲 / 上一曲"), "87 / 88"),
+                    .info(CWL("语音 / Siri"), "219 / 231"),
+                    .info(CWL("音量+ / 音量-"), "24 / 25"),
+                    .info(CWL("接听 / 挂断"), "5 / 6"),
+                    .info(CWL("主页 / 返回"), "3 / 4"),
+                    .info(CWL("选择 / 确认"), "23 / 66")
+                ])
+            ]
+        }
+    }
+
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             guard outputMode == .browser else {
                 let phone = SoundOutput.phone
-                return [SettingsSection(footer: phone.explanation + " 停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机，并检查媒体音量。", [
-                    .info(CWL("声音输出"), CWL("由 iPhone 输出")),
-                    .info("当前声音路由", audioRouteDescription),
-                    .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
-                ])]
+                return [
+                    SettingsSection(footer: CWL("自动：系统决定路由，没声音或反复切换时再改。车机蓝牙需先配对并选中车机蓝牙。MyLife（有线）底座暂无 CarLife 音频通道，待协议接入，当前按自动走系统路由。"), [
+                        .control(CWL("声音出口"), icon: ("speaker.wave.2.fill", .systemOrange), audioRouteControl),
+                        .info("当前声音路由", audioRouteDescription),
+                        .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
+                    ]),
+                    SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
+                        .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),
+                        .control(CWL("导航播报"), icon: ("location.fill", .systemBlue), audioRouteNavControl),
+                        .control("Siri", icon: ("mic.fill", .systemPurple), audioRouteSiriControl),
+                        .control(CWL("通话"), icon: ("phone.fill", .systemGreen), audioRouteCallControl)
+                    ])
+                ]
             }
             let choices = SoundOutput.allCases.filter { output in
                 switch output {

@@ -117,15 +117,30 @@ final class CarPlayAudio {
                 retryPlaybackAt = now + 0.5
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
-                let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
+                // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，待协议接入，按自动走系统路由）
+                let audioRoute = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+                let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || audioRoute == 2
                 var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
+                if audioRoute != 2 { options.insert(.allowBluetoothA2DP) }
                 if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
                 let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
                 if session.category != category || session.mode != .default || session.categoryOptions != options {
                     try session.setCategory(category, mode: .default, options: options)
                 }
                 try session.setActive(true)
-                if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio }) {
+                if audioRoute == 2 {
+                    if session.category != .playAndRecord {
+                        try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
+                    }
+                    try session.overrideOutputAudioPort(.speaker)
+                    Self.hasSpeakerOverride = true
+                    onLog?(CWL("声音出口：iPhone 扬声器"))
+                } else if audioRoute == 1 {
+                    try? session.overrideOutputAudioPort(.none)
+                    Self.hasSpeakerOverride = false
+                    onLog?(CWL("声音出口：车机蓝牙（需已配对并选中车机蓝牙）"))
+                } else if session.currentRoute.outputs.contains(where: { $0.portType == .carAudio })
+                    && !session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP }) {
                     // In the same-device session CarAudio is our own virtual CarPlay receiver.
                     // Feeding decoded audio back into that route leaves the physical speaker silent.
                     if session.category != .playAndRecord {

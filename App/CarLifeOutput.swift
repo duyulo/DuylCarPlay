@@ -713,8 +713,12 @@ private final class Session {
             do { try touch(message.payload, raw: message.id == 425998) }
             catch { log?(CWL("忽略无效触控数据")) }
         case 425992:
-            guard authenticated, let code = try? proto().number(1), let control = Self.control(forKey: code) else { break }
-            onControl?(control)
+            guard authenticated, let code = try? proto().number(1) else { break }
+            let control = Self.control(forKey: code)
+            if UserDefaults.standard.bool(forKey: "duylKeyDetect") {
+                log?(CWL("方向盘按键检测：键码 {1}（{2}）", [String(describing: code), Self.keyName(forKey: code)]))
+            }
+            if let control { onControl?(control) }
         default:
             // Empty keepalives and unknown extension messages need no reply.
             break
@@ -865,6 +869,28 @@ private final class Session {
     private func releaseTouches() {
         guard !touches.isEmpty else { return }
         touches.removeAll(); onTouches?([])
+    }
+
+    /// Standard Android/CarLife key names for the steering-wheel key detector log.
+    static func keyName(forKey code: Int64) -> String {
+        switch code {
+        case 3: return CWL("主页")
+        case 4: return CWL("返回")
+        case 5: return CWL("接听")
+        case 6: return CWL("挂断")
+        case 19, 21: return CWL("上一项")
+        case 20, 22: return CWL("下一项")
+        case 23, 66: return CWL("选择/确认")
+        case 24: return CWL("音量+")
+        case 25: return CWL("音量-")
+        case 79, 85, 126, 127: return CWL("播放/暂停")
+        case 86: return CWL("停止")
+        case 87: return CWL("下一曲")
+        case 88: return CWL("上一曲")
+        case 164: return CWL("静音")
+        case 219, 231: return CWL("语音/Siri")
+        default: return CWL("未映射")
+        }
     }
 
     /// Android key codes are the only mapping this transport supplies; unknown keys stay local.
