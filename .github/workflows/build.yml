@@ -38,6 +38,21 @@ jobs:
           print("placeholder icon written")
           PY
           fi
+      - name: Stage bundled MFi identity from secrets
+        env:
+          MFI_CERTIFICATE_P7B_B64: ${{ secrets.MFI_CERTIFICATE_P7B_B64 }}
+          MFI_LEAF_CER_B64: ${{ secrets.MFI_LEAF_CER_B64 }}
+          MFI_PRIVATE_X963_B64: ${{ secrets.MFI_PRIVATE_X963_B64 }}
+        run: |
+          if [ -n "$MFI_PRIVATE_X963_B64" ]; then
+            mkdir -p App/BundledIdentity
+            printf %s "$MFI_CERTIFICATE_P7B_B64" | base64 -d > App/BundledIdentity/certificate.p7b
+            printf %s "$MFI_LEAF_CER_B64" | base64 -d > App/BundledIdentity/leaf.cer
+            printf %s "$MFI_PRIVATE_X963_B64" | base64 -d > App/BundledIdentity/private.x963
+            ls -l App/BundledIdentity
+          else
+            echo "no identity secrets set, building without bundled identity"
+          fi
       - name: Generate project
         run: python3 Tools/generate_project.py
       - name: Build unsigned
