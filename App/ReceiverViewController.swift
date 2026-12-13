@@ -96,22 +96,40 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
     /// 有线帧率滑杆：30–60 FPS，步进 1，值存 displayMaxFPS。
+    /// 全宽行（SettingsRow.view）：.control 的 accessoryView + sizeToFit 会把滑杆栈压成零宽不显示。
     private let frameRateSlider = UISlider()
+    private let frameRateTitleLabel = UILabel()
     private let frameRateValueLabel = UILabel()
     private lazy var frameRateControl: UIStackView = {
+        let icon = UIImageView(image: SettingsIcon.image("gauge.with.dots.needle.67percent", .systemGreen))
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        frameRateTitleLabel.text = CWL("有线帧率")
+        frameRateTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        frameRateTitleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         frameRateSlider.minimumValue = 30
         frameRateSlider.maximumValue = 60
         frameRateSlider.value = 60
         frameRateSlider.minimumTrackTintColor = .systemGreen
-        frameRateSlider.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        frameRateSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        frameRateSlider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         frameRateValueLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
         frameRateValueLabel.textColor = .secondaryLabel
         frameRateValueLabel.textAlignment = .right
         frameRateValueLabel.widthAnchor.constraint(equalToConstant: 62).isActive = true
-        let stack = UIStackView(arrangedSubviews: [frameRateSlider, frameRateValueLabel])
-        stack.axis = .horizontal; stack.spacing = 8; stack.alignment = .center
+        frameRateValueLabel.setContentHuggingPriority(.required, for: .horizontal)
+        frameRateValueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let stack = UIStackView(arrangedSubviews: [icon, frameRateTitleLabel, frameRateSlider, frameRateValueLabel])
+        stack.axis = .horizontal; stack.spacing = 12; stack.alignment = .center
+        stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 29).isActive = true
         return stack
     }()
+    /// 帧率全宽行；标题随输出模式切换。
+    fileprivate func frameRateSettingsRow() -> SettingsRow {
+        let row = SettingsRow.view(frameRateControl)
+        frameRateTitleLabel.text = outputMode == .carLife ? CWL("有线帧率") : CWL("帧率")
+        return row
+    }
     private var selectedFrameRate: Int { max(30, min(60, Int(frameRateSlider.value.rounded()))) }
     private let codecControl = ChoiceMenu(items: [CWL("自动"), "H.264", "H.265"])
     /// 0 = follow the head unit's screen, 1 = the fixed resolution.
@@ -569,7 +587,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         let index = headUnitOutput.selectedSegmentIndex
-        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .browser
+        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .carLife
     }
     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i || outputMode == .zeehoAE6 || outputMode == .zeehoAE3 }
@@ -1495,6 +1513,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func frameRateChanged() {
         frameRateSlider.value = Float(selectedFrameRate)
         frameRateValueLabel.text = "\(selectedFrameRate) FPS"
+        UserDefaults.standard.set(selectedFrameRate, forKey: "displayMaxFPS")
         guard !running else { return }
         saveDisplaySettings()
         updateVideoAspect()
@@ -3211,9 +3230,15 @@ extension ReceiverViewController {
         automaticVehiclePresetUpdate.isOn = defaults.object(forKey: Self.vehiclePresetAutoUpdateKey) as? Bool ?? true
         automaticVehiclePresetUpdate.addTarget(self, action: #selector(vehiclePresetUpdateSwitchChanged), for: .valueChanged)
         reloadVehiclePresets()
+        // DuylCarPlay 默认输出 CarLife：一次性迁移强制选中，之后用户手动改的不再覆盖。
+        if !defaults.bool(forKey: "duylDefaultCarLifeV1") {
+            defaults.set(HeadUnitOutput.carLife.rawValue, forKey: "headUnitOutputV2")
+            defaults.removeObject(forKey: "importedVehiclePresetID")
+            defaults.set(true, forKey: "duylDefaultCarLifeV1")
+        }
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
+        let legacyOutput: HeadUnitOutput = .carLife
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
         let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
@@ -3895,7 +3920,7 @@ extension ReceiverViewController {
                     + CWL("\n下次启动：{1}×{2} · {3} FPS · {4}", [String(describing: plan.width), String(describing: plan.height), String(describing: plan.fps), String(describing: plan.codec.displayName)]), size),
                 SettingsSection(footer: CWL("有线帧率 30–60 FPS 滑动调节，实际帧率不超过车机请求值。支持 H.265 的主网页会优先使用 H.265。"), [
                     .control(CWL("视频编码"), icon: ("film.fill", .systemGreen), codecControl),
-                    .control(outputMode == .carLife ? CWL("有线帧率") : CWL("帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), frameRateControl)
+                    frameRateSettingsRow()
                 ]),
                 SettingsSection(footer: CWL("浏览器画面持续卡顿时，自动以更轻的画面重启 CarPlay（先降到 30 FPS，再降到 720P），每次连接最多两次。"), [
                     .control(CWL("自动重启"), icon: ("arrow.clockwise", .systemGreen), autoRestartSwitch)
