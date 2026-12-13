@@ -95,7 +95,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var localStartupID: UUID?
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
-    private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
+    /// 有线帧率滑杆：30–60 FPS，步进 1，值存 displayMaxFPS。
+    private let frameRateSlider = UISlider()
+    private let frameRateValueLabel = UILabel()
+    private lazy var frameRateControl: UIStackView = {
+        frameRateSlider.minimumValue = 30
+        frameRateSlider.maximumValue = 60
+        frameRateSlider.value = 60
+        frameRateSlider.minimumTrackTintColor = .systemGreen
+        frameRateSlider.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        frameRateValueLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        frameRateValueLabel.textColor = .secondaryLabel
+        frameRateValueLabel.textAlignment = .right
+        frameRateValueLabel.widthAnchor.constraint(equalToConstant: 62).isActive = true
+        let stack = UIStackView(arrangedSubviews: [frameRateSlider, frameRateValueLabel])
+        stack.axis = .horizontal; stack.spacing = 8; stack.alignment = .center
+        return stack
+    }()
+    private var selectedFrameRate: Int { max(30, min(60, Int(frameRateSlider.value.rounded()))) }
     private let codecControl = ChoiceMenu(items: [CWL("自动"), "H.264", "H.265"])
     /// 0 = follow the head unit's screen, 1 = the fixed resolution.
     private let sizeModeControl = ChoiceMenu(items: [CWL("跟随车机"), CWL("固定尺寸")])
@@ -1475,11 +1492,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateVideoAspect()
         reloadVisibleSettings()
     }
+    @objc private func frameRateChanged() {
+        frameRateSlider.value = Float(selectedFrameRate)
+        frameRateValueLabel.text = "\(selectedFrameRate) FPS"
+        guard !running else { return }
+        saveDisplaySettings()
+        updateVideoAspect()
+    }
     private func saveDisplaySettings() {
         let defaults = UserDefaults.standard
         defaults.set(resolutionControl.selectedSegmentIndex, forKey: "displayResolutionIndex")
         defaults.set(aspectRatioControl.selectedTitle, forKey: "displayAspectRatio")
-        defaults.set([0, 30, 60][max(0, frameRateControl.selectedSegmentIndex)], forKey: "displayMaxFPS")
+        defaults.set(selectedFrameRate, forKey: "displayMaxFPS")
         defaults.set(["auto", "h264", "h265"][max(0, codecControl.selectedSegmentIndex)], forKey: "videoCodec")
         defaults.set(sizeModeControl.selectedSegmentIndex, forKey: "displaySizeMode")
         defaults.set(ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM, forKey: "widthPhysicalMM")
@@ -1576,14 +1600,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 maxWidth: outputMode == .browser ? 3840 : 1920,
                 maxHeight: outputMode == .browser ? 3840 : 1080)
         }
-        var fps: Int
-        switch frameRateControl.selectedSegmentIndex {
-        case 1: fps = 30
-        case 2: fps = 60
-        default: fps = screen.map { (1..<45).contains($0.refreshHz) ? 30 : 60 } ?? 60
-        }
+        var fps = selectedFrameRate
         if lightLevel >= 1 { fps = min(fps, 30) }
-        if outputMode != .browser { fps = min(fps, 30) }
+        // 有线 CarLife 放开到滑杆值（车机请求帧率在 CarLifeOutput 内取 min 兜底）；其余非浏览器输出仍钳 30。
+        if outputMode != .browser && outputMode != .carLife { fps = min(fps, 30) }
         var codec: VideoCodec
         switch codecControl.selectedSegmentIndex {
         case 1: codec = .h264
@@ -2847,7 +2867,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         orientationControl.isEnabled = value
         resolutionControl.isEnabled = value
         aspectRatioControl.isEnabled = value
-        frameRateControl.isEnabled = value
+        frameRateSlider.isEnabled = value
         codecControl.isEnabled = value
         [sizeModeControl, iconSizeControl, performanceControl].forEach { $0.isEnabled = value }
         [autoRestartSwitch, showTouchesSwitch, carButtonSwitch].forEach { $0.isEnabled = value }
@@ -3153,7 +3173,10 @@ extension ReceiverViewController {
             $0.title == defaults.string(forKey: "displayAspectRatio")
         }.map { $0 + 1 } ?? 0
         sizeModeControl.selectedSegmentIndex = defaults.object(forKey: "displaySizeMode") as? Int ?? 0
-        frameRateControl.selectedSegmentIndex = [0: 0, 30: 1, 60: 2][defaults.object(forKey: "displayMaxFPS") as? Int ?? 60] ?? 2
+        let savedFPS = defaults.object(forKey: "displayMaxFPS") as? Int ?? 60
+        frameRateSlider.value = Float(savedFPS < 30 ? 60 : min(60, savedFPS))
+        frameRateValueLabel.text = "\(selectedFrameRate) FPS"
+        frameRateSlider.addTarget(self, action: #selector(frameRateChanged), for: .valueChanged)
         codecControl.selectedSegmentIndex = ["auto": 0, "h264": 1, "h265": 2][defaults.string(forKey: "videoCodec") ?? "h264"] ?? 1
         let savedWidth = defaults.object(forKey: "widthPhysicalMM") as? Int ?? CarPlayInfo.defaultWidthPhysicalMM
         iconSizeControl.selectedSegmentIndex = ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == savedWidth } ?? 1
@@ -3162,7 +3185,7 @@ extension ReceiverViewController {
         autoRestartSwitch.isOn = defaults.object(forKey: "autoRestart") as? Bool ?? false
         showTouchesSwitch.isOn = defaults.bool(forKey: "showTouches")
         carButtonSwitch.isOn = defaults.object(forKey: "carButton") as? Bool ?? true
-        let displayControls: [UIControl] = [resolutionControl, aspectRatioControl, sizeModeControl, frameRateControl, codecControl, iconSizeControl,
+        let displayControls: [UIControl] = [resolutionControl, aspectRatioControl, sizeModeControl, codecControl, iconSizeControl,
                                             performanceControl, autoRestartSwitch, showTouchesSwitch, carButtonSwitch]
         displayControls.forEach { $0.addTarget(self, action: #selector(displaySettingChanged), for: .valueChanged) }
         appearanceControl.selectedSegmentIndex = defaults.integer(forKey: "carPlayAppearance")
@@ -3782,19 +3805,9 @@ extension ReceiverViewController {
                     .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
                 ]),
                 SettingsSection(CWL("支持"), [
-                    .externalLink(CWL("关注作者"), icon: ("heart.fill", .systemRed), detail: CWL("抖音")) {
-                        UIApplication.shared.open(Self.authorURL)
-                    },
-                    .page(CWL("请我喝杯咖啡"), icon: ("cup.and.saucer.fill", .systemOrange)) {
-                        DeveloperSupportViewController()
-                    },
                     .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
-                    }) { [unowned self] in self.diagnosticsPage() },
-                    .externalLink(CWL("反馈与建议"), icon: ("bubble.left.and.bubble.right.fill", .systemBlue)) {
-                        UIApplication.shared.open(URL(string: "https://v.wjx.cn/vm/e5IX6eZ.aspx")!)
-                    },
-                    .page(CWL("关于"), icon: ("info.circle.fill", .systemGray)) { [unowned self] in self.aboutPage() }
+                    }) { [unowned self] in self.diagnosticsPage() }
                 ])
             ]
         }
@@ -3879,9 +3892,9 @@ extension ReceiverViewController {
                     : CWL("选择比例后按分辨率档位计算尺寸，短边至少 320 像素，实际值见下方。2K/4K 会增加发热和带宽。"))
                     + (!followsCarScreen && outputMode != .browser ? CWL("\n此输出受 1920×1080 限制，较长的竖屏比例以实际尺寸为准。") : "")
                     + CWL("\n下次启动：{1}×{2} · {3} FPS · {4}", [String(describing: plan.width), String(describing: plan.height), String(describing: plan.fps), String(describing: plan.codec.displayName)]), size),
-                SettingsSection(footer: CWL("自动帧率根据主网页选择 30 或 60 FPS。支持 H.265 的主网页会优先使用 H.265。"), [
+                SettingsSection(footer: CWL("有线帧率 30–60 FPS 滑动调节，实际帧率不超过车机请求值。支持 H.265 的主网页会优先使用 H.265。"), [
                     .control(CWL("视频编码"), icon: ("film.fill", .systemGreen), codecControl),
-                    .control(CWL("帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), frameRateControl)
+                    .control(outputMode == .carLife ? CWL("有线帧率") : CWL("帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), frameRateControl)
                 ]),
                 SettingsSection(footer: CWL("浏览器画面持续卡顿时，自动以更轻的画面重启 CarPlay（先降到 30 FPS，再降到 720P），每次连接最多两次。"), [
                     .control(CWL("自动重启"), icon: ("arrow.clockwise", .systemGreen), autoRestartSwitch)
