@@ -95,7 +95,7 @@ package_product = add('easyconn-product', f'isa = XCSwiftPackageProductDependenc
 package_build = add('easyconn-build', f'isa = PBXBuildFile; productRef = {package_product};')
 add('frameworks', f'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ({package_build},); runOnlyForDeploymentPostprocessing = 0;')
 common = {
-'PRODUCT_NAME':'DuylCarPlay', 'PRODUCT_BUNDLE_IDENTIFIER':'xyz.duylai.carplay', 'SWIFT_VERSION':'5.0',
+'PRODUCT_NAME':'DuylCarPlay', 'PRODUCT_BUNDLE_IDENTIFIER':'com.duyl.carplay', 'SWIFT_VERSION':'5.0',
 'IPHONEOS_DEPLOYMENT_TARGET':'16.0', 'MACOSX_DEPLOYMENT_TARGET':'13.3', 'TARGETED_DEVICE_FAMILY':'1,2',
 'SDKROOT':'iphoneos','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator macosx', 'SUPPORTS_MACCATALYST':'YES',
 'SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD':'YES', 'DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER':'NO',
