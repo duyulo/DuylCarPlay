@@ -230,6 +230,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagWaitStreamSwitch = UISwitch()
     private let diagPacedSendSwitch = UISwitch()
     private let diagIdempotentSwitch = UISwitch()
+    private let diagSplitWriteSwitch = UISwitch()
     private let diagOrderControl = ChoiceMenu(items: [CWL("默认顺序"), CWL("MD_INFO提前"), CWL("MD_INFO延后")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -3464,7 +3465,7 @@ extension ReceiverViewController {
                           (diagAutoMatrixSwitch, "duylDiagAutoMatrix"), (diagNoOuterSwitch, "duylDiagNoOuter"),
                           (diagOuterLenPlus8Switch, "duylDiagOuterLenPlus8"), (diagInner12Switch, "duylDiagInner12"),
                           (diagWaitStreamSwitch, "duylDiagWaitStream"), (diagPacedSendSwitch, "duylDiagPacedSend"),
-                          (diagIdempotentSwitch, "duylDiagIdempotentMatch")] {
+                          (diagIdempotentSwitch, "duylDiagIdempotentMatch"), (diagSplitWriteSwitch, "duylDiagSplitWrite")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -5534,6 +5535,7 @@ extension ReceiverViewController {
                     .control(CWL("诊断：等推流后答MATCH"), icon: ("stethoscope", .systemOrange), diagWaitStreamSwitch),
                     .control(CWL("诊断：节奏发送"), icon: ("stethoscope", .systemOrange), diagPacedSendSwitch),
                     .control(CWL("诊断：幂等重答MATCH"), icon: ("stethoscope", .systemOrange), diagIdempotentSwitch),
+                    .control(CWL("诊断：分写粒度（外头单独写）"), icon: ("stethoscope", .systemOrange), diagSplitWriteSwitch),
                     .note(carLifeStatus)
                 ])
             ]

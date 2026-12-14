@@ -36,6 +36,7 @@ final class WiredCarLifeOutput: NSObject {
     private var outboundBytes = 0
     private var firstBytesLogged = false
     private var authAnswered = false
+    private var sawStreamFrame = false // 1.5.8 backfill source
     private var identity: AccessoryIdentity?
 
     var onLog: ((String) -> Void)?
@@ -49,6 +50,7 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.stopOnQueue()
             self.running = true
+            self.sawStreamFrame = false
             self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
             self.identity = try? AccessoryIdentityStore.loadFromBundle()
             self.log("CarLife 有线：身份三件套 \(self.identity == nil ? "未加载（MFiSAP 应答不可用）" : "已加载")")
@@ -75,6 +77,11 @@ final class WiredCarLifeOutput: NSObject {
     func append(_ accessUnit: Data, codec: VideoCodec) {
         queue.async { [weak self] in
             guard let self, self.running else { return }
+            if codec == .h264, !accessUnit.isEmpty {
+                if !self.sawStreamFrame { self.log("CarLife 有线：CarPlay首帧已到（EA会话\(self.session == nil ? "未建，状态待回填" : "已建")）") }
+                self.sawStreamFrame = true
+                self.session?.markStreamReady()
+            }
             self.feeder.onLog = { [weak self] in self?.log($0) }
             self.feeder.append(accessUnit, codec: codec, to: self.session)
         }
@@ -121,6 +128,7 @@ final class WiredCarLifeOutput: NSObject {
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         self.session = session
+        if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
@@ -194,7 +202,25 @@ final class WiredCarLifeOutput: NSObject {
         } else {
             log("CarLife 有线：E1 出站大帧 \(data.count) 字节 前64字节=" + data.prefix(64).map { String(format: "%02x", $0) }.joined())
         }
-        outbound.append(data); outboundBytes += data.count
+        // 1.5.8 split-write diagnostic (商鞅/嬴政: outer header own write,
+        // body in <=4096 chunks, never merged). Split at enqueue so each
+        // piece is its own write() in flush; partial-write remainder stays
+        // a separate queue entry, preserving piece boundaries.
+        let d = UserDefaults.standard
+        let split = d.bool(forKey: "duylDiagAutoMatrix") ? d.bool(forKey: "duylDiagEffectiveSplitWrite")
+                                                         : d.bool(forKey: "duylDiagSplitWrite")
+        if split, data.count > 8 {
+            outbound.append(Data(data.prefix(8))); outboundBytes += 8
+            var rest = data.dropFirst(8)
+            while !rest.isEmpty {
+                let piece = Data(rest.prefix(4096))
+                outbound.append(piece); outboundBytes += piece.count
+                rest = rest.dropFirst(piece.count)
+            }
+            log("CarLife 有线：分写 外头8字节单独write + body分块≤4096（共\(data.count)字节）")
+        } else {
+            outbound.append(data); outboundBytes += data.count
+        }
         while outboundBytes > 8 * 1024 * 1024, outbound.count > 1 {
             outboundBytes -= outbound.removeFirst().count
         }
@@ -204,7 +230,7 @@ final class WiredCarLifeOutput: NSObject {
     private func flush() {
         guard let output = eaSession?.outputStream, output.hasSpaceAvailable else { return }
         // 1.5.4 matrix merge-write: combine queued whole EA frames into one write().
-        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), outbound.count > 1 {
+        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), outbound.count > 1 {
             let merged = outbound.reduce(into: Data()) { $0.append($1) }
             let written = merged.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: merged.count) }
             log("CarLife 有线：E1 合并write 返回 \(written)/\(merged.count) 字节（\(outbound.count) 帧）")
@@ -330,8 +356,12 @@ private final class EALink: CarLifeLink {
         // Diagnostic variants (default off): bare inner frame, outer length
         // including the outer header itself, inner header widened to 12 bytes.
         let d = UserDefaults.standard
+        let matrix = d.bool(forKey: "duylDiagAutoMatrix")
+        func flag(_ manual: String, _ effective: String) -> Bool {
+            d.bool(forKey: matrix ? effective : manual)
+        }
         var inner = data
-        if d.bool(forKey: "duylDiagInner12"), channel == 1 || channel == 6, data.count >= 8 {
+        if flag("duylDiagInner12", "duylDiagEffectiveInner12"), channel == 1 || channel == 6, data.count >= 8 {
             var widened = Data()
             for value in [UInt32(max(0, data.count - 8)), UInt32(data[2]) << 8 | UInt32(data[3])] {
                 withUnsafeBytes(of: value.bigEndian) { widened.append(contentsOf: $0) }
@@ -339,8 +369,8 @@ private final class EALink: CarLifeLink {
             widened.append(data.dropFirst(4))
             inner = widened
         }
-        if d.bool(forKey: "duylDiagNoOuter") { owner?.enqueue(inner); return }
-        let declared = inner.count + (d.bool(forKey: "duylDiagOuterLenPlus8") ? 8 : 0)
+        if flag("duylDiagNoOuter", "duylDiagEffectiveNoOuter") { owner?.enqueue(inner); return }
+        let declared = inner.count + (flag("duylDiagOuterLenPlus8", "duylDiagEffectiveOuterLenPlus8") ? 8 : 0)
         var wrapped = Data(capacity: inner.count + 8)
         for value in [UInt32(channel), UInt32(declared)] {
             withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }

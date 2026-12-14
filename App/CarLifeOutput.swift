@@ -754,7 +754,8 @@ final class CarLifeSession {
             let idempotent = d.bool(forKey: "duylDiagIdempotentMatch")
             log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
                      [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
-                      waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]))
+                      waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
+                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
             if waitStream, !streamReady {
                 let stamp = message.stamp
                 pendingWaits = 0
@@ -914,45 +915,69 @@ final class CarLifeSession {
     /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x,
     /// waitStream, paced, idempotent) — timing factors added 1.5.5 (#26+).
     /// HU repeat advances combo (idempotent combos re-answer first).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool)] = [
-        (false,false,false,0,false,false,0,false,false,false), (true,false,false,0,false,false,0,false,false,false),
-        (false,true,false,0,false,false,0,false,false,false),  (false,false,true,0,false,false,0,false,false,false),
-        (false,false,false,1,false,false,0,false,false,false), (false,false,false,2,false,false,0,false,false,false),
-        (false,false,false,0,true,false,0,false,false,false),  (false,false,false,0,false,true,0,false,false,false),
-        (false,false,false,0,false,false,1,false,false,false), (false,false,false,0,false,false,2,false,false,false),
-        (true,true,false,0,false,false,0,false,false,false),   (true,false,true,0,false,false,0,false,false,false),
-        (false,true,true,0,false,false,0,false,false,false),   (true,true,true,0,false,false,0,false,false,false),
-        (false,true,false,0,true,false,0,false,false,false),   (true,false,false,0,true,false,0,false,false,false),
-        (false,false,false,0,true,true,0,false,false,false),   (false,true,false,0,false,true,0,false,false,false),
-        (false,false,true,1,false,false,0,false,false,false),  (false,false,true,2,false,false,0,false,false,false),
-        (true,true,true,1,false,true,1,false,false,false),     (true,true,true,2,false,true,2,false,false,false),
-        (false,false,false,0,false,true,1,false,false,false),  (false,false,false,0,true,false,1,false,false,false),
-        (false,false,false,0,true,false,2,false,false,false),  (true,true,true,0,false,true,0,false,false,false),
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool)] = [
+        (false,false,false,0,false,false,0,false,false,false,false,false,false,false), (true,false,false,0,false,false,0,false,false,false,false,false,false,false),
+        (false,true,false,0,false,false,0,false,false,false,false,false,false,false),  (false,false,true,0,false,false,0,false,false,false,false,false,false,false),
+        (false,false,false,1,false,false,0,false,false,false,false,false,false,false), (false,false,false,2,false,false,0,false,false,false,false,false,false,false),
+        (false,false,false,0,true,false,0,false,false,false,false,false,false,false),  (false,false,false,0,false,true,0,false,false,false,false,false,false,false),
+        (false,false,false,0,false,false,1,false,false,false,false,false,false,false), (false,false,false,0,false,false,2,false,false,false,false,false,false,false),
+        (true,true,false,0,false,false,0,false,false,false,false,false,false,false),   (true,false,true,0,false,false,0,false,false,false,false,false,false,false),
+        (false,true,true,0,false,false,0,false,false,false,false,false,false,false),   (true,true,true,0,false,false,0,false,false,false,false,false,false,false),
+        (false,true,false,0,true,false,0,false,false,false,false,false,false,false),   (true,false,false,0,true,false,0,false,false,false,false,false,false,false),
+        (false,false,false,0,true,true,0,false,false,false,false,false,false,false),   (false,true,false,0,false,true,0,false,false,false,false,false,false,false),
+        (false,false,true,1,false,false,0,false,false,false,false,false,false,false),  (false,false,true,2,false,false,0,false,false,false,false,false,false,false),
+        (true,true,true,1,false,true,1,false,false,false,false,false,false,false),     (true,true,true,2,false,true,2,false,false,false,false,false,false,false),
+        (false,false,false,0,false,true,1,false,false,false,false,false,false,false),  (false,false,false,0,true,false,1,false,false,false,false,false,false,false),
+        (false,false,false,0,true,false,2,false,false,false,false,false,false,false),  (true,true,true,0,false,true,0,false,false,false,false,false,false,false),
         // 1.5.5 timing combos #26-35
-        (false,false,false,0,false,false,0,true,false,false),
-        (false,false,false,0,false,false,0,false,true,false),
-        (false,false,false,0,false,false,0,false,false,true),
-        (false,false,false,0,false,false,0,true,true,false),
-        (false,false,false,0,false,false,0,true,false,true),
-        (false,false,false,0,false,false,0,false,true,true),
-        (false,false,false,0,false,false,0,true,true,true),
-        (false,true,false,0,false,false,0,true,false,false),
-        (false,true,true,0,false,false,0,false,true,false),
-        (true,false,false,0,false,false,0,false,false,true),
+        (false,false,false,0,false,false,0,true,false,false,false,false,false,false),
+        (false,false,false,0,false,false,0,false,true,false,false,false,false,false),
+        (false,false,false,0,false,false,0,false,false,true,false,false,false,false),
+        (false,false,false,0,false,false,0,true,true,false,false,false,false,false),
+        (false,false,false,0,false,false,0,true,false,true,false,false,false,false),
+        (false,false,false,0,false,false,0,false,true,true,false,false,false,false),
+        (false,false,false,0,false,false,0,true,true,true,false,false,false,false),
+        (false,true,false,0,false,false,0,true,false,false,false,false,false,false),
+        (false,true,true,0,false,false,0,false,true,false,false,false,false,false),
+        (true,false,false,0,false,false,0,false,false,true,false,false,false,false),
+        // 1.5.8 split-write + frame-format combos #36-50
+        // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
+        (false,false,false,0,false,false,0,false,false,false,true,false,false,false),
+        (false,false,false,0,false,false,0,false,false,false,false,true,false,false),
+        (false,false,false,0,false,false,0,false,false,false,false,false,true,false),
+        (false,false,false,0,false,false,0,false,false,false,false,false,false,true),
+        (false,false,false,0,true,false,0,false,false,false,true,false,false,false),
+        (false,false,false,0,false,false,0,false,true,false,true,false,false,false),
+        (false,false,false,0,false,false,0,false,false,true,true,false,false,false),
+        (false,true,false,0,false,false,0,false,false,false,true,false,false,false),
+        (false,false,false,0,true,false,0,false,false,false,false,true,false,false),
+        (false,false,false,0,true,false,0,false,false,false,false,false,false,true),
+        (false,false,false,0,true,false,0,false,false,false,false,false,true,false),
+        (false,false,false,0,false,false,0,true,false,false,true,false,false,false),
+        (true,true,true,0,false,false,0,false,false,false,true,false,false,false),
+        (false,false,false,0,false,false,1,false,false,false,true,false,false,false),
+        (false,false,false,0,false,false,2,false,false,false,true,false,false,false),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12) = c
         effectiveMDFull = mdFull
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
+        // 1.5.8: frame-format/split factors via Effective keys so manual
+        // switches are not clobbered; EALink/flush read Effective in matrix.
+        UserDefaults.standard.set(split, forKey: "duylDiagEffectiveSplitWrite")
+        UserDefaults.standard.set(noOuter, forKey: "duylDiagEffectiveNoOuter")
+        UserDefaults.standard.set(outerPlus8, forKey: "duylDiagEffectiveOuterLenPlus8")
+        UserDefaults.standard.set(inner12, forKey: "duylDiagEffectiveInner12")
         if protoMode != 0 { profile = Profile(major: protoMode == 1 ? 4 : 3) }
         log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9} 等推流={10} 节奏={11} 幂等={12}",
                  [String(matrixIndex), String(Self.matrixCombos.count - 1),
                   matchDouble ? "双字段" : "单字段", stampEcho ? "开" : "关",
                   mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
                   merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
-                  waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]))
+                  waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
+                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
         if waitStream, !streamReady {
             pendingWaits = 0
             pendingHandshake = { [weak self] in self?.sendMatrixCombo(stamp: huStamp) }
@@ -1001,16 +1026,23 @@ final class CarLifeSession {
 
     // MARK: Video
 
+    /// 1.5.8: owner backfills stream state when EA session is created
+    /// after CarPlay already started streaming (frames before session
+    /// existed never reached video(), so wait-stream could never pass).
+    func markStreamReady(backfilled: Bool = false) {
+        guard !streamReady else { return }
+        streamReady = true
+        if backfilled { log?(CWL("CarPlay推流状态回填：EA建立前已在推流")) }
+        if let pending = pendingHandshake {
+            pendingHandshake = nil; pendingWaits = 0
+            log?(CWL("CarPlay推流已到，执行挂起的握手"))
+            pending()
+        }
+    }
+
     func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
         guard active else { return }
-        if !streamReady {
-            streamReady = true
-            if let pending = pendingHandshake {
-                pendingHandshake = nil; pendingWaits = 0
-                log?(CWL("CarPlay推流已到，执行挂起的握手"))
-                pending()
-            }
-        }
+        markStreamReady()
         if !(authenticated && streaming) {
             if keyframe { cachedKeyframe = (picture, parameterSets) }
             return
