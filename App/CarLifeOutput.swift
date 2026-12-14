@@ -641,6 +641,13 @@ final class CarLifeSession {
     private var matrixIndex = -1
     private var matrixHit = false
     private var effectiveMDFull: Bool?
+    // 1.5.5 timing diagnostics: framing is byte-identical to Crelay, so the
+    // remaining suspects are timing/queueing. streamReady = first CarPlay
+    // video frame seen; pendingHandshake defers MATCH until then.
+    private var streamReady = false
+    private var pendingHandshake: (() -> Void)?
+    private var pendingWaits = 0
+    private var matrixIdempotentRepeats = 0
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -668,7 +675,23 @@ final class CarLifeSession {
             // idempotent_eap_version path); re-answer without resetting state
             // instead of tearing the EA session down into a reconnect loop.
             if profile != nil {
+                if pendingHandshake != nil {
+                    pendingWaits += 1
+                    log?(CWL("等CarPlay推流中，车机重发98305第{1}次，暂不答MATCH", [String(pendingWaits)]))
+                    if !(UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") && pendingWaits >= 3) { break }
+                    pendingHandshake = nil; pendingWaits = 0
+                }
                 if UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix"), !matrixHit {
+                    let cur = matrixIndex >= 0 && matrixIndex < Self.matrixCombos.count ? Self.matrixCombos[matrixIndex] : nil
+                    if let cur, cur.9, matrixIdempotentRepeats < 3 {
+                        matrixIdempotentRepeats += 1
+                        let m = cur.0 ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                                      : CarLifeProtoWriter().number(1, 1).data
+                        send(1, 65538, m, stamp: cur.1 ? message.stamp : 0)
+                        log?(CWL("自动矩阵组合 #{1} 幂等重答MATCH（第{2}次）", [String(matrixIndex), String(matrixIdempotentRepeats)]))
+                        break
+                    }
+                    matrixIdempotentRepeats = 0
                     // 1.5.4: HU still re-sending => previous combo failed;
                     // rotate to next combo and re-send handshake in-session.
                     matrixIndex += 1
@@ -681,7 +704,16 @@ final class CarLifeSession {
                     break
                 }
                 let major = (try? proto())?.number(1) ?? 0
-                log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
+                if UserDefaults.standard.bool(forKey: "duylDiagIdempotentMatch") {
+                    let d = UserDefaults.standard
+                    let m = d.bool(forKey: "duylDiagMatchDouble")
+                        ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                        : CarLifeProtoWriter().number(1, 1).data
+                    send(1, 65538, m, stamp: d.bool(forKey: "duylDiagStampEcho") ? message.stamp : 0)
+                    log?(CWL("车机重复发送协议版本 {1}，幂等重答 MATCH", [String(describing: major)]))
+                } else {
+                    log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
+                }
                 break
             }
             let payload = try proto()
@@ -717,31 +749,21 @@ final class CarLifeSession {
             let order = d.integer(forKey: "duylDiagOrderVariant") // 0 default 1 MD early 2 MD late
             let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
             let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
-            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5}",
-                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关"]))
-            if matchOnly {
-                // E2 (1.5.3): discriminating experiment — one single-field
-                // MATCH, one write, nothing else; repeats ignored above.
-                // Watch 60 s: if HU still re-sends 98305, MATCH itself (or
-                // EA outbound delivery) is the blocker, not the batch.
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data, stamp: stampEcho ? message.stamp : 0)
-                log?(CWL("E2 MATCH单帧已发，等待60秒观察车机是否停发98305（不发整包）"))
-                onState?(CWL("CarLife：E2 MATCH单帧实验中"))
+            let waitStream = d.bool(forKey: "duylDiagWaitStream")
+            let paced = d.bool(forKey: "duylDiagPacedSend")
+            let idempotent = d.bool(forKey: "duylDiagIdempotentMatch")
+            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
+                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
+                      waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]))
+            if waitStream, !streamReady {
+                let stamp = message.stamp
+                pendingWaits = 0
+                pendingHandshake = { [weak self] in self?.sendManualHandshake(stamp: stamp) }
+                log?(CWL("等CarPlay推流后再答MATCH（推流未到，握手已挂起）"))
+                onState?(CWL("CarLife：等CarPlay推流后握手"))
                 break
             }
-            let st = stampEcho ? message.stamp : 0
-            let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                                    : CarLifeProtoWriter().number(1, 1).data
-            if order == 1 { sendDevice(stamp: st) } // MD_INFO before MATCH
-            send(1, 65538, match, stamp: st)
-            send(1, 65563, stamp: st) // FOREGROUND 0x1001B, empty
-            send(1, 65560, stamp: st) // SCREEN_ON 0x10018, empty
-            if order == 0 { sendDevice(stamp: st) }
-            if let scheduleAfter { scheduleAfter(0.5) { [weak self] in
-                if order == 2 { self?.sendDevice(stamp: st) } // MD_INFO late, with MODULE_STATUS
-                self?.sendModuleStatus() } }
-            else { if order == 2 { sendDevice(stamp: st) }; sendModuleStatus() }
-            onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
+            sendManualHandshake(stamp: message.stamp)
         case 98343, 98307:
             if UserDefaults.standard.bool(forKey: "duylDiagMatchOnly") {
                 log?(CWL("E2 MATCH单帧实验中，忽略 {1} 不发 MD_INFO", [String(message.id)]))
@@ -837,51 +859,111 @@ final class CarLifeSession {
         }
     }
 
+    /// Manual (non-matrix) handshake, honouring diagnostic toggles.
+    private func sendManualHandshake(stamp huStamp: Int) {
+        let d = UserDefaults.standard
+        let stampEcho = d.bool(forKey: "duylDiagStampEcho")
+        let order = d.integer(forKey: "duylDiagOrderVariant")
+        let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
+        let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
+        let paced = d.bool(forKey: "duylDiagPacedSend")
+        if matchOnly {
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).data, stamp: stampEcho ? huStamp : 0)
+            log?(CWL("E2 MATCH单帧已发，等待60秒观察车机是否停发98305（不发整包）"))
+            onState?(CWL("CarLife：E2 MATCH单帧实验中"))
+            return
+        }
+        let st = stampEcho ? huStamp : 0
+        let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                                : CarLifeProtoWriter().number(1, 1).data
+        sendBatch(match: match, stamp: st, order: order, paced: paced)
+        onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
+    }
+
+    /// Whole handshake batch. Paced (1.5.5): MATCH, wait 300 ms, then
+    /// FOREGROUND/SCREEN_ON/MD_INFO 100 ms apart; MODULE_STATUS +500 ms
+    /// after the last frame. Non-paced keeps the immediate batch.
+    private func sendBatch(match: Data, stamp st: Int, order: Int, paced: Bool) {
+        var steps: [(isMatch: Bool, run: () -> Void)] = []
+        if order == 1 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
+        steps.append((true, { [weak self] in self?.send(1, 65538, match, stamp: st) }))
+        steps.append((false, { [weak self] in self?.send(1, 65563, stamp: st) }))
+        steps.append((false, { [weak self] in self?.send(1, 65560, stamp: st) }))
+        if order == 0 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
+        let finish: () -> Void = { [weak self] in
+            if order == 2 { self?.sendDevice(stamp: st) }
+            self?.sendModuleStatus()
+        }
+        guard paced, let scheduleAfter else {
+            steps.forEach { $0.run() }
+            if let scheduleAfter { scheduleAfter(0.5, finish) } else { finish() }
+            return
+        }
+        log?(CWL("节奏发送：MATCH后等300ms，帧间100ms"))
+        var delay = 0.0
+        for step in steps {
+            if delay == 0 { step.run() } else { scheduleAfter(delay, step.run) }
+            delay += step.isMatch ? 0.3 : 0.1
+        }
+        scheduleAfter(delay + 0.4, finish)
+    }
+
     private func d_matrixOn() -> Bool { UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") }
 
-    /// 1.5.4 auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
-    /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x). Base first,
-    /// then single-factor, then pairs; HU repeat of 98305 advances combo.
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int)] = [
-        (false,false,false,0,false,false,0), (true,false,false,0,false,false,0),
-        (false,true,false,0,false,false,0),  (false,false,true,0,false,false,0),
-        (false,false,false,1,false,false,0), (false,false,false,2,false,false,0),
-        (false,false,false,0,true,false,0),  (false,false,false,0,false,true,0),
-        (false,false,false,0,false,false,1), (false,false,false,0,false,false,2),
-        (true,true,false,0,false,false,0),   (true,false,true,0,false,false,0),
-        (false,true,true,0,false,false,0),   (true,true,true,0,false,false,0),
-        (false,true,false,0,true,false,0),   (true,false,false,0,true,false,0),
-        (false,false,false,0,true,true,0),   (false,true,false,0,false,true,0),
-        (false,false,true,1,false,false,0),  (false,false,true,2,false,false,0),
-        (true,true,true,1,false,true,1),     (true,true,true,2,false,true,2),
-        (false,false,false,0,false,true,1),  (false,false,false,0,true,false,1),
-        (false,false,false,0,true,false,2),  (true,true,true,0,false,true,0),
+    /// Auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
+    /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x,
+    /// waitStream, paced, idempotent) — timing factors added 1.5.5 (#26+).
+    /// HU repeat advances combo (idempotent combos re-answer first).
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool)] = [
+        (false,false,false,0,false,false,0,false,false,false), (true,false,false,0,false,false,0,false,false,false),
+        (false,true,false,0,false,false,0,false,false,false),  (false,false,true,0,false,false,0,false,false,false),
+        (false,false,false,1,false,false,0,false,false,false), (false,false,false,2,false,false,0,false,false,false),
+        (false,false,false,0,true,false,0,false,false,false),  (false,false,false,0,false,true,0,false,false,false),
+        (false,false,false,0,false,false,1,false,false,false), (false,false,false,0,false,false,2,false,false,false),
+        (true,true,false,0,false,false,0,false,false,false),   (true,false,true,0,false,false,0,false,false,false),
+        (false,true,true,0,false,false,0,false,false,false),   (true,true,true,0,false,false,0,false,false,false),
+        (false,true,false,0,true,false,0,false,false,false),   (true,false,false,0,true,false,0,false,false,false),
+        (false,false,false,0,true,true,0,false,false,false),   (false,true,false,0,false,true,0,false,false,false),
+        (false,false,true,1,false,false,0,false,false,false),  (false,false,true,2,false,false,0,false,false,false),
+        (true,true,true,1,false,true,1,false,false,false),     (true,true,true,2,false,true,2,false,false,false),
+        (false,false,false,0,false,true,1,false,false,false),  (false,false,false,0,true,false,1,false,false,false),
+        (false,false,false,0,true,false,2,false,false,false),  (true,true,true,0,false,true,0,false,false,false),
+        // 1.5.5 timing combos #26-35
+        (false,false,false,0,false,false,0,true,false,false),
+        (false,false,false,0,false,false,0,false,true,false),
+        (false,false,false,0,false,false,0,false,false,true),
+        (false,false,false,0,false,false,0,true,true,false),
+        (false,false,false,0,false,false,0,true,false,true),
+        (false,false,false,0,false,false,0,false,true,true),
+        (false,false,false,0,false,false,0,true,true,true),
+        (false,true,false,0,false,false,0,true,false,false),
+        (false,true,true,0,false,false,0,false,true,false),
+        (true,false,false,0,false,false,0,false,false,true),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent) = c
         effectiveMDFull = mdFull
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
         if protoMode != 0 { profile = Profile(major: protoMode == 1 ? 4 : 3) }
-        log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9}",
+        log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9} 等推流={10} 节奏={11} 幂等={12}",
                  [String(matrixIndex), String(Self.matrixCombos.count - 1),
                   matchDouble ? "双字段" : "单字段", stampEcho ? "开" : "关",
                   mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
-                  merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动"]))
+                  merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
+                  waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]))
+        if waitStream, !streamReady {
+            pendingWaits = 0
+            pendingHandshake = { [weak self] in self?.sendMatrixCombo(stamp: huStamp) }
+            log?(CWL("自动矩阵组合 #{1} 等CarPlay推流后再答MATCH", [String(matrixIndex)]))
+            return
+        }
         let st = stampEcho ? huStamp : 0
         let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
                                 : CarLifeProtoWriter().number(1, 1).data
         if matchOnly { send(1, 65538, match, stamp: st); return }
-        if order == 1 { sendDevice(stamp: st) }
-        send(1, 65538, match, stamp: st)
-        send(1, 65563, stamp: st)
-        send(1, 65560, stamp: st)
-        if order == 0 { sendDevice(stamp: st) }
-        if let scheduleAfter { scheduleAfter(0.5) { [weak self] in
-            if order == 2 { self?.sendDevice(stamp: st) }
-            self?.sendModuleStatus() } }
-        else { if order == 2 { sendDevice(stamp: st) }; sendModuleStatus() }
+        sendBatch(match: match, stamp: st, order: order, paced: paced)
     }
 
     private func established(reason: String) {
@@ -921,6 +1003,14 @@ final class CarLifeSession {
 
     func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
         guard active else { return }
+        if !streamReady {
+            streamReady = true
+            if let pending = pendingHandshake {
+                pendingHandshake = nil; pendingWaits = 0
+                log?(CWL("CarPlay推流已到，执行挂起的握手"))
+                pending()
+            }
+        }
         if !(authenticated && streaming) {
             if keyframe { cachedKeyframe = (picture, parameterSets) }
             return

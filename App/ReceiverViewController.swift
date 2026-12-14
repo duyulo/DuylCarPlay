@@ -217,6 +217,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagMatchDoubleSwitch = UISwitch()
     private let diagMatchOnlySwitch = UISwitch()
     private let diagAutoMatrixSwitch = UISwitch()
+    private let diagNoOuterSwitch = UISwitch()
+    private let diagOuterLenPlus8Switch = UISwitch()
+    private let diagInner12Switch = UISwitch()
+    private let diagWaitStreamSwitch = UISwitch()
+    private let diagPacedSendSwitch = UISwitch()
+    private let diagIdempotentSwitch = UISwitch()
     private let diagOrderControl = ChoiceMenu(items: [CWL("默认顺序"), CWL("MD_INFO提前"), CWL("MD_INFO延后")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -3364,7 +3370,10 @@ extension ReceiverViewController {
         carLifeCustomVersionField.text = defaults.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0"
         for (sw, key) in [(diagStampEchoSwitch, "duylDiagStampEcho"), (diagMDInfoFullSwitch, "duylDiagMDInfoFull"),
                           (diagMatchDoubleSwitch, "duylDiagMatchDouble"), (diagMatchOnlySwitch, "duylDiagMatchOnly"),
-                          (diagAutoMatrixSwitch, "duylDiagAutoMatrix")] {
+                          (diagAutoMatrixSwitch, "duylDiagAutoMatrix"), (diagNoOuterSwitch, "duylDiagNoOuter"),
+                          (diagOuterLenPlus8Switch, "duylDiagOuterLenPlus8"), (diagInner12Switch, "duylDiagInner12"),
+                          (diagWaitStreamSwitch, "duylDiagWaitStream"), (diagPacedSendSwitch, "duylDiagPacedSend"),
+                          (diagIdempotentSwitch, "duylDiagIdempotentMatch")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -5426,6 +5435,12 @@ extension ReceiverViewController {
                     .control(CWL("诊断：MATCH双字段"), icon: ("stethoscope", .systemOrange), diagMatchDoubleSwitch),
                     .control(CWL("诊断：MATCH单帧"), icon: ("stethoscope", .systemOrange), diagMatchOnlySwitch),
                     .control(CWL("诊断：自动矩阵（全因素轮换）"), icon: ("stethoscope", .systemOrange), diagAutoMatrixSwitch),
+                    .control(CWL("诊断：裸内帧无外头"), icon: ("stethoscope", .systemOrange), diagNoOuterSwitch),
+                    .control(CWL("诊断：外头长度含自身"), icon: ("stethoscope", .systemOrange), diagOuterLenPlus8Switch),
+                    .control(CWL("诊断：内头统一12字节"), icon: ("stethoscope", .systemOrange), diagInner12Switch),
+                    .control(CWL("诊断：等推流后答MATCH"), icon: ("stethoscope", .systemOrange), diagWaitStreamSwitch),
+                    .control(CWL("诊断：节奏发送"), icon: ("stethoscope", .systemOrange), diagPacedSendSwitch),
+                    .control(CWL("诊断：幂等重答MATCH"), icon: ("stethoscope", .systemOrange), diagIdempotentSwitch),
                     .note(carLifeStatus)
                 ])
             ]

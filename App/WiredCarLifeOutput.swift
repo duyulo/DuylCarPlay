@@ -122,7 +122,7 @@ final class WiredCarLifeOutput: NSObject {
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         self.session = session
         // One EA stream carries every channel; attach a link per channel sharing the stream.
-        for channel in 1...7 { session.attach(EALink(channel: channel, owner: self)) }
+        for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
         let run = generation
@@ -249,7 +249,7 @@ final class WiredCarLifeOutput: NSObject {
             let bytes = [UInt8](inbound.prefix(8))
             func be32(_ at: Int) -> Int { Int(UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8 | UInt32(bytes[at + 3])) }
             let channel = be32(0), innerLength = be32(4)
-            guard (1...7).contains(channel), innerLength >= 8, innerLength <= 4 * 1024 * 1024 else {
+            guard [1, 2, 3, 5, 6].contains(channel), innerLength >= 8, innerLength <= 0x800000 else { // Crelay take dispatch+cap
                 // Not an EA-wrapped frame. A bare 33-byte MFiSAP request is the only
                 // other expected inbound shape; answer it once, raw, with the identity.
                 if !authAnswered, session?.authenticated != true, inbound.count == 33, inbound.first == 1,
@@ -326,11 +326,26 @@ private final class EALink: CarLifeLink {
     func write(_ data: Data) {
         lastWrite = .now()
         // EA multiplex wrap: [BE32 channel][BE32 inner length] + standard frame.
-        var wrapped = Data(capacity: data.count + 8)
-        for value in [UInt32(channel), UInt32(data.count)] {
+        // Confirmed byte-identical to Crelay WiredCarLifeFraming.encode (1.5.5).
+        // Diagnostic variants (default off): bare inner frame, outer length
+        // including the outer header itself, inner header widened to 12 bytes.
+        let d = UserDefaults.standard
+        var inner = data
+        if d.bool(forKey: "duylDiagInner12"), channel == 1 || channel == 6, data.count >= 8 {
+            var widened = Data()
+            for value in [UInt32(max(0, data.count - 8)), UInt32(data[2]) << 8 | UInt32(data[3])] {
+                withUnsafeBytes(of: value.bigEndian) { widened.append(contentsOf: $0) }
+            }
+            widened.append(data.dropFirst(4))
+            inner = widened
+        }
+        if d.bool(forKey: "duylDiagNoOuter") { owner?.enqueue(inner); return }
+        let declared = inner.count + (d.bool(forKey: "duylDiagOuterLenPlus8") ? 8 : 0)
+        var wrapped = Data(capacity: inner.count + 8)
+        for value in [UInt32(channel), UInt32(declared)] {
             withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }
         }
-        wrapped.append(data)
+        wrapped.append(inner)
         owner?.enqueue(wrapped)
     }
     func close() {}
