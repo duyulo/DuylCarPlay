@@ -44,6 +44,7 @@ final class WiredCarLifeOutput: NSObject {
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onMatrixProgress: ((MatrixProgress) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
@@ -126,6 +127,7 @@ final class WiredCarLifeOutput: NSObject {
         let session = CarLifeSession(peer: acc.name, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
         session.log = { [weak self] in self?.log("CarLife 有线 \($0)") }
         session.onState = { [weak self] in self?.state($0) }
+        session.onMatrixProgress = { [weak self] p in DispatchQueue.main.async { self?.onMatrixProgress?(p) } }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
@@ -134,17 +136,22 @@ final class WiredCarLifeOutput: NSObject {
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
+        // 1.6.2 experiment: pre-handshake content at EA open (default none).
+        session.sendPreHandshake(mode: UserDefaults.standard.integer(forKey: "duylDiagPreHandshake"))
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
         let run = generation
         let thread = Thread { [weak self] in
             guard let self, let input = ea.inputStream, let output = ea.outputStream else { return }
             input.delegate = self; output.delegate = self
-            input.schedule(in: .current, forMode: .default)
-            output.schedule(in: .current, forMode: .default)
+            // 1.6.2 experiment: both reference apps reference
+            // NSRunLoopCommonModes; ours used .default. Switchable.
+            let mode: RunLoop.Mode = UserDefaults.standard.bool(forKey: "duylDiagRunLoopCommon") ? .common : .default
+            input.schedule(in: .current, forMode: mode)
+            output.schedule(in: .current, forMode: mode)
             input.open(); output.open()
             while self.generation == run, self.eaSession != nil {
-                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+                RunLoop.current.run(mode: mode, before: Date(timeIntervalSinceNow: 0.25))
             }
             input.close(); output.close()
         }

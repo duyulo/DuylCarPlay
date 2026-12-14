@@ -103,6 +103,7 @@ final class NativeReceiver {
     private lazy var carLinkDirect = CarLinkDirect(queue: queue)
     private lazy var carLink = CarLinkRelay(queue: queue)
     var onCarLifeState: ((String) -> Void)?
+    var onMatrixProgress: ((MatrixProgress) -> Void)?
     var onCarLinkState: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
@@ -379,6 +380,7 @@ final class NativeReceiver {
             if configuration.carLifeWiredEnabled {
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
                 self.wiredCarLife.onState = { [weak self] in self?.onCarLifeState?($0) }
+                self.wiredCarLife.onMatrixProgress = { [weak self] in self?.onMatrixProgress?($0) }
                 self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
                 self.wiredCarLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
@@ -392,6 +394,7 @@ final class NativeReceiver {
             if configuration.carLifeEnabled {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
                 self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
+                self.carLife.onMatrixProgress = { [weak self] in self?.onMatrixProgress?($0) }
                 self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.carLife.onControl = { [weak self] in self?.press($0) }
                 self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }

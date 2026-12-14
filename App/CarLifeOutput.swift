@@ -15,6 +15,18 @@ import Darwin
 /// channel), announces itself with a one-byte UDP datagram to port 7999, and the head unit
 /// connects in. Video is H.264 Annex-B on channel 2. CarLife carries no audio: sound stays on the
 /// iPhone and reaches the car over its Bluetooth link.
+/// Auto-matrix progress for the home progress bar (1.6.2).
+struct MatrixProgress {
+    var current: Int          // combo index being tested (0-based)
+    var total: Int
+    var hit: Bool = false
+    var finished: Bool = false // all combos ran, no hit
+    var holdRestart: Bool = false
+    var etaSeconds: Int = 0
+    var percent: Int { total > 0 ? min(100, (current + 1) * 100 / total) : 0 }
+    var fraction: Float { total > 0 ? Float(current + 1) / Float(total) : 0 }
+}
+
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -36,6 +48,7 @@ final class CarLifeOutput {
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onMatrixProgress: ((MatrixProgress) -> Void)?
     /// Every finger the head unit holds, normalized 0…1; an empty list releases them.
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
@@ -132,6 +145,7 @@ final class CarLifeOutput {
         let session = CarLifeSession(peer: peer, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
         session.log = { [weak self] in self?.log("CarLife \($0)") }
         session.onState = { [weak self] in self?.state($0) }
+        session.onMatrixProgress = { [weak self] p in DispatchQueue.main.async { self?.onMatrixProgress?(p) } }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
@@ -171,6 +185,28 @@ final class CarLifeOutput {
         session.close(reason: failure)
         self.session = nil
         state(CWL("CarLife：{1}，正在等待车机重新连接", [String(describing: failure)]))
+    }
+
+    /// 1.6.2 experiment: feature-config flags early (normally only after
+    /// auth 98380). Same payload as the post-auth send; timing is the variable.
+    private func sendFeatureConfig() {
+        let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
+        var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
+        for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
+        send(1, 65617, writer.data)
+    }
+
+    /// 1.6.2 experiment: content sent at EA open, before HU version frame
+    /// (ours normally sends nothing first). 1=FOREGROUND+SCREEN_ON,
+    /// 2=MODULE_STATUS, 3=MATCH single-field.
+    func sendPreHandshake(mode: Int) {
+        switch mode {
+        case 1: send(1, 65563); send(1, 65560)
+        case 2: sendModuleStatus(force: true)
+        case 3: send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+        default: return
+        }
+        log?(CWL("握手前预发模式 {1}（EA 打开即发，不等车机版本帧）", [String(mode)]))
     }
 
     // MARK: Video
@@ -632,6 +668,7 @@ final class CarLifeSession {
 
     var log: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onMatrixProgress: ((MatrixProgress) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
@@ -641,6 +678,10 @@ final class CarLifeSession {
     private var matrixIndex = -1
     private var matrixHit = false
     private var effectiveMDFull: Bool?
+    // 1.6.2 matrix-external factors (nil = manual switch value).
+    private var effectiveModuleTiming: Int?
+    private var effectiveMDVersion: Int?
+    private var effectiveEarlyExtras: Int?
     // 1.5.5 timing diagnostics: framing is byte-identical to Crelay, so the
     // remaining suspects are timing/queueing. streamReady = first CarPlay
     // video frame seen; pendingHandshake defers MATCH until then.
@@ -653,6 +694,23 @@ final class CarLifeSession {
     private var matrixSilenceUntil: DispatchTime?
     private var matrixSilenceRepeats = 0
     private var matrixHoldSession = false
+    private var matrixStartedAt: DispatchTime?
+    private var matrixStartIndex = 0
+    /// Emit home progress: current/total, ETA from measured per-combo pace
+    /// (nominal 3.5 s/combo before the first combo completes).
+    private func emitMatrixProgress(hit: Bool = false, finished: Bool = false, holdRestart: Bool = false) {
+        let total = Self.matrixCombos.count
+        let current = min(max(matrixIndex, 0), total - 1)
+        let remaining = max(0, total - 1 - current)
+        var eta = Int(Double(remaining) * 3.5)
+        if let started = matrixStartedAt {
+            let done = current - matrixStartIndex
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+            if done > 0 { eta = Int(elapsed / Double(done) * Double(remaining)) }
+        }
+        onMatrixProgress?(MatrixProgress(current: current, total: total, hit: hit,
+                                         finished: finished, holdRestart: holdRestart, etaSeconds: eta))
+    }
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -668,9 +726,16 @@ final class CarLifeSession {
     func receive(_ wire: CarLifeMessage) throws {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
-        guard profile != nil || message.id == 98305 else { return }
+        guard profile != nil || message.id == 98305 else {
+            // 1.6.2: OpenXPlay handles message/statistics.before_version;
+            // log (never silently drop) so a car log shows pre-version ids.
+            log?(CWL("版本帧前收到命令 ch{1} id={2} len={3}（未应答，待确证）",
+                     [String(message.channel), String(message.id), String(message.payload.count)]))
+            return
+        }
         if matrixIndex >= 0, !matrixHit, message.id != 98305 {
             matrixHit = true
+            emitMatrixProgress(hit: true)
             log?(CWL("★★★ 自动矩阵命中组合 #{1}：车机发新命令 id={2}，停发98305/推进握手 ★★★", [String(matrixIndex), String(message.id)]))
         }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
@@ -709,7 +774,7 @@ final class CarLifeSession {
                     matrixIndex += 1
                     if matrixIndex >= Self.matrixCombos.count {
                         log?(CWL("自动矩阵 {1} 组全部跑完仍未命中", [String(Self.matrixCombos.count)]))
-                        matrixHit = true; break
+                        matrixHit = true; emitMatrixProgress(finished: true); break
                     }
                     deviceSent = false
                     sendMatrixCombo(stamp: message.stamp)
@@ -750,6 +815,7 @@ final class CarLifeSession {
             if d_matrixOn() {
                 matrixIndex = min(max(0, UserDefaults.standard.integer(forKey: "duylDiagMatrixResumeIndex")), Self.matrixCombos.count - 1)
                 matrixHit = false; matrixHoldSession = false
+                matrixStartedAt = DispatchTime.now(); matrixStartIndex = matrixIndex
                 if matrixIndex > 0 { log?(CWL("自动矩阵从组合 #{1} 继续（实验组重启续跑）", [String(matrixIndex)])) }
                 sendMatrixCombo(stamp: message.stamp)
                 onState?(CWL("CarLife：自动矩阵测试中（共 {1} 组）", [String(Self.matrixCombos.count)]))
@@ -773,10 +839,15 @@ final class CarLifeSession {
             let btId = d.bool(forKey: "duylDiagBluetoothIdentity")
             let eaTiming = d.integer(forKey: "duylDiagEATiming")
             let publishMode = d.integer(forKey: "duylDiagPublishMode")
+            let runLoopCommon = d.bool(forKey: "duylDiagRunLoopCommon")
+            let preHandshake = d.integer(forKey: "duylDiagPreHandshake")
+            let moduleTiming = d.integer(forKey: "duylDiagModuleTiming")
+            let mdVersion = d.integer(forKey: "duylDiagMDVersion")
+            let earlyExtras = d.integer(forKey: "duylDiagEarlyExtras")
             log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
                      [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
                       waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
+                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras) 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
             if waitStream, !streamReady {
                 let stamp = message.stamp
                 pendingWaits = 0
@@ -906,7 +977,12 @@ final class CarLifeSession {
     /// FOREGROUND/SCREEN_ON/MD_INFO 100 ms apart; MODULE_STATUS +500 ms
     /// after the last frame. Non-paced keeps the immediate batch.
     private func sendBatch(match: Data, stamp st: Int, order: Int, paced: Bool) {
+        // 1.6.2: module-status timing (OpenXPlay earlyModuleStatus) and
+        // early extras (feature-config flags / ch1 heartbeat pre-auth).
+        let moduleTiming = effectiveModuleTiming ?? UserDefaults.standard.integer(forKey: "duylDiagModuleTiming")
+        let earlyExtras = effectiveEarlyExtras ?? UserDefaults.standard.integer(forKey: "duylDiagEarlyExtras")
         var steps: [(isMatch: Bool, run: () -> Void)] = []
+        if moduleTiming == 1 { steps.append((false, { [weak self] in self?.sendModuleStatus(force: true) })) }
         if order == 1 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
         steps.append((true, { [weak self] in self?.send(1, 65538, match, stamp: st) }))
         steps.append((false, { [weak self] in self?.send(1, 65563, stamp: st) }))
@@ -914,8 +990,11 @@ final class CarLifeSession {
         if order == 0 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
         let finish: () -> Void = { [weak self] in
             if order == 2 { self?.sendDevice(stamp: st) }
-            self?.sendModuleStatus()
+            if moduleTiming == 0 { self?.sendModuleStatus() }
+            if earlyExtras == 1 || earlyExtras == 3 { self?.sendFeatureConfig() }
+            if earlyExtras == 2 || earlyExtras == 3 { self?.send(1, 131074) }
         }
+        if moduleTiming == 2 { steps.append((false, { [weak self] in self?.sendModuleStatus(force: true) })) }
         guard paced, let scheduleAfter else {
             steps.forEach { $0.run() }
             if let scheduleAfter { scheduleAfter(0.5, finish) } else { finish() }
@@ -938,96 +1017,123 @@ final class CarLifeSession {
     /// outerLenPlus8, inner12, silence15, eventSplit, btIdentity, eaTiming, publishMode) — 1.6.1 session groups first.
     /// HU repeat advances combo (idempotent combos re-answer first;
     /// silence combo holds repeats for 15 s before advancing).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int)] = [
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int, Int, Int, Int, Int, Int)] = [
+    // 1.6.2 matrix-external factors first (runLoopCommon, preHandshake
+    // 0none/1FG+SCREEN/2MODULE/3MATCH, moduleTiming 0+500ms/1before
+    // MATCH/2immediate/3omit, mdVersion 0custom/1=2.0.0/2omit,
+    // earlyExtras 0none/1feature-config/2heartbeat/3both).
+    // runLoop/preHandshake are session-level (restart-resume like 1.6.1).
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,2,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,3,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,2,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,3,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,1,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,2,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,1),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,2),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,1,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,1,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,1,3),
     // 1.6.1 EXPERIMENT session-level groups first (btIdentity, eaTiming
     // 0pairing-after/1before/2after-stream, publish 0both/1endpoint/2none).
     // Mismatch with applied session holds matrix and resumes after restart.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2,0,0,0,0,0),
     // 1.6.0: A single MATCH + 15 s absolute silence, B hasSpace-event
     // split-write, then 1.5.9 order unchanged (#2-52). Total 53.
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0,0,0,0,0,0),
     // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
-    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0),
     // legacy combos (pre-1.5.8 order preserved)
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0),
-    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0),
-    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0),
-    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0),
-    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0),
-    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
+    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode, runLoopCommon, preHandshake, moduleTiming, mdVersion, earlyExtras) = c
         let dflt = UserDefaults.standard
         if btId != dflt.integer(forKey: "duylDiagAppliedBT") || eaTiming != dflt.integer(forKey: "duylDiagAppliedEA")
-            || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish") {
+            || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish")
+            || runLoopCommon != dflt.integer(forKey: "duylDiagAppliedRunLoop")
+            || preHandshake != dflt.integer(forKey: "duylDiagAppliedPreHandshake") {
             dflt.set(btId == 1, forKey: "duylDiagBluetoothIdentity")
             dflt.set(eaTiming, forKey: "duylDiagEATiming")
             dflt.set(publishMode, forKey: "duylDiagPublishMode")
+            dflt.set(runLoopCommon == 1, forKey: "duylDiagRunLoopCommon")
+            dflt.set(preHandshake, forKey: "duylDiagPreHandshake")
             dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
             matrixHoldSession = true
-            log?(CWL("实验组组合 #{1} 会话因素（蓝牙身份={2} EA时机={3} publish={4}）与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
-                     [String(matrixIndex), String(btId), String(eaTiming), String(publishMode)]))
+            log?(CWL("实验组组合 #{1} 会话因素（蓝牙身份={2} EA时机={3} publish={4} RunLoopCommon={5} 握手前预发={6}）与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
+                     [String(matrixIndex), String(btId), String(eaTiming), String(publishMode), String(runLoopCommon), String(preHandshake)]))
             onState?(CWL("CarLife：实验组需重启会话（组合 #{1}）", [String(matrixIndex)]))
+            emitMatrixProgress(holdRestart: true)
             return
         }
         matrixHoldSession = false
         dflt.removeObject(forKey: "duylDiagMatrixResumeIndex")
         effectiveMDFull = mdFull
+        effectiveModuleTiming = moduleTiming
+        effectiveMDVersion = mdVersion
+        effectiveEarlyExtras = earlyExtras
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
         // 1.5.8: frame-format/split factors via Effective keys so manual
         // switches are not clobbered; EALink/flush read Effective in matrix.
@@ -1043,7 +1149,8 @@ final class CarLifeSession {
                   mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
                   merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
                   waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关")")
+                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关") RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras)")
+        emitMatrixProgress()
         if waitStream, !streamReady {
             pendingWaits = 0
             pendingHandshake = { [weak self] in self?.sendMatrixCombo(stamp: huStamp) }
@@ -1080,21 +1187,48 @@ final class CarLifeSession {
                  .text(12, Self.brand).text(15, "Relay").text(16, "unknown")
                  .text(21, "REL").text(22, "1").text(23, "1")
         }
-        send(1, 65540, w.text(4, Self.brand).text(14, Self.model)
-            .text(20, Self.sdk).text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0").data, stamp: stamp)
+        // 1.6.2: MD_INFO field24 version variants 0=custom(4.0.0) 1=2.0.0
+        // (match HU declaration) 2=omit field entirely.
+        let mdVersion = effectiveMDVersion ?? UserDefaults.standard.integer(forKey: "duylDiagMDVersion")
+        w = w.text(4, Self.brand).text(14, Self.model).text(20, Self.sdk)
+        if mdVersion == 1 { w = w.text(24, "2.0.0") }
+        else if mdVersion != 2 { w = w.text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0") }
+        send(1, 65540, w.data, stamp: stamp)
         deviceSent = true
     }
 
     /// MODULE_STATUS 0x10026: cnt=7, (moduleID,statusID) pairs per headswap
     /// CarLife 2.0 handshake doc (major>=2); 44-byte body.
-    private func sendModuleStatus() {
-        guard active, profile != nil else { return }
+    private func sendModuleStatus(force: Bool = false) {
+        guard active, force || profile != nil else { return }
         let modules: [Int64] = [1, 2, 3, 4, 6, 8, 9]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, 0).data)
         }
         send(1, 65574, writer.data)
+    }
+
+    /// 1.6.2 experiment: feature-config flags early (normally only after
+    /// auth 98380). Same payload as the post-auth send; timing is the variable.
+    private func sendFeatureConfig() {
+        let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
+        var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
+        for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
+        send(1, 65617, writer.data)
+    }
+
+    /// 1.6.2 experiment: content sent at EA open, before HU version frame
+    /// (ours normally sends nothing first). 1=FOREGROUND+SCREEN_ON,
+    /// 2=MODULE_STATUS, 3=MATCH single-field.
+    func sendPreHandshake(mode: Int) {
+        switch mode {
+        case 1: send(1, 65563); send(1, 65560)
+        case 2: sendModuleStatus(force: true)
+        case 3: send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+        default: return
+        }
+        log?(CWL("握手前预发模式 {1}（EA 打开即发，不等车机版本帧）", [String(mode)]))
     }
 
     // MARK: Video

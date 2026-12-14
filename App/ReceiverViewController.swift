@@ -236,6 +236,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagBluetoothIdentitySwitch = UISwitch()
     private let diagEATimingControl = ChoiceMenu(items: [CWL("配对后打开"), CWL("配对前打开"), CWL("推流后打开")])
     private let diagPublishControl = ChoiceMenu(items: [CWL("双开"), CWL("仅端点"), CWL("全关")])
+    /// 1.6.2 matrix-external factors.
+    private let diagRunLoopCommonSwitch = UISwitch()
+    private let diagPreHandshakeControl = ChoiceMenu(items: [CWL("不预发"), CWL("预发前台+亮屏"), CWL("预发模块状态"), CWL("预发MATCH")])
+    private let diagModuleTimingControl = ChoiceMenu(items: [CWL("整包后500ms"), CWL("MATCH前"), CWL("整包内立即"), CWL("不发")])
+    private let diagMDVersionControl = ChoiceMenu(items: [CWL("自定义4.0.0"), CWL("2.0.0"), CWL("省略字段")])
+    private let diagEarlyExtrasControl = ChoiceMenu(items: [CWL("无"), CWL("特性配置"), CWL("心跳"), CWL("两者")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -461,6 +467,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
+    // 1.6.2 auto-matrix progress (home): label + bar + detail, hidden until matrix runs.
+    private let matrixProgressStack = UIStackView()
+    private let matrixProgressTitle = UILabel()
+    private let matrixProgressBar = UIProgressView(progressViewStyle: .bar)
+    private let matrixProgressDetail = UILabel()
+    // 1.6.2 self-stop guard: while the auto-matrix is running (started, not
+    // hit/finished/hold-restart), non-manual stop() calls are refused and
+    // logged instead of killing the matrix mid-run (1.5.8 stopped itself at
+    // combo #31 with no preceding log line). Manual stop stays available:
+    // the start/stop button (toggleReceiver) and an explicit restart.
+    private var matrixGuardActive = false
+    private var matrixGuardTimer: Timer?
     private let startupHint = UILabel()
     private var startupHintTask: DispatchWorkItem?
     private var startupHintGeneration = UUID()
@@ -698,6 +716,77 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         carLifeStatus.text = message
         carLifeCardStatus.text = message
     }
+    /// Home auto-matrix progress: current/total, bar, percent, ETA; hit highlighted.
+    private func updateMatrixProgress(_ p: MatrixProgress) {
+        matrixProgressStack.isHidden = false
+        if p.hit || p.finished || p.holdRestart {
+            disarmMatrixGuard(reason: p.hit ? "矩阵命中" : p.finished ? "矩阵跑完" : "实验组需重启")
+        } else {
+            armMatrixGuard()
+        }
+        let green = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
+        if p.hit {
+            matrixProgressTitle.text = CWL("★★★ 自动矩阵命中组合 #{1} ★★★", [String(p.current)])
+            matrixProgressTitle.textColor = green
+            matrixProgressBar.progressTintColor = green
+            matrixProgressBar.setProgress(1, animated: true)
+            matrixProgressStack.backgroundColor = green.withAlphaComponent(0.22)
+            matrixProgressDetail.text = CWL("车机已发新命令，握手推进中（第 {1}/{2} 组）", [String(p.current + 1), String(p.total)])
+        } else if p.finished {
+            matrixProgressTitle.text = CWL("自动矩阵 {1} 组全部跑完，未命中", [String(p.total)])
+            matrixProgressTitle.textColor = .systemOrange
+            matrixProgressBar.progressTintColor = .systemOrange
+            matrixProgressBar.setProgress(1, animated: true)
+            matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
+            matrixProgressDetail.text = CWL("导出日志发给臣判读")
+        } else if p.holdRestart {
+            matrixProgressTitle.text = CWL("自动矩阵组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
+            matrixProgressTitle.textColor = .systemOrange
+            matrixProgressBar.progressTintColor = .systemOrange
+            matrixProgressBar.setProgress(p.fraction, animated: true)
+            matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
+            matrixProgressDetail.text = CWL("实验组需重启会话：停止后重新启动，自动从本组继续")
+        } else {
+            matrixProgressTitle.text = CWL("自动矩阵测试中 组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
+            matrixProgressTitle.textColor = .white
+            matrixProgressBar.progressTintColor = green
+            matrixProgressBar.setProgress(p.fraction, animated: true)
+            matrixProgressStack.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            let eta = p.etaSeconds >= 60 ? CWL("约 {1} 分 {2} 秒", [String(p.etaSeconds / 60), String(p.etaSeconds % 60)])
+                                         : CWL("约 {1} 秒", [String(p.etaSeconds)])
+            matrixProgressDetail.text = CWL("第 {1}/{2} 组，预计剩余 {3}，请勿拔线", [String(p.current + 1), String(p.total), eta])
+        }
+    }
+    /// Matrix keep-alive: idle timer off, silent-audio keep-alive held, and a
+    /// 5 s watchdog that re-asserts both (a route change / session reset can
+    /// silently drop either; BackgroundKeepAlive has its own 2 s watchdog,
+    /// this one covers the switch being off and the idle timer).
+    private func armMatrixGuard() {
+        guard running else { return }
+        if !matrixGuardActive {
+            matrixGuardActive = true
+            log(CWL("自动矩阵保活已开启：非手动停止将被拦截并记录来源"))
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+        if !keepAlive.isRunning { keepAlive.start() }
+        guard matrixGuardTimer == nil else { return }
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self, self.matrixGuardActive, self.running else { return }
+            UIApplication.shared.isIdleTimerDisabled = true
+            if !self.keepAlive.isRunning {
+                self.log(CWL("自动矩阵保活：后台保持已掉线，正在恢复"))
+                self.keepAlive.start()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        matrixGuardTimer = timer
+    }
+    private func disarmMatrixGuard(reason: String) {
+        guard matrixGuardActive || matrixGuardTimer != nil else { return }
+        matrixGuardActive = false
+        matrixGuardTimer?.invalidate(); matrixGuardTimer = nil
+        log(CWL("自动矩阵保活已解除（{1}）", [reason]))
+    }
     struct DisplayPlan: Equatable {
         var width: Int; var height: Int; var fps: Int; var codec: VideoCodec; var iconWidthMM: Int
     }
@@ -816,7 +905,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !running, !waitingForNetwork { endProjectionActivity() }
         case .stop:
             pendingRestartReason = nil
-            stop()
+            stop(reason: "URL/快捷指令停止命令")
         }
     }
 
@@ -1072,7 +1161,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPresetRow.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         wifiPresetRow.layer.cornerRadius = 22; wifiPresetRow.layer.cornerCurve = .continuous
         wifiPresetRow.addAction(UIAction { [weak self] _ in self?.revealSettings(wifi: true) }, for: .touchUpInside)
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
+        matrixProgressTitle.font = .systemFont(ofSize: 17, weight: .semibold); matrixProgressTitle.textColor = .white
+        matrixProgressTitle.numberOfLines = 0
+        matrixProgressBar.progressTintColor = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
+        matrixProgressBar.trackTintColor = UIColor.white.withAlphaComponent(0.15)
+        matrixProgressBar.layer.cornerRadius = 3; matrixProgressBar.clipsToBounds = true
+        matrixProgressBar.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        matrixProgressDetail.font = .preferredFont(forTextStyle: .footnote)
+        matrixProgressDetail.textColor = .secondaryLabel; matrixProgressDetail.numberOfLines = 0
+        matrixProgressStack.axis = .vertical; matrixProgressStack.spacing = 8
+        matrixProgressStack.isLayoutMarginsRelativeArrangement = true
+        matrixProgressStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
+        matrixProgressStack.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        matrixProgressStack.layer.cornerRadius = 16; matrixProgressStack.layer.cornerCurve = .continuous
+        [matrixProgressTitle, matrixProgressBar, matrixProgressDetail].forEach { matrixProgressStack.addArrangedSubview($0) }
+        matrixProgressStack.isHidden = true
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, matrixProgressStack, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -1089,7 +1193,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshVideoOutputSummary()
 
         startButton.configuration = .filled(); startButton.setTitle(CWL("启动本机 CarPlay"), for: .normal)
-        startButton.addTarget(self, action: #selector(toggleReceiver), for: .touchUpInside)
+        startButton.addTarget(self, action: #selector(toggleReceiverButton), for: .touchUpInside)
         startButton.configuration?.cornerStyle = .large
         startButton.configuration?.image = UIImage(systemName: "play.fill")
         startButton.configuration?.imagePadding = 8
@@ -1502,6 +1606,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode == .carLife || self.outputMode == .carLifeWired else { return }
             self.updateCarLifeStatus(message)
         }
+        receiver.onMatrixProgress = { [weak self] progress in
+            guard let self else { return }
+            self.updateMatrixProgress(progress)
+        }
         receiver.onBrowserDisplay = { [weak self] display, viewerID in self?.browserReportedDisplay(display, viewerID: viewerID) }
         receiver.onStaleBrowserSource = { [weak self] in
             guard let self, self.running, self.outputMode == .browser else { return }
@@ -1534,7 +1642,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onFailure = { [weak self] in
             guard let self, self.running else { return }
             if UIApplication.shared.applicationState == .background {
-                if !self.keepAlive.isRunning { self.stop() }
+                if !self.keepAlive.isRunning { self.stop(reason: "画中画失败且后台无保持") }
             } else {
                 self.statusLabel.text = CWL("画中画未开启，可点「画中画」重试")
             }
@@ -1542,7 +1650,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onStopped = { [weak self] in
             guard let self, self.running else { return }
             if UIApplication.shared.applicationState == .background {
-                if !self.keepAlive.isRunning { self.stop() }
+                if !self.keepAlive.isRunning { self.stop(reason: "画中画关闭且后台无保持") }
             } else {
                 self.resumeLocalVideo()
             }
@@ -1551,15 +1659,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onRestore = { [weak self] in
             self?.hideFullscreen()
         }
-        receiver.onFailure = { [weak self] in self?.stop() }
+        receiver.onFailure = { [weak self] in self?.stop(reason: "接收器失败回调 onFailure") }
         receiver.onInstrumentRecoveryExpired = { [weak self] instrument in
             guard let self, self.running,
                   (instrument == .cfmoto && self.outputMode.cfmoto) ||
                   (instrument == .zeeho62 && self.outputMode == .zeeho) else { return }
-            self.stop(allowInstrumentAutoRestart: true)
+            self.stop(reason: "仪表恢复超时", allowInstrumentAutoRestart: true)
         }
         bluetooth.onFailure = { [weak self] message in
-            self?.stop()
+            self?.stop(reason: "蓝牙失败回调 onFailure")
             self?.statusLabel.text = message
         }
         bluetooth.onAdvertising = { [weak self] in
@@ -1592,7 +1700,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
-            self?.stop()
+            self?.stop(reason: "本机配件会话结束 onFinished")
             self?.statusLabel.text = message
         }
         #if DEBUG
@@ -2567,8 +2675,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log("无极 250RR · 已停止测试图案")
     }
 
-    @objc private func toggleReceiver() {
-        if running || waitingForNetwork { stop(); return }
+    @objc private func toggleReceiverButton() { toggleReceiver(manual: true) }
+    private func toggleReceiver(manual: Bool = false) {
+        if running || waitingForNetwork {
+            stop(reason: manual ? "手动点按停止按钮" : "程序化 toggleReceiver 停止", manual: manual)
+            return
+        }
         // 启动前核对 Wi-Fi（对照 OpenXPlay WiFiStartupCheck）：明确不一致
         // 阻断并提示；读不到/超时放行。超时阈值为我方取值，非对方确证值。
         var decided = false
@@ -2735,6 +2847,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             dflt.set(dflt.bool(forKey: "duylDiagBluetoothIdentity") ? 1 : 0, forKey: "duylDiagAppliedBT")
             dflt.set(eaTiming, forKey: "duylDiagAppliedEA")
             dflt.set(dflt.integer(forKey: "duylDiagPublishMode"), forKey: "duylDiagAppliedPublish")
+            dflt.set(dflt.bool(forKey: "duylDiagRunLoopCommon") ? 1 : 0, forKey: "duylDiagAppliedRunLoop")
+            dflt.set(dflt.integer(forKey: "duylDiagPreHandshake"), forKey: "duylDiagAppliedPreHandshake")
             log(CWL("实验组会话因素：蓝牙身份={1} EA时机={2} publish={3}",
                     [dflt.bool(forKey: "duylDiagBluetoothIdentity") ? "开" : "关",
                      ["配对后", "配对前", "推流后"][min(2, max(0, eaTiming))],
@@ -2930,7 +3044,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 candidate = address
             }
             guard let self else { return }
-            self.stop()
+            self.stop(reason: "等待 Wi-Fi 地址超时")
             self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
         }
     }
@@ -2953,7 +3067,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                       self.networkRestartCount < 2, UIApplication.shared.applicationState == .active else { continue }
                 self.networkRestartCount += 1
                 self.log(CWL("启动期间 Wi-Fi 已切换或恢复，使用当前地址重新连接 CarPlay"))
-                self.stop(keepVehicleNavigation: true)
+                self.stop(reason: "启动期间 Wi-Fi 切换自动重启", keepVehicleNavigation: true)
                 self.restartingAutomatically = true
                 self.toggleReceiver()
                 self.restartingAutomatically = false
@@ -2962,8 +3076,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
-    private func stop(keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false,
+    private func stop(reason: String = "未标注来源", manual: Bool = false,
+                      keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false,
                       preservingProjectionActivity: Bool = false, allowInstrumentAutoRestart: Bool = false) {
+        // 1.6.2: record every stop source. 1.5.8 stopped at matrix combo
+        // #31 with no preceding log line, so the trigger was unidentifiable;
+        // from now on the log always names it. While the matrix guard is
+        // armed, a non-manual stop is refused (session + matrix keep
+        // running) unless it is an explicit restart / instrument recovery.
+        if matrixGuardActive, running, !manual, !preservingProjectionActivity, !allowInstrumentAutoRestart {
+            log(CWL("自动矩阵保活：已拦截非手动停止（来源={1}），矩阵继续运行", [reason]))
+            armMatrixGuard()
+            return
+        }
+        log(CWL("停止 CarPlay 接收：来源={1}", [reason]))
+        disarmMatrixGuard(reason: "停止：" + reason)
         if !preservingProjectionActivity { endProjectionActivity() }
         handlebarBluetooth.stop()
         if !keepVehicleNavigation { stopVehicleProjection() }
@@ -3341,8 +3468,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let recoveryOutput = outputMode
         let recoveringNinebot = recoveringInstrument == .ninebot
         updateProjectionActivity("reconnecting")
-        stop(keepVehicleNavigation: recoveringNinebot, preservingBackgroundAudio: preservingBackgroundAudio,
-             preservingProjectionActivity: true)
+        stop(reason: "自动重启 CarPlay：" + reason, keepVehicleNavigation: recoveringNinebot,
+             preservingBackgroundAudio: preservingBackgroundAudio, preservingProjectionActivity: true)
         let restartID = UUID()
         localStartupID = restartID
         if preservingBackgroundAudio && recoveringInstrument == nil { log(CWL("浏览器已连回，保留后台保持并尝试恢复 CarPlay")) }
@@ -3427,11 +3554,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // willResignActive may have failed to start it (e.g. the session was busy); try once more
         // before deciding the session cannot survive in the background.
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
-        if canRunInBackground {
+        if matrixGuardActive { armMatrixGuard() }
+        if canRunInBackground || matrixGuardActive {
             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
-            stop()
+            stop(reason: "进入后台且无画中画/后台保持")
         }
     }
     override func didReceiveMemoryWarning() {
@@ -3497,7 +3625,8 @@ extension ReceiverViewController {
                           (diagOuterLenPlus8Switch, "duylDiagOuterLenPlus8"), (diagInner12Switch, "duylDiagInner12"),
                           (diagWaitStreamSwitch, "duylDiagWaitStream"), (diagPacedSendSwitch, "duylDiagPacedSend"),
                           (diagIdempotentSwitch, "duylDiagIdempotentMatch"), (diagSplitWriteSwitch, "duylDiagSplitWrite"),
-                          (diagBluetoothIdentitySwitch, "duylDiagBluetoothIdentity")] {
+                          (diagBluetoothIdentitySwitch, "duylDiagBluetoothIdentity"),
+                          (diagRunLoopCommonSwitch, "duylDiagRunLoopCommon")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -3506,8 +3635,10 @@ extension ReceiverViewController {
             guard let self else { return }
             UserDefaults.standard.set(self.diagOrderControl.selectedSegmentIndex, forKey: "duylDiagOrderVariant")
         }, for: .valueChanged)
-        for (control, key) in [(diagEATimingControl, "duylDiagEATiming"), (diagPublishControl, "duylDiagPublishMode")] {
-            control.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: key)))
+        for (control, key) in [(diagEATimingControl, "duylDiagEATiming"), (diagPublishControl, "duylDiagPublishMode"),
+                               (diagPreHandshakeControl, "duylDiagPreHandshake"), (diagModuleTimingControl, "duylDiagModuleTiming"),
+                               (diagMDVersionControl, "duylDiagMDVersion"), (diagEarlyExtrasControl, "duylDiagEarlyExtras")] {
+            control.selectedSegmentIndex = min(3, max(0, defaults.integer(forKey: key)))
             control.addAction(UIAction { [weak control] _ in
                 guard let control else { return }
                 UserDefaults.standard.set(control.selectedSegmentIndex, forKey: key)
@@ -5578,6 +5709,11 @@ extension ReceiverViewController {
                     .control(CWL("实验：蓝牙配件身份（重启生效）"), icon: ("stethoscope", .systemOrange), diagBluetoothIdentitySwitch),
                     .control(CWL("实验：EA会话打开时机"), icon: ("stethoscope", .systemOrange), diagEATimingControl),
                     .control(CWL("实验：publishConnection"), icon: ("stethoscope", .systemOrange), diagPublishControl),
+                    .control(CWL("实验：EA流RunLoop Common模式"), icon: ("stethoscope", .systemOrange), diagRunLoopCommonSwitch),
+                    .control(CWL("实验：握手前预发"), icon: ("stethoscope", .systemOrange), diagPreHandshakeControl),
+                    .control(CWL("诊断：模块状态时机"), icon: ("stethoscope", .systemOrange), diagModuleTimingControl),
+                    .control(CWL("诊断：MD_INFO版本字段"), icon: ("stethoscope", .systemOrange), diagMDVersionControl),
+                    .control(CWL("诊断：早期附加帧"), icon: ("stethoscope", .systemOrange), diagEarlyExtrasControl),
                     .note(carLifeStatus)
                 ])
             ]
