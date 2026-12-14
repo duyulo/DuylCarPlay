@@ -203,6 +203,18 @@ final class WiredCarLifeOutput: NSObject {
 
     private func flush() {
         guard let output = eaSession?.outputStream, output.hasSpaceAvailable else { return }
+        // 1.5.4 matrix merge-write: combine queued whole EA frames into one write().
+        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), outbound.count > 1 {
+            let merged = outbound.reduce(into: Data()) { $0.append($1) }
+            let written = merged.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: merged.count) }
+            log("CarLife 有线：E1 合并write 返回 \(written)/\(merged.count) 字节（\(outbound.count) 帧）")
+            if written > 0 {
+                outboundBytes -= written
+                var rest = merged.dropFirst(written)
+                outbound = rest.isEmpty ? [] : [Data(rest)]
+                if rest.isEmpty { return }
+            } else { return }
+        }
         while let head = outbound.first {
             let written = head.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: head.count) }
             // E1 (1.5.3): every write() return value / bytes actually written.

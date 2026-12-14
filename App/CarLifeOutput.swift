@@ -637,6 +637,10 @@ final class CarLifeSession {
     var onKeyframeRequest: ((String) -> Void)?
     /// Owner-queue delayed execution (session is queue-confined); set by both owners.
     var scheduleAfter: ((TimeInterval, @escaping () -> Void) -> Void)?
+    // 1.5.4 auto-matrix: combo index within this session, -1 = not started.
+    private var matrixIndex = -1
+    private var matrixHit = false
+    private var effectiveMDFull: Bool?
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -653,6 +657,10 @@ final class CarLifeSession {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
         guard profile != nil || message.id == 98305 else { return }
+        if matrixIndex >= 0, !matrixHit, message.id != 98305 {
+            matrixHit = true
+            log?(CWL("★★★ 自动矩阵命中组合 #{1}：车机发新命令 id={2}，停发98305/推进握手 ★★★", [String(matrixIndex), String(message.id)]))
+        }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
         case 98305:
@@ -660,8 +668,18 @@ final class CarLifeSession {
             // idempotent_eap_version path); re-answer without resetting state
             // instead of tearing the EA session down into a reconnect loop.
             if profile != nil {
-                // headswap Honda Vezel实车: HU sends version twice; repeat is
-                // ignored, second MATCH is NOT sent (1.5.0 A/B timing fix).
+                if UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix"), !matrixHit {
+                    // 1.5.4: HU still re-sending => previous combo failed;
+                    // rotate to next combo and re-send handshake in-session.
+                    matrixIndex += 1
+                    if matrixIndex >= Self.matrixCombos.count {
+                        log?(CWL("自动矩阵 {1} 组全部跑完仍未命中", [String(Self.matrixCombos.count)]))
+                        matrixHit = true; break
+                    }
+                    deviceSent = false
+                    sendMatrixCombo(stamp: message.stamp)
+                    break
+                }
                 let major = (try? proto())?.number(1) ?? 0
                 log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
                 break
@@ -685,6 +703,12 @@ final class CarLifeSession {
             // echoed, to keep one variable per step. Batch order unchanged:
             // MATCH+FOREGROUND+SCREEN_ON+MD_INFO, MODULE_STATUS +500 ms.
             log?(CWL("车机版本帧 stamp=0x{1}", [String(message.stamp, radix: 16)]))
+            if d_matrixOn() {
+                matrixIndex = 0; matrixHit = false
+                sendMatrixCombo(stamp: message.stamp)
+                onState?(CWL("CarLife：自动矩阵测试中（共 {1} 组）", [String(Self.matrixCombos.count)]))
+                break
+            }
             // 1.5.2 diagnostic toggles (default off = 1.5.1 behaviour), one
             // install tests all variants in-car.
             let d = UserDefaults.standard
@@ -813,6 +837,53 @@ final class CarLifeSession {
         }
     }
 
+    private func d_matrixOn() -> Bool { UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") }
+
+    /// 1.5.4 auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
+    /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x). Base first,
+    /// then single-factor, then pairs; HU repeat of 98305 advances combo.
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int)] = [
+        (false,false,false,0,false,false,0), (true,false,false,0,false,false,0),
+        (false,true,false,0,false,false,0),  (false,false,true,0,false,false,0),
+        (false,false,false,1,false,false,0), (false,false,false,2,false,false,0),
+        (false,false,false,0,true,false,0),  (false,false,false,0,false,true,0),
+        (false,false,false,0,false,false,1), (false,false,false,0,false,false,2),
+        (true,true,false,0,false,false,0),   (true,false,true,0,false,false,0),
+        (false,true,true,0,false,false,0),   (true,true,true,0,false,false,0),
+        (false,true,false,0,true,false,0),   (true,false,false,0,true,false,0),
+        (false,false,false,0,true,true,0),   (false,true,false,0,false,true,0),
+        (false,false,true,1,false,false,0),  (false,false,true,2,false,false,0),
+        (true,true,true,1,false,true,1),     (true,true,true,2,false,true,2),
+        (false,false,false,0,false,true,1),  (false,false,false,0,true,false,1),
+        (false,false,false,0,true,false,2),  (true,true,true,0,false,true,0),
+    ]
+
+    private func sendMatrixCombo(stamp huStamp: Int) {
+        let c = Self.matrixCombos[matrixIndex]
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode) = c
+        effectiveMDFull = mdFull
+        UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
+        if protoMode != 0 { profile = Profile(major: protoMode == 1 ? 4 : 3) }
+        log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9}",
+                 [String(matrixIndex), String(Self.matrixCombos.count - 1),
+                  matchDouble ? "双字段" : "单字段", stampEcho ? "开" : "关",
+                  mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
+                  merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动"]))
+        let st = stampEcho ? huStamp : 0
+        let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                                : CarLifeProtoWriter().number(1, 1).data
+        if matchOnly { send(1, 65538, match, stamp: st); return }
+        if order == 1 { sendDevice(stamp: st) }
+        send(1, 65538, match, stamp: st)
+        send(1, 65563, stamp: st)
+        send(1, 65560, stamp: st)
+        if order == 0 { sendDevice(stamp: st) }
+        if let scheduleAfter { scheduleAfter(0.5) { [weak self] in
+            if order == 2 { self?.sendDevice(stamp: st) }
+            self?.sendModuleStatus() } }
+        else { if order == 2 { sendDevice(stamp: st) }; sendModuleStatus() }
+    }
+
     private func established(reason: String) {
         authenticated = true
         onState?(CWL("CarLife：已与车机 {1} 建立会话（{2}）", [String(describing: peer), String(describing: reason)]))
@@ -821,7 +892,7 @@ final class CarLifeSession {
     private func sendDevice(stamp: Int = 0) {
         guard !deviceSent else { return }
         var w = CarLifeProtoWriter().text(1, "Android")
-        if UserDefaults.standard.bool(forKey: "duylDiagMDInfoFull") {
+        if effectiveMDFull ?? UserDefaults.standard.bool(forKey: "duylDiagMDInfoFull") {
             // Diagnostic: fill optional CarlifeDeviceInfo string fields.
             w = w.text(2, "DuylCarPlay").text(3, "unknown").text(5, "arm64-v8a")
                  .text(6, "DuylCarPlay").text(7, "DuylCarPlay").text(8, "DuylCarPlay/Relay")
