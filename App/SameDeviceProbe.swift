@@ -88,7 +88,13 @@ final class SameDeviceProbe {
         let sent = level.sentMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         let received = level.receivedMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         onLog?("idps_tx level=\(level.rawValue) sent6=[\(sent)] recv7=[\(received)]")
-        try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID, extension: level))
+        if UserDefaults.standard.bool(forKey: "duylDiagBluetoothIdentity") {
+            onLog?(CWL("实验组：蓝牙配件身份识别（bluetoothMac/ssid/language，取值未确证）"))
+            try send(AccessoryMessages.identificationBluetooth(name: configuration.name, deviceID: configuration.deviceID,
+                                                                ssid: configuration.ssid, extension: level))
+        } else {
+            try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID, extension: level))
+        }
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)

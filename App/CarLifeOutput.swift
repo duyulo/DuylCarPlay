@@ -652,6 +652,7 @@ final class CarLifeSession {
     // until this deadline so the HU gets a full 15 s window.
     private var matrixSilenceUntil: DispatchTime?
     private var matrixSilenceRepeats = 0
+    private var matrixHoldSession = false
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -686,6 +687,7 @@ final class CarLifeSession {
                     pendingHandshake = nil; pendingWaits = 0
                 }
                 if UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix"), !matrixHit {
+                    if matrixHoldSession { break }
                     let cur = matrixIndex >= 0 && matrixIndex < Self.matrixCombos.count ? Self.matrixCombos[matrixIndex] : nil
                     if let cur, cur.14, let until = matrixSilenceUntil, DispatchTime.now() < until {
                         matrixSilenceRepeats += 1
@@ -746,7 +748,9 @@ final class CarLifeSession {
             // MATCH+FOREGROUND+SCREEN_ON+MD_INFO, MODULE_STATUS +500 ms.
             log?(CWL("车机版本帧 stamp=0x{1}", [String(message.stamp, radix: 16)]))
             if d_matrixOn() {
-                matrixIndex = 0; matrixHit = false
+                matrixIndex = min(max(0, UserDefaults.standard.integer(forKey: "duylDiagMatrixResumeIndex")), Self.matrixCombos.count - 1)
+                matrixHit = false; matrixHoldSession = false
+                if matrixIndex > 0 { log?(CWL("自动矩阵从组合 #{1} 继续（实验组重启续跑）", [String(matrixIndex)])) }
                 sendMatrixCombo(stamp: message.stamp)
                 onState?(CWL("CarLife：自动矩阵测试中（共 {1} 组）", [String(Self.matrixCombos.count)]))
                 break
@@ -769,7 +773,7 @@ final class CarLifeSession {
             log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
                      [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
                       waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
+                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
             if waitStream, !streamReady {
                 let stamp = message.stamp
                 pendingWaits = 0
@@ -928,72 +932,98 @@ final class CarLifeSession {
     /// Auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
     /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x,
     /// waitStream, paced, idempotent, splitWrite, noOuter,
-    /// outerLenPlus8, inner12, silence15, eventSplit) — 1.6.0: A/B first.
+    /// outerLenPlus8, inner12, silence15, eventSplit, btIdentity, eaTiming, publishMode) — 1.6.1 session groups first.
     /// HU repeat advances combo (idempotent combos re-answer first;
     /// silence combo holds repeats for 15 s before advancing).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool)] = [
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int)] = [
+    // 1.6.1 EXPERIMENT session-level groups first (btIdentity, eaTiming
+    // 0pairing-after/1before/2after-stream, publish 0both/1endpoint/2none).
+    // Mismatch with applied session holds matrix and resumes after restart.
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2),
     // 1.6.0: A single MATCH + 15 s absolute silence, B hasSpace-event
     // split-write, then 1.5.9 order unchanged (#2-52). Total 53.
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0),
     // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
-    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false),
-    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false),
-    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false),
-    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false),
-    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0),
     // legacy combos (pre-1.5.8 order preserved)
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false),
-    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
-    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false),
-    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false),
-    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false),
-    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false),
-    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false),
-    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false),
-    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false),
-    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false),
-    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false),
-    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0),
+    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0),
+    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0),
+    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0),
+    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0),
+    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode) = c
+        let dflt = UserDefaults.standard
+        if btId != dflt.integer(forKey: "duylDiagAppliedBT") || eaTiming != dflt.integer(forKey: "duylDiagAppliedEA")
+            || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish") {
+            dflt.set(btId == 1, forKey: "duylDiagBluetoothIdentity")
+            dflt.set(eaTiming, forKey: "duylDiagEATiming")
+            dflt.set(publishMode, forKey: "duylDiagPublishMode")
+            dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
+            matrixHoldSession = true
+            log?(CWL("实验组组合 #{1} 会话因素（蓝牙身份={2} EA时机={3} publish={4}）与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
+                     [String(matrixIndex), String(btId), String(eaTiming), String(publishMode)]))
+            onState?(CWL("CarLife：实验组需重启会话（组合 #{1}）", [String(matrixIndex)]))
+            return
+        }
+        matrixHoldSession = false
+        dflt.removeObject(forKey: "duylDiagMatrixResumeIndex")
         effectiveMDFull = mdFull
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
         // 1.5.8: frame-format/split factors via Effective keys so manual

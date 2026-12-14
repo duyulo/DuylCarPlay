@@ -64,8 +64,9 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
                 if ([strongSelf.generation isEqual:generation] && strongSelf.onData) strongSelf.onData(copy);
             });
         };
+        NSInteger publishMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"duylDiagPublishMode"];
         id result = ((id (*)(id, SEL, NSUInteger, NSUInteger, id, id, id, BOOL))objc_msgSend)(
-            self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, YES);
+            self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, publishMode != 2);
         if (![result isKindOfClass:NSString.class]) {
             [self stop];
             return Failed(error, @"CoreAccessories refused to publish an iAP2 endpoint.");
@@ -77,7 +78,8 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
         BOOL canPublish = HasMethod(self.client, @"publishConnectionWithUUID:", 1);
         NSLog(@"[DuylCarPlay] endpoint published=%@ explicitPublishSelector=%@",
               self.endpoint ? @"YES" : @"NO", canPublish ? @"YES" : @"NO");
-        if (canPublish) {
+        NSLog(@"[DuylCarPlay] publishMode=%ld (0 both, 1 endpoint only, 2 none)", (long)publishMode);
+        if (canPublish && publishMode == 0) {
             ((void (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
         }

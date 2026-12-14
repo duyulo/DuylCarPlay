@@ -232,6 +232,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagIdempotentSwitch = UISwitch()
     private let diagSplitWriteSwitch = UISwitch()
     private let diagOrderControl = ChoiceMenu(items: [CWL("默认顺序"), CWL("MD_INFO提前"), CWL("MD_INFO延后")])
+    /// 1.6.1 session-level experiment factors (apply at next start).
+    private let diagBluetoothIdentitySwitch = UISwitch()
+    private let diagEATimingControl = ChoiceMenu(items: [CWL("配对后打开"), CWL("配对前打开"), CWL("推流后打开")])
+    private let diagPublishControl = ChoiceMenu(items: [CWL("双开"), CWL("仅端点"), CWL("全关")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -2724,10 +2728,35 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.sameDevice.didReceiveVideo()
                 self.updateProjectionActivity("video")
             }
-            receiver.deferWiredStart = config.carLifeWiredEnabled
+            // 1.6.1 experiment: EA open timing 0 after pairing (default),
+            // 1 before pairing (immediate), 2 after first video frame.
+            let eaTiming = UserDefaults.standard.integer(forKey: "duylDiagEATiming")
+            let dflt = UserDefaults.standard
+            dflt.set(dflt.bool(forKey: "duylDiagBluetoothIdentity") ? 1 : 0, forKey: "duylDiagAppliedBT")
+            dflt.set(eaTiming, forKey: "duylDiagAppliedEA")
+            dflt.set(dflt.integer(forKey: "duylDiagPublishMode"), forKey: "duylDiagAppliedPublish")
+            log(CWL("实验组会话因素：蓝牙身份={1} EA时机={2} publish={3}",
+                    [dflt.bool(forKey: "duylDiagBluetoothIdentity") ? "开" : "关",
+                     ["配对后", "配对前", "推流后"][min(2, max(0, eaTiming))],
+                     ["双开", "仅端点", "全关"][min(2, max(0, dflt.integer(forKey: "duylDiagPublishMode")))]]))
+            receiver.deferWiredStart = config.carLifeWiredEnabled && eaTiming != 1
             sameDevice.onIdentified = { [weak self] in
                 guard let self, self.running, self.localStartupID == startupID else { return }
-                self.receiver.openWiredSession(reason: CWL("iAP2 配对完成，现在打开车机会话"))
+                if eaTiming == 0 {
+                    self.receiver.openWiredSession(reason: CWL("iAP2 配对完成，现在打开车机会话"))
+                }
+            }
+            if eaTiming == 2 {
+                let priorReady = receiver.onProjectionVideoReady
+                receiver.onProjectionVideoReady = { [weak self] in
+                    priorReady?()
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.receiver.openWiredSession(reason: CWL("实验组：CarPlay 推流后打开车机会话"))
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    self.receiver.openWiredSession(reason: CWL("实验组：推流后打开超时 15 秒兜底打开车机会话"))
+                }
             }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
@@ -2737,9 +2766,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
                 if config.carLifeWiredEnabled {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                        guard let self, self.running, self.localStartupID == startupID else { return }
-                        self.receiver.openWiredSession(reason: CWL("iAP2 未在 2 秒内完成配对，先打开车机会话"))
+                    if eaTiming == 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                            guard let self, self.running, self.localStartupID == startupID else { return }
+                            self.receiver.openWiredSession(reason: CWL("iAP2 未在 2 秒内完成配对，先打开车机会话"))
+                        }
                     }
                 }
             }
@@ -3465,7 +3496,8 @@ extension ReceiverViewController {
                           (diagAutoMatrixSwitch, "duylDiagAutoMatrix"), (diagNoOuterSwitch, "duylDiagNoOuter"),
                           (diagOuterLenPlus8Switch, "duylDiagOuterLenPlus8"), (diagInner12Switch, "duylDiagInner12"),
                           (diagWaitStreamSwitch, "duylDiagWaitStream"), (diagPacedSendSwitch, "duylDiagPacedSend"),
-                          (diagIdempotentSwitch, "duylDiagIdempotentMatch"), (diagSplitWriteSwitch, "duylDiagSplitWrite")] {
+                          (diagIdempotentSwitch, "duylDiagIdempotentMatch"), (diagSplitWriteSwitch, "duylDiagSplitWrite"),
+                          (diagBluetoothIdentitySwitch, "duylDiagBluetoothIdentity")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -3474,6 +3506,13 @@ extension ReceiverViewController {
             guard let self else { return }
             UserDefaults.standard.set(self.diagOrderControl.selectedSegmentIndex, forKey: "duylDiagOrderVariant")
         }, for: .valueChanged)
+        for (control, key) in [(diagEATimingControl, "duylDiagEATiming"), (diagPublishControl, "duylDiagPublishMode")] {
+            control.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: key)))
+            control.addAction(UIAction { [weak control] _ in
+                guard let control else { return }
+                UserDefaults.standard.set(control.selectedSegmentIndex, forKey: key)
+            }, for: .valueChanged)
+        }
         carLifeCustomVersionField.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             UserDefaults.standard.set(self.carLifeCustomVersionField.text ?? "4.0.0", forKey: "duylCarLifeCustomVersion")
@@ -5536,6 +5575,9 @@ extension ReceiverViewController {
                     .control(CWL("诊断：节奏发送"), icon: ("stethoscope", .systemOrange), diagPacedSendSwitch),
                     .control(CWL("诊断：幂等重答MATCH"), icon: ("stethoscope", .systemOrange), diagIdempotentSwitch),
                     .control(CWL("诊断：分写粒度（外头单独写）"), icon: ("stethoscope", .systemOrange), diagSplitWriteSwitch),
+                    .control(CWL("实验：蓝牙配件身份（重启生效）"), icon: ("stethoscope", .systemOrange), diagBluetoothIdentitySwitch),
+                    .control(CWL("实验：EA会话打开时机"), icon: ("stethoscope", .systemOrange), diagEATimingControl),
+                    .control(CWL("实验：publishConnection"), icon: ("stethoscope", .systemOrange), diagPublishControl),
                     .note(carLifeStatus)
                 ])
             ]
