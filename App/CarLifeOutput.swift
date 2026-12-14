@@ -648,6 +648,10 @@ final class CarLifeSession {
     private var pendingHandshake: (() -> Void)?
     private var pendingWaits = 0
     private var matrixIdempotentRepeats = 0
+    // 1.6.0 combo A: single MATCH then absolute silence; repeats ignored
+    // until this deadline so the HU gets a full 15 s window.
+    private var matrixSilenceUntil: DispatchTime?
+    private var matrixSilenceRepeats = 0
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -683,6 +687,11 @@ final class CarLifeSession {
                 }
                 if UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix"), !matrixHit {
                     let cur = matrixIndex >= 0 && matrixIndex < Self.matrixCombos.count ? Self.matrixCombos[matrixIndex] : nil
+                    if let cur, cur.14, let until = matrixSilenceUntil, DispatchTime.now() < until {
+                        matrixSilenceRepeats += 1
+                        log?(CWL("自动矩阵组合 #{1} 长静默中，车机重发98305第{2}次，绝对静默不答", [String(matrixIndex), String(matrixSilenceRepeats)]))
+                        break
+                    }
                     if let cur, cur.9, matrixIdempotentRepeats < 3 {
                         matrixIdempotentRepeats += 1
                         let m = cur.0 ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
@@ -692,6 +701,7 @@ final class CarLifeSession {
                         break
                     }
                     matrixIdempotentRepeats = 0
+                    matrixSilenceUntil = nil; matrixSilenceRepeats = 0
                     // 1.5.4: HU still re-sending => previous combo failed;
                     // rotate to next combo and re-send handshake in-session.
                     matrixIndex += 1
@@ -918,69 +928,72 @@ final class CarLifeSession {
     /// Auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
     /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x,
     /// waitStream, paced, idempotent, splitWrite, noOuter,
-    /// outerLenPlus8, inner12) — 1.5.9: split/frame-format first.
-    /// HU repeat advances combo (idempotent combos re-answer first).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool)] = [
-    // 1.5.9 reorder: split-write/frame-format combos first (#0-14),
-    // legacy combos after (#15-50). Total unchanged (51).
+    /// outerLenPlus8, inner12, silence15, eventSplit) — 1.6.0: A/B first.
+    /// HU repeat advances combo (idempotent combos re-answer first;
+    /// silence combo holds repeats for 15 s before advancing).
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool)] = [
+    // 1.6.0: A single MATCH + 15 s absolute silence, B hasSpace-event
+    // split-write, then 1.5.9 order unchanged (#2-52). Total 53.
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true),
     // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
-    (false,false,false,0,false,false,0,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,0,false,false,false,false,true,false,false),
-    (false,false,false,0,false,false,0,false,false,false,false,false,true,false),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,true),
-    (false,false,false,0,true,false,0,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,0,false,true,false,true,false,false,false),
-    (false,false,false,0,false,false,0,false,false,true,true,false,false,false),
-    (false,true,false,0,false,false,0,false,false,false,true,false,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,true,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,true),
-    (false,false,false,0,true,false,0,false,false,false,false,false,true,false),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false),
-    (true,true,true,0,false,false,0,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,1,false,false,false,true,false,false,false),
-    (false,false,false,0,false,false,2,false,false,false,true,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false),
+    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false),
+    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false),
+    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false),
+    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false),
+    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false),
+    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false),
     // legacy combos (pre-1.5.8 order preserved)
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false),
-    (true,false,false,0,false,false,0,false,false,false,false,false,false,false),
-    (false,true,false,0,false,false,0,false,false,false,false,false,false,false),
-    (false,false,true,0,false,false,0,false,false,false,false,false,false,false),
-    (false,false,false,1,false,false,0,false,false,false,false,false,false,false),
-    (false,false,false,2,false,false,0,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false),
-    (false,false,false,0,false,true,0,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,1,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,2,false,false,false,false,false,false,false),
-    (true,true,false,0,false,false,0,false,false,false,false,false,false,false),
-    (true,false,true,0,false,false,0,false,false,false,false,false,false,false),
-    (false,true,true,0,false,false,0,false,false,false,false,false,false,false),
-    (true,true,true,0,false,false,0,false,false,false,false,false,false,false),
-    (false,true,false,0,true,false,0,false,false,false,false,false,false,false),
-    (true,false,false,0,true,false,0,false,false,false,false,false,false,false),
-    (false,false,false,0,true,true,0,false,false,false,false,false,false,false),
-    (false,true,false,0,false,true,0,false,false,false,false,false,false,false),
-    (false,false,true,1,false,false,0,false,false,false,false,false,false,false),
-    (false,false,true,2,false,false,0,false,false,false,false,false,false,false),
-    (true,true,true,1,false,true,1,false,false,false,false,false,false,false),
-    (true,true,true,2,false,true,2,false,false,false,false,false,false,false),
-    (false,false,false,0,false,true,1,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,1,false,false,false,false,false,false,false),
-    (false,false,false,0,true,false,2,false,false,false,false,false,false,false),
-    (true,true,true,0,false,true,0,false,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,false,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,true,false,false,false,false,false),
-    (false,false,false,0,false,false,0,false,false,true,false,false,false,false),
-    (false,false,false,0,false,false,0,true,true,false,false,false,false,false),
-    (false,false,false,0,false,false,0,true,false,true,false,false,false,false),
-    (false,false,false,0,false,false,0,false,true,true,false,false,false,false),
-    (false,false,false,0,false,false,0,true,true,true,false,false,false,false),
-    (false,true,false,0,false,false,0,true,false,false,false,false,false,false),
-    (false,true,true,0,false,false,0,false,true,false,false,false,false,false),
-    (true,false,false,0,false,false,0,false,false,true,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false),
+    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
+    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false),
+    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false),
+    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false),
+    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false),
+    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false),
+    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false),
+    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false),
+    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false),
+    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false),
+    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false),
+    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit) = c
         effectiveMDFull = mdFull
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
         // 1.5.8: frame-format/split factors via Effective keys so manual
@@ -989,6 +1002,7 @@ final class CarLifeSession {
         UserDefaults.standard.set(noOuter, forKey: "duylDiagEffectiveNoOuter")
         UserDefaults.standard.set(outerPlus8, forKey: "duylDiagEffectiveOuterLenPlus8")
         UserDefaults.standard.set(inner12, forKey: "duylDiagEffectiveInner12")
+        UserDefaults.standard.set(eventSplit, forKey: "duylDiagEffectiveEventSplitWrite")
         if protoMode != 0 { profile = Profile(major: protoMode == 1 ? 4 : 3) }
         log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9} 等推流={10} 节奏={11} 幂等={12}",
                  [String(matrixIndex), String(Self.matrixCombos.count - 1),
@@ -996,7 +1010,7 @@ final class CarLifeSession {
                   mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
                   merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
                   waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
+                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关")")
         if waitStream, !streamReady {
             pendingWaits = 0
             pendingHandshake = { [weak self] in self?.sendMatrixCombo(stamp: huStamp) }
@@ -1006,7 +1020,14 @@ final class CarLifeSession {
         let st = stampEcho ? huStamp : 0
         let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
                                 : CarLifeProtoWriter().number(1, 1).data
-        if matchOnly { send(1, 65538, match, stamp: st); return }
+        if matchOnly {
+            send(1, 65538, match, stamp: st)
+            if silence15 {
+                matrixSilenceUntil = .now() + 15; matrixSilenceRepeats = 0
+                log?(CWL("自动矩阵组合 #{1} 单发MATCH后绝对静默15秒（重发不答、不推进）", [String(matrixIndex)]))
+            }
+            return
+        }
         sendBatch(match: match, stamp: st, order: order, paced: paced)
     }
 

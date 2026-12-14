@@ -37,6 +37,9 @@ final class WiredCarLifeOutput: NSObject {
     private var firstBytesLogged = false
     private var authAnswered = false
     private var sawStreamFrame = false // 1.5.8 backfill source
+    // 1.6.0 combo B: one piece per hasSpaceAvailable callback.
+    private var eventSplitAwaitingSpace = false
+    private var lastEventSplit = false // purge stale pieces on combo change
     private var identity: AccessoryIdentity?
 
     var onLog: ((String) -> Void)?
@@ -117,7 +120,7 @@ final class WiredCarLifeOutput: NSObject {
             return
         }
         accessory = acc; eaSession = ea
-        inbound = Data(); outbound = []; outboundBytes = 0
+        inbound = Data(); outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false; lastEventSplit = false
         firstBytesLogged = false; authAnswered = false
         feeder.reset()
         let session = CarLifeSession(peer: acc.name, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
@@ -178,7 +181,7 @@ final class WiredCarLifeOutput: NSObject {
         generation = UUID()
         session?.close(reason: reason); session = nil
         eaSession = nil; accessory = nil; streamThread = nil
-        inbound = Data(); outbound = []; outboundBytes = 0
+        inbound = Data(); outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false; lastEventSplit = false
     }
 
     private func stopOnQueue() {
@@ -209,7 +212,15 @@ final class WiredCarLifeOutput: NSObject {
         let d = UserDefaults.standard
         let split = d.bool(forKey: "duylDiagAutoMatrix") ? d.bool(forKey: "duylDiagEffectiveSplitWrite")
                                                          : d.bool(forKey: "duylDiagSplitWrite")
-        if split, data.count > 8 {
+        // 1.6.0 combo B: same outer/body split, but pieces are released
+        // one per hasSpaceAvailable callback (see flush(fromEvent:)).
+        let eventSplit = d.bool(forKey: "duylDiagAutoMatrix") && d.bool(forKey: "duylDiagEffectiveEventSplitWrite")
+        if lastEventSplit, !eventSplit, !outbound.isEmpty {
+            log("CarLife 有线：事件分写组合结束，丢弃未发残片 \(outbound.count) 片/\(outboundBytes) 字节，避免污染下一组合")
+            outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false
+        }
+        lastEventSplit = eventSplit
+        if split || eventSplit, data.count > 8 {
             outbound.append(Data(data.prefix(8))); outboundBytes += 8
             var rest = data.dropFirst(8)
             while !rest.isEmpty {
@@ -217,7 +228,7 @@ final class WiredCarLifeOutput: NSObject {
                 outbound.append(piece); outboundBytes += piece.count
                 rest = rest.dropFirst(piece.count)
             }
-            log("CarLife 有线：分写 外头8字节单独write + body分块≤4096（共\(data.count)字节）")
+            log("CarLife 有线：\(eventSplit ? "事件分写" : "分写") 外头8字节单独write + body分块≤4096（共\(data.count)字节）")
         } else {
             outbound.append(data); outboundBytes += data.count
         }
@@ -227,10 +238,30 @@ final class WiredCarLifeOutput: NSObject {
         flush()
     }
 
-    private func flush() {
+    private func flush(fromEvent: Bool = false) {
         guard let output = eaSession?.outputStream, output.hasSpaceAvailable else { return }
+        let eventSplit = UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix")
+            && UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite")
+        if eventSplit {
+            // Combo B: enqueue may release the first piece; every further
+            // piece waits for its own hasSpaceAvailable callback, so the
+            // 8-byte outer header and the inner frame land in separate
+            // callbacks. Partial writes keep the remainder for next event.
+            if eventSplitAwaitingSpace, !fromEvent { return }
+            eventSplitAwaitingSpace = false
+            guard let head = outbound.first else { return }
+            let written = head.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: head.count) }
+            log("CarLife 有线：事件分写 write 返回 \(written)/\(head.count) 字节（\(fromEvent ? "hasSpace回调" : "入队首片")）队列余 \(outbound.count) 片/\(outboundBytes) 字节")
+            if written > 0 {
+                outboundBytes -= written
+                if written == head.count { outbound.removeFirst() } else { outbound[0] = head.dropFirst(written) }
+            }
+            eventSplitAwaitingSpace = !outbound.isEmpty
+            return
+        }
+        eventSplitAwaitingSpace = false
         // 1.5.4 matrix merge-write: combine queued whole EA frames into one write().
-        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), outbound.count > 1 {
+        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite"), outbound.count > 1 {
             let merged = outbound.reduce(into: Data()) { $0.append($1) }
             let written = merged.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: merged.count) }
             log("CarLife 有线：E1 合并write 返回 \(written)/\(merged.count) 字节（\(outbound.count) 帧）")
@@ -328,7 +359,7 @@ extension WiredCarLifeOutput: StreamDelegate {
             guard let self, self.running else { return }
             switch eventCode {
             case .hasBytesAvailable: self.readAvailable()
-            case .hasSpaceAvailable: self.flush()
+            case .hasSpaceAvailable: self.flush(fromEvent: true)
             case .errorOccurred:
                 self.log("CarLife 有线：流错误 \(aStream.streamError?.localizedDescription ?? "?")")
                 self.reopenAfterFailure(reason: CWL("USB 流错误"))
