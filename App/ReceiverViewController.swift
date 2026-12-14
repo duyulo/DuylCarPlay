@@ -34,6 +34,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let passwordField = UITextField()
     private var passwordLoadedForSSID: String?
     private let channelField = UITextField()
+    private let wifiBandControl = UISegmentedControl(items: ["2.4 GHz", "5 GHz"])
     private let openNetworkSwitch = UISwitch()
     private enum SoundOutput: Int, CaseIterable {
         // Retain the persisted values so the existing Wi-Fi preference survives this change.
@@ -994,10 +995,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ssidField.addTarget(self, action: #selector(networkNameChanged), for: .editingChanged)
         ssidField.addTarget(self, action: #selector(loadWiFiPassword), for: .editingDidEnd)
         UserDefaults.standard.removeObject(forKey: "hotspotModeEnabled")
-        channelField.text = String(Int(selectedPreset?.channel ?? UInt8(UserDefaults.standard.object(forKey: "wifiChannel") as? Int ?? 36)))
+        channelField.text = String(Int(selectedPreset?.channel ?? UInt8(UserDefaults.standard.object(forKey: "wifiChannel") as? Int ?? Int(WiFiPresetStore.defaultChannel))))
+        wifiBandControl.selectedSegmentIndex = WiFiPresetStore.bandIndex(forChannel: UInt8(channelField.text ?? "") ?? WiFiPresetStore.defaultChannel)
+        wifiBandControl.addTarget(self, action: #selector(wifiBandChanged), for: .valueChanged)
+        channelField.addTarget(self, action: #selector(wifiChannelEdited), for: .editingChanged)
         openNetworkSwitch.isOn = selectedPreset?.isOpen ?? false
         channelField.keyboardType = .numberPad
-        channelField.placeholder = CWL("默认 36，一般无需修改")
+        channelField.placeholder = CWL("默认 6（2.4 GHz），一般无需修改")
         bluetoothSetupSwitch.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
         modeControl.selectedSegmentIndex = UIDevice.current.userInterfaceIdiom == .phone ? 1 : 0
         modeControl.isHidden = UIDevice.current.userInterfaceIdiom == .phone
@@ -1634,12 +1638,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         passwordField.text = ""
         passwordLoadedForSSID = nil
         loadWiFiPassword()
-        refreshWiFiPresetMenu(); refreshNetworkSummary()
+        wifiBandControl.selectedSegmentIndex = WiFiPresetStore.bandIndex(forChannel: preset.channel)
+        refreshWiFiPresetMenu(); refreshNetworkSummary(); refreshWiFiPresetRow()
+    }
+    /// Band picker: 2.4 GHz -> channel 6, 5 GHz -> channel 36 (home row follows).
+    @objc private func wifiBandChanged() {
+        channelField.text = String(WiFiPresetStore.channel(forBandIndex: wifiBandControl.selectedSegmentIndex))
+        refreshWiFiPresetRow()
+    }
+    @objc private func wifiChannelEdited() {
+        if let channel = UInt8(channelField.text ?? "") {
+            wifiBandControl.selectedSegmentIndex = WiFiPresetStore.bandIndex(forChannel: channel)
+        }
+        refreshWiFiPresetRow()
     }
     private func saveCurrentWiFiPreset() -> Bool {
         let ssid = ssidField.text ?? ""
         let channelText = channelField.text ?? ""
-        let channel = channelText.isEmpty ? UInt8(36) : UInt8(channelText)
+        let channel = channelText.isEmpty ? WiFiPresetStore.defaultChannel : UInt8(channelText)
         guard !ssid.isEmpty, ssid.utf8.count <= 32, let channel, (1...196).contains(channel) else {
             passwordStatus.text = CWL("请输入有效的 Wi-Fi 名称和 1–196 的兼容信道。"); return false
         }
@@ -2332,7 +2348,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func refreshWiFiPresetRow() {
         let name = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         wifiPresetSSIDLabel.text = name.isEmpty ? CWL("未选择 Wi-Fi 预设") : name
-        let channel = Int(channelField.text ?? "") ?? 36
+        let channel = Int(channelField.text ?? "") ?? Int(WiFiPresetStore.defaultChannel)
         wifiPresetBandLabel.text = channel <= 14 ? "2.4 GHz" : "5 GHz"
         wifiPresetCheckIcon.isHidden = !wifiPresetMatches
         wifiPresetRow.isHidden = !needsNetworkDetails
@@ -2403,7 +2419,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             WiFiPresetStore.remove(ssid)
             if let next = WiFiPresetStore.selected() { applyWiFiPreset(next) }
             else {
-                ssidField.text = ""; passwordField.text = ""; channelField.text = "36"; openNetworkSwitch.isOn = false
+                ssidField.text = ""; passwordField.text = ""; channelField.text = String(WiFiPresetStore.defaultChannel); wifiBandControl.selectedSegmentIndex = 0; openNetworkSwitch.isOn = false
                 passwordLoadedForSSID = nil
                 refreshWiFiPresetMenu(); refreshNetworkSummary()
             }
@@ -2604,9 +2620,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 return
             }
         }
-        let channel = UInt8(channelField.text ?? "") ?? 36
+        let channel = UInt8(channelField.text ?? "") ?? WiFiPresetStore.defaultChannel
         guard (1...196).contains(channel) else {
-            revealSettings(); statusLabel.text = CWL("兼容信道请输入 1–196，或留空使用默认值 36。"); return
+            revealSettings(); statusLabel.text = CWL("兼容信道请输入 1–196，或留空使用默认值 6。"); return
         }
         let outputPort: UInt16?
         let httpsPort: UInt16?
@@ -3058,7 +3074,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if needsNetworkDetails {
             guard !(ssidField.text ?? "").isEmpty, openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else { return }
         }
-        guard (1...196).contains(Int(channelField.text ?? "") ?? 36) else { return }
+        guard (1...196).contains(Int(channelField.text ?? "") ?? Int(WiFiPresetStore.defaultChannel)) else { return }
         instrumentAutoStartProbing = true
         let generation = instrumentAutoStartGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -4788,9 +4804,10 @@ extension ReceiverViewController {
                         openNetworkSwitch.isOn, passwordLoadedForSSID, passwordStatus.text)
         let isAdding = adding && editable
         if isAdding {
-            ssidField.text = ""; passwordField.text = ""; channelField.text = "36"
+            ssidField.text = ""; passwordField.text = ""; channelField.text = String(WiFiPresetStore.defaultChannel); wifiBandControl.selectedSegmentIndex = 0
             openNetworkSwitch.isOn = false; passwordLoadedForSSID = nil; passwordStatus.text = nil
         }
+        wifiBandControl.selectedSegmentIndex = WiFiPresetStore.bandIndex(forChannel: UInt8(channelField.text ?? "") ?? WiFiPresetStore.defaultChannel)
         activeWiFiForm = form
         let title = isAdding ? CWL("添加 Wi-Fi") : editable ? CWL("编辑 Wi-Fi") : CWL("Wi-Fi 预设")
         let controller = page(title) { [unowned self] in
@@ -4809,7 +4826,8 @@ extension ReceiverViewController {
                 .field(CWL("Wi-Fi 名称"), ssidField),
                 .field(CWL("密码"), passwordField, placeholder: CWL("开放网络留空")),
                 .control(CWL("开放网络（无密码）"), openNetworkSwitch),
-                .field(CWL("兼容信道"), channelField, placeholder: "36")
+                .control(CWL("频段"), wifiBandControl),
+                .field(CWL("兼容信道"), channelField, placeholder: "6")
             ]
             current.append(.note(wifiCheckSettingsLabel))
             current.append(.action(CWL("验证当前 Wi-Fi 与预设"), icon: ("checkmark.shield", .systemOrange)) { [unowned self] in
@@ -4817,7 +4835,7 @@ extension ReceiverViewController {
             })
             var sections: [SettingsSection] = []
             sections.append(SettingsSection(current))
-            sections.append(SettingsSection(footer: editingLockedFooter ?? CWL("返回自动保存。同名网络会更新原预设，兼容信道通常保持 36。"), fields))
+            sections.append(SettingsSection(footer: editingLockedFooter ?? CWL("返回自动保存。同名网络会更新原预设；记录仪热点一般是 2.4 GHz（信道 6）。"), fields))
             if editable, passwordStatus.text?.isEmpty == false { sections.append(SettingsSection([.note(passwordStatus)])) }
             return sections
         }
