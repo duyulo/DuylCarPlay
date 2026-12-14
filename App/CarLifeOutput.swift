@@ -187,28 +187,6 @@ final class CarLifeOutput {
         state(CWL("CarLife：{1}，正在等待车机重新连接", [String(describing: failure)]))
     }
 
-    /// 1.6.2 experiment: feature-config flags early (normally only after
-    /// auth 98380). Same payload as the post-auth send; timing is the variable.
-    private func sendFeatureConfig() {
-        let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
-        var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
-        for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
-        send(1, 65617, writer.data)
-    }
-
-    /// 1.6.2 experiment: content sent at EA open, before HU version frame
-    /// (ours normally sends nothing first). 1=FOREGROUND+SCREEN_ON,
-    /// 2=MODULE_STATUS, 3=MATCH single-field.
-    func sendPreHandshake(mode: Int) {
-        switch mode {
-        case 1: send(1, 65563); send(1, 65560)
-        case 2: sendModuleStatus(force: true)
-        case 3: send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-        default: return
-        }
-        log?(CWL("握手前预发模式 {1}（EA 打开即发，不等车机版本帧）", [String(mode)]))
-    }
-
     // MARK: Video
 
     private func appendOnQueue(_ accessUnit: Data, codec: VideoCodec) {
