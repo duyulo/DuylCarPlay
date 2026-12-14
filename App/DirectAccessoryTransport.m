@@ -74,7 +74,10 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
         // OpenXPlay publishes the connection explicitly after creating the
         // endpoint; do the same when the selector exists so iOS treats the
         // accessory as fully published (pairing sheet dismissal path).
-        if (HasMethod(self.client, @"publishConnectionWithUUID:", 1)) {
+        BOOL canPublish = HasMethod(self.client, @"publishConnectionWithUUID:", 1);
+        NSLog(@"[DuylCarPlay] endpoint published=%@ explicitPublishSelector=%@",
+              self.endpoint ? @"YES" : @"NO", canPublish ? @"YES" : @"NO");
+        if (canPublish) {
             ((void (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
         }
