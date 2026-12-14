@@ -82,6 +82,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// Wi-Fi 预设一致性状态（主页常显；不一致只警告不阻断）。
     private let wifiCheckLabel = UILabel()
     private let wifiCheckSettingsLabel = UILabel()
+    /// 主页 Wi-Fi 预设行（对照 OpenXPlay 主页 pill：SSID + 频段 + 一致绿勾）。
+    private let wifiPresetRow = UIButton(type: .system)
+    private let wifiPresetSSIDLabel = UILabel()
+    private let wifiPresetBandLabel = UILabel()
+    private let wifiPresetCheckIcon = UIImageView(image: UIImage(systemName: "checkmark.circle.fill"))
+    private var wifiPresetMatches = false
     private var awaitingWiFiCheckPermission = false
     private var wifiCheckInFlight = false
     private let locationManager = CLLocationManager()
@@ -1026,7 +1032,38 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.numberOfLines = 0
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary, wifiCheckLabel])
+        // 主页预设行：Wi-Fi 图标（一致时绿勾角标）+ SSID + 频段 + chevron，点按进预设页。
+        let wifiIcon = UIImageView(image: UIImage(systemName: "wifi"))
+        wifiIcon.tintColor = .white; wifiIcon.contentMode = .scaleAspectFit
+        wifiIcon.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        wifiPresetCheckIcon.tintColor = .systemGreen; wifiPresetCheckIcon.contentMode = .scaleAspectFit
+        wifiPresetCheckIcon.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        wifiPresetCheckIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        wifiPresetCheckIcon.isHidden = true
+        let wifiIconStack = UIStackView(arrangedSubviews: [wifiIcon, wifiPresetCheckIcon])
+        wifiIconStack.axis = .horizontal; wifiIconStack.alignment = .bottom; wifiIconStack.spacing = -8
+        wifiPresetSSIDLabel.font = .systemFont(ofSize: 17, weight: .semibold); wifiPresetSSIDLabel.textColor = .white
+        wifiPresetBandLabel.font = .preferredFont(forTextStyle: .footnote); wifiPresetBandLabel.textColor = .secondaryLabel
+        let wifiTextStack = UIStackView(arrangedSubviews: [wifiPresetSSIDLabel, wifiPresetBandLabel])
+        wifiTextStack.axis = .vertical; wifiTextStack.spacing = 1
+        let wifiChevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+        wifiChevron.tintColor = .secondaryLabel; wifiChevron.contentMode = .scaleAspectFit
+        wifiChevron.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        let wifiRowStack = UIStackView(arrangedSubviews: [wifiIconStack, wifiTextStack, UIView(), wifiChevron])
+        wifiRowStack.axis = .horizontal; wifiRowStack.alignment = .center; wifiRowStack.spacing = 10
+        wifiRowStack.isUserInteractionEnabled = false
+        wifiRowStack.translatesAutoresizingMaskIntoConstraints = false
+        wifiPresetRow.addSubview(wifiRowStack)
+        NSLayoutConstraint.activate([
+            wifiRowStack.topAnchor.constraint(equalTo: wifiPresetRow.topAnchor, constant: 10),
+            wifiRowStack.bottomAnchor.constraint(equalTo: wifiPresetRow.bottomAnchor, constant: -10),
+            wifiRowStack.leadingAnchor.constraint(equalTo: wifiPresetRow.leadingAnchor, constant: 16),
+            wifiRowStack.trailingAnchor.constraint(equalTo: wifiPresetRow.trailingAnchor, constant: -16)
+        ])
+        wifiPresetRow.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        wifiPresetRow.layer.cornerRadius = 22; wifiPresetRow.layer.cornerCurve = .continuous
+        wifiPresetRow.addAction(UIAction { [weak self] _ in self?.revealSettings(wifi: true) }, for: .touchUpInside)
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -2252,12 +2289,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         } else {
             networkSummary.text = CWL("让两台设备连接同一个 Wi-Fi。")
         }
+        refreshWiFiPresetRow()
         checkWiFiPresetConsistency(requestPermission: false, logResult: false)
     }
-    /// 校验当前实际 Wi-Fi 与预设是否一致：主页/设置页明示 + 打日志，
-    /// 不一致只警告，绝不阻断启动。无定位权限时显示无法读取；
+    /// 校验当前实际 Wi-Fi 与预设是否一致：主页/设置页明示 + 打日志。
+    /// 启动前核对对照 OpenXPlay：明确不一致阻断，读不到放行。
     /// requestPermission 时才弹定位授权（设置页手动验证/启动时）。
-    private func checkWiFiPresetConsistency(requestPermission: Bool, logResult: Bool) {
+    private func checkWiFiPresetConsistency(requestPermission: Bool, logResult: Bool,
+                                            completion: ((WiFiPresetCheck.Result) -> Void)? = nil) {
         let preset = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let authorization = locationManager.authorizationStatus
         if authorization == .notDetermined {
@@ -2265,16 +2304,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 awaitingWiFiCheckPermission = true
                 locationManager.requestWhenInUseAuthorization()
             }
-            applyWiFiCheckResult(WiFiPresetCheck.evaluate(preset: preset, current: nil,
-                                unknownReason: CWL("无法读取（未授权定位）")), logResult: logResult)
+            let result = WiFiPresetCheck.evaluate(preset: preset, current: nil,
+                                unknownReason: CWL("无法读取（未授权定位）"))
+            applyWiFiCheckResult(result, logResult: logResult); completion?(result)
             return
         }
         guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways else {
-            applyWiFiCheckResult(WiFiPresetCheck.evaluate(preset: preset, current: nil,
-                                unknownReason: CWL("无法读取（定位未授权）")), logResult: logResult)
+            let result = WiFiPresetCheck.evaluate(preset: preset, current: nil,
+                                unknownReason: CWL("无法读取（定位未授权）"))
+            applyWiFiCheckResult(result, logResult: logResult); completion?(result)
             return
         }
-        guard !wifiCheckInFlight else { return }
+        guard !wifiCheckInFlight else { completion?(.unknown(preset: preset, reason: CWL("核对中"))); return }
         wifiCheckInFlight = true
         WiFiPresetCheck.fetchCurrentSSID { [weak self] current in
             DispatchQueue.main.async {
@@ -2283,9 +2324,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 let presetNow = (self.ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let result = WiFiPresetCheck.evaluate(preset: presetNow, current: current,
                                                      unknownReason: CWL("无法读取（未连 Wi-Fi 或签名无 wifi-info 权限）"))
-                self.applyWiFiCheckResult(result, logResult: logResult)
+                self.applyWiFiCheckResult(result, logResult: logResult); completion?(result)
             }
         }
+    }
+    /// 主页预设行刷新：SSID + 频段（信道 ≤14 为 2.4 GHz，否则 5 GHz）+ 一致绿勾。
+    private func refreshWiFiPresetRow() {
+        let name = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        wifiPresetSSIDLabel.text = name.isEmpty ? CWL("未选择 Wi-Fi 预设") : name
+        let channel = Int(channelField.text ?? "") ?? 36
+        wifiPresetBandLabel.text = channel <= 14 ? "2.4 GHz" : "5 GHz"
+        wifiPresetCheckIcon.isHidden = !wifiPresetMatches
+        wifiPresetRow.isHidden = !needsNetworkDetails
     }
     private func applyWiFiCheckResult(_ result: WiFiPresetCheck.Result, logResult: Bool) {
         wifiCheckLabel.text = result.summaryText
@@ -2293,6 +2343,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let color: UIColor = result.isWarning ? .systemOrange : .secondaryLabel
         wifiCheckLabel.textColor = color
         wifiCheckSettingsLabel.textColor = color
+        if case .match = result { wifiPresetMatches = true } else { wifiPresetMatches = false }
+        refreshWiFiPresetRow()
         if logResult { log(result.logText) }
     }
     @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true) }
@@ -2496,8 +2548,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
-        // 启动前校验实际 Wi-Fi 与预设：只警告打日志，不阻断启动。
-        checkWiFiPresetConsistency(requestPermission: true, logResult: true)
+        // 启动前核对 Wi-Fi（对照 OpenXPlay WiFiStartupCheck）：明确不一致
+        // 阻断并提示；读不到/超时放行。超时阈值为我方取值，非对方确证值。
+        var decided = false
+        let proceed = { [weak self] (result: WiFiPresetCheck.Result?) in
+            guard let self, !decided else { return }
+            decided = true
+            if let result, case let .mismatch(preset, current) = result {
+                let popup = WiFiMismatchViewController(preset: preset, current: current)
+                popup.onEdit = { [weak self] in self?.revealSettings(wifi: true) }
+                popup.onIgnore = { [weak self] in
+                    self?.log("Wi-Fi 预设校验：用户忽略不一致，继续启动")
+                    self?.startReceiverAfterWiFiCheck()
+                }
+                popup.modalPresentationStyle = .overFullScreen
+                popup.modalTransitionStyle = .crossDissolve
+                (self.settingsNavigation ?? self).present(popup, animated: true)
+                return
+            }
+            self.startReceiverAfterWiFiCheck()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { proceed(nil) }
+        checkWiFiPresetConsistency(requestPermission: true, logResult: true) { proceed($0) }
+    }
+
+    private func startReceiverAfterWiFiCheck() {
         stopVogeTestPattern()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
@@ -6045,3 +6120,122 @@ private final class InstrumentQRScannerViewController: UIViewController, DataSca
     }
 }
 #endif
+
+/// Wi-Fi 不一致弹窗（按 OpenXPlay 截图）：深色卡片、橙色 Wi-Fi 图标、
+/// 已选网络 → 当前连接对比、绿色「编辑 Wi-Fi」、忽略放行、右上关闭。
+final class WiFiMismatchViewController: UIViewController {
+    var onEdit: (() -> Void)?
+    var onIgnore: (() -> Void)?
+    private let preset: String
+    private let current: String
+    init(preset: String, current: String) {
+        self.preset = preset; self.current = current
+        super.init(nibName: nil, bundle: nil)
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        let card = UIView()
+        card.backgroundColor = UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1)
+        card.layer.cornerRadius = 28; card.layer.cornerCurve = .continuous
+        card.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(card)
+
+        let close = UIButton(type: .system)
+        close.setImage(UIImage(systemName: "xmark"), for: .normal)
+        close.tintColor = .white
+        close.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+        close.layer.cornerRadius = 17
+        close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
+        close.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(close)
+
+        let iconBox = UIView()
+        iconBox.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
+        iconBox.layer.cornerRadius = 18; iconBox.layer.cornerCurve = .continuous
+        let icon = UIImageView(image: UIImage(systemName: "wifi.exclamationmark"))
+        icon.tintColor = .systemOrange; icon.contentMode = .scaleAspectFit
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        iconBox.addSubview(icon)
+        iconBox.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = UILabel(); title.text = CWL("Wi-Fi 不一致")
+        title.font = .systemFont(ofSize: 26, weight: .bold); title.textColor = .white
+        title.textAlignment = .center
+
+        func pair(_ caption: String, _ value: String) -> UIStackView {
+            let c = UILabel(); c.text = caption
+            c.font = .preferredFont(forTextStyle: .subheadline); c.textColor = .secondaryLabel
+            let v = UILabel(); v.text = value
+            v.font = .systemFont(ofSize: 19, weight: .semibold); v.textColor = .white
+            v.adjustsFontSizeToFitWidth = true; v.minimumScaleFactor = 0.7
+            let stack = UIStackView(arrangedSubviews: [c, v])
+            stack.axis = .vertical; stack.spacing = 4
+            return stack
+        }
+        let arrow = UIImageView(image: UIImage(systemName: "arrow.right"))
+        arrow.tintColor = .secondaryLabel; arrow.contentMode = .scaleAspectFit
+        let compare = UIStackView(arrangedSubviews: [pair(CWL("已选网络"), preset), arrow, pair(CWL("当前连接"), current)])
+        compare.axis = .horizontal; compare.alignment = .center; compare.spacing = 14
+        compare.isLayoutMarginsRelativeArrangement = true
+        compare.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 14, leading: 18, bottom: 14, trailing: 18)
+        compare.backgroundColor = UIColor.white.withAlphaComponent(0.05)
+        compare.layer.cornerRadius = 16; compare.layer.cornerCurve = .continuous
+
+        let body = UILabel()
+        body.text = CWL("请连接已选的 Wi-Fi，或修改已保存的网络后再启动。")
+        body.font = .systemFont(ofSize: 18); body.textColor = .white; body.numberOfLines = 0
+        let note = UILabel()
+        note.text = CWL("iOS 不提供 Wi-Fi 密码和信道，请对照路由器或热点核对密码、频段和信道。")
+        note.font = .preferredFont(forTextStyle: .subheadline); note.textColor = .secondaryLabel
+        note.numberOfLines = 0
+
+        let edit = UIButton(type: .system)
+        edit.configuration = .filled()
+        edit.configuration?.cornerStyle = .capsule
+        edit.configuration?.baseBackgroundColor = UIColor(red: 0.62, green: 0.92, blue: 0.72, alpha: 1)
+        edit.configuration?.baseForegroundColor = UIColor(red: 0.02, green: 0.08, blue: 0.06, alpha: 1)
+        edit.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 18, leading: 24, bottom: 18, trailing: 24)
+        edit.setTitle(CWL("编辑 Wi-Fi"), for: .normal)
+        edit.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
+        edit.addAction(UIAction { [weak self] _ in
+            self?.dismiss(animated: true) { self?.onEdit?() }
+        }, for: .touchUpInside)
+
+        let ignore = UIButton(type: .system)
+        ignore.setTitle(CWL("忽略"), for: .normal)
+        ignore.setTitleColor(.secondaryLabel, for: .normal)
+        ignore.titleLabel?.font = .systemFont(ofSize: 17)
+        ignore.addAction(UIAction { [weak self] _ in
+            self?.dismiss(animated: true) { self?.onIgnore?() }
+        }, for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [iconBox, title, compare, body, note, edit, ignore])
+        stack.axis = .vertical; stack.spacing = 18
+        stack.setCustomSpacing(24, after: note)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            close.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            close.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            close.widthAnchor.constraint(equalToConstant: 34),
+            close.heightAnchor.constraint(equalToConstant: 34),
+            iconBox.widthAnchor.constraint(equalToConstant: 72),
+            iconBox.heightAnchor.constraint(equalToConstant: 72),
+            iconBox.centerXAnchor.constraint(equalTo: card.centerXAnchor),
+            icon.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 38),
+            icon.heightAnchor.constraint(equalToConstant: 38),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 36),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -28),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -24)
+        ])
+    }
+}

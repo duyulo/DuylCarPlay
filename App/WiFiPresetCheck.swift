@@ -3,9 +3,10 @@ import NetworkExtension
 import SystemConfiguration.CaptiveNetwork
 
 /// Wi-Fi 预设一致性验证（参考 OpenXPlay 的预设/实际网络核对思路）。
-/// 只警告、不阻断启动：实际 SSID 与预设不一致时主界面明示并打日志，
-/// 用户仍可继续连接。读不到 SSID（无定位权限/无 wifi-info entitlement/
-/// 未连 Wi-Fi）时显示「无法读取」，同样不阻断。
+/// 对照 OpenXPlay WiFiStartupCheck（preflight_blocked）：启动前核对，
+/// 明确不一致阻断启动并提示连接已选 Wi-Fi 或修改已保存网络；
+/// 读不到 SSID（无定位权限/无 wifi-info entitlement/未连 Wi-Fi/超时）
+/// 显示「无法读取」并放行，不死锁。
 enum WiFiPresetCheck {
     enum Result: Equatable {
         case match(preset: String, current: String)
@@ -63,7 +64,7 @@ extension WiFiPresetCheck.Result {
         case let .match(preset, current):
             return CWL("当前 Wi-Fi「{1}」与预设「{2}」一致", [current, preset])
         case let .mismatch(preset, current):
-            return CWL("警告：当前 Wi-Fi「{1}」与预设「{2}」不一致，可继续启动", [current, preset])
+            return CWL("Wi-Fi 不一致：当前「{1}」，预设「{2}」。请连接已选的 Wi-Fi，或修改已保存的网络后再启动", [current, preset])
         case let .unknown(preset, reason):
             return CWL("当前 Wi-Fi {1}，无法与预设「{2}」核对，可继续启动", [reason, preset])
         case let .noPreset(current):
@@ -80,7 +81,7 @@ extension WiFiPresetCheck.Result {
         case let .match(preset, current):
             return "Wi-Fi 预设校验：一致（实际 \(current)，预设 \(preset)）"
         case let .mismatch(preset, current):
-            return "Wi-Fi 预设校验：不一致（实际 \(current)，预设 \(preset)），仅警告不阻断"
+            return "Wi-Fi 预设校验：不一致（实际 \(current)，预设 \(preset)），阻断启动"
         case let .unknown(preset, reason):
             return "Wi-Fi 预设校验：\(reason)（预设 \(preset)），仅警告不阻断"
         case let .noPreset(current):
@@ -92,4 +93,8 @@ extension WiFiPresetCheck.Result {
         if case .mismatch = self { return true }
         return false
     }
+
+    /// 启动前核对（OpenXPlay preflight_blocked）：仅明确不一致阻断；
+    /// 一致/读不到/无预设均放行。
+    var blocksStartup: Bool { isWarning }
 }

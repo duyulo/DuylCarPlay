@@ -9,6 +9,10 @@ struct WiFiPreset: Codable, Equatable {
 enum WiFiPresetStore {
     private static let presetsKey = "wifiPresets.v1"
     private static let selectedKey = "selectedWiFiPreset"
+    private static let seededKey = "wifiPresets.defaultSeeded.v1"
+    /// Default seed for a fresh container (sideload reinstall clears presets).
+    /// Credential is never hardcoded; the user fills it in the preset editor.
+    static let defaultSSID = "DuylCar-DVR"
 
     static func presets() -> [WiFiPreset] {
         var values: [WiFiPreset] = []
@@ -21,6 +25,14 @@ enum WiFiPresetStore {
             values = [WiFiPreset(ssid: legacy, channel: channel, isOpen: false)]
             persist(values)
             UserDefaults.standard.set(legacy, forKey: selectedKey)
+        }
+        if values.isEmpty, !UserDefaults.standard.bool(forKey: seededKey) {
+            values = [WiFiPreset(ssid: defaultSSID, channel: 36, isOpen: false)]
+            persist(values)
+            UserDefaults.standard.set(true, forKey: seededKey)
+            UserDefaults.standard.set(defaultSSID, forKey: selectedKey)
+            UserDefaults.standard.set(defaultSSID, forKey: "wifiSSID")
+            UserDefaults.standard.set(36, forKey: "wifiChannel")
         }
         return values.sorted { $0.ssid.localizedStandardCompare($1.ssid) == .orderedAscending }
     }
