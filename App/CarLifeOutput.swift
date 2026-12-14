@@ -692,8 +692,19 @@ final class CarLifeSession {
             let mdFull = d.bool(forKey: "duylDiagMDInfoFull")
             let order = d.integer(forKey: "duylDiagOrderVariant") // 0 default 1 MD early 2 MD late
             let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
-            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4}",
-                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关"]))
+            let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
+            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5}",
+                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关"]))
+            if matchOnly {
+                // E2 (1.5.3): discriminating experiment — one single-field
+                // MATCH, one write, nothing else; repeats ignored above.
+                // Watch 60 s: if HU still re-sends 98305, MATCH itself (or
+                // EA outbound delivery) is the blocker, not the batch.
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data, stamp: stampEcho ? message.stamp : 0)
+                log?(CWL("E2 MATCH单帧已发，等待60秒观察车机是否停发98305（不发整包）"))
+                onState?(CWL("CarLife：E2 MATCH单帧实验中"))
+                break
+            }
             let st = stampEcho ? message.stamp : 0
             let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
                                     : CarLifeProtoWriter().number(1, 1).data
@@ -708,7 +719,9 @@ final class CarLifeSession {
             else { if order == 2 { sendDevice(stamp: st) }; sendModuleStatus() }
             onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
         case 98343, 98307:
-            sendDevice()
+            if UserDefaults.standard.bool(forKey: "duylDiagMatchOnly") {
+                log?(CWL("E2 MATCH单帧实验中，忽略 {1} 不发 MD_INFO", [String(message.id)]))
+            } else { sendDevice() }
         case 98376:
             try require(deviceSent, "unexpected_phase")
             guard let challenge = try proto().text(1) else { throw CarLifeError.protocolViolation("malformed_protobuf") }

@@ -215,6 +215,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagStampEchoSwitch = UISwitch()
     private let diagMDInfoFullSwitch = UISwitch()
     private let diagMatchDoubleSwitch = UISwitch()
+    private let diagMatchOnlySwitch = UISwitch()
     private let diagOrderControl = ChoiceMenu(items: [CWL("默认顺序"), CWL("MD_INFO提前"), CWL("MD_INFO延后")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -3361,7 +3362,7 @@ extension ReceiverViewController {
         }, for: .valueChanged)
         carLifeCustomVersionField.text = defaults.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0"
         for (sw, key) in [(diagStampEchoSwitch, "duylDiagStampEcho"), (diagMDInfoFullSwitch, "duylDiagMDInfoFull"),
-                          (diagMatchDoubleSwitch, "duylDiagMatchDouble")] {
+                          (diagMatchDoubleSwitch, "duylDiagMatchDouble"), (diagMatchOnlySwitch, "duylDiagMatchOnly")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -5421,6 +5422,7 @@ extension ReceiverViewController {
                     .control(CWL("诊断：MD_INFO补字段"), icon: ("stethoscope", .systemOrange), diagMDInfoFullSwitch),
                     .control(CWL("诊断：整包顺序"), icon: ("stethoscope", .systemOrange), diagOrderControl),
                     .control(CWL("诊断：MATCH双字段"), icon: ("stethoscope", .systemOrange), diagMatchDoubleSwitch),
+                    .control(CWL("诊断：MATCH单帧"), icon: ("stethoscope", .systemOrange), diagMatchOnlySwitch),
                     .note(carLifeStatus)
                 ])
             ]

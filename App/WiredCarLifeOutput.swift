@@ -187,6 +187,13 @@ final class WiredCarLifeOutput: NSObject {
     fileprivate func enqueue(_ data: Data) {
         // Called on queue via EALink.write. Cap the queue: if the head unit
         // stops draining, drop oldest whole frames instead of growing memory.
+        // E1 (1.5.3): full outbound frame hex (EA outer header + inner frame)
+        // for handshake-size frames, to compare byte-for-byte with inbound.
+        if data.count <= 2048 {
+            log("CarLife 有线：E1 出站帧 \(data.count) 字节 hex=" + data.map { String(format: "%02x", $0) }.joined())
+        } else {
+            log("CarLife 有线：E1 出站大帧 \(data.count) 字节 前64字节=" + data.prefix(64).map { String(format: "%02x", $0) }.joined())
+        }
         outbound.append(data); outboundBytes += data.count
         while outboundBytes > 8 * 1024 * 1024, outbound.count > 1 {
             outboundBytes -= outbound.removeFirst().count
@@ -198,6 +205,10 @@ final class WiredCarLifeOutput: NSObject {
         guard let output = eaSession?.outputStream, output.hasSpaceAvailable else { return }
         while let head = outbound.first {
             let written = head.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: head.count) }
+            // E1 (1.5.3): every write() return value / bytes actually written.
+            if head.count <= 2048 {
+                log("CarLife 有线：E1 write 返回 \(written)/\(head.count) 字节 队列余 \(outbound.count) 帧/\(outboundBytes) 字节 hasSpace=\(output.hasSpaceAvailable)")
+            }
             if written <= 0 { return }
             outboundBytes -= written
             if written == head.count { outbound.removeFirst() }
@@ -243,6 +254,7 @@ final class WiredCarLifeOutput: NSObject {
                 return
             }
             guard inbound.count >= 8 + innerLength else { return }
+            let rawFrame = Data(inbound[inbound.startIndex ..< inbound.startIndex + 8 + innerLength])
             var inner = Data(inbound[inbound.startIndex + 8 ..< inbound.startIndex + 8 + innerLength])
             inbound.removeFirst(8 + innerLength)
             do {
@@ -252,6 +264,10 @@ final class WiredCarLifeOutput: NSObject {
                 }
                 if !inner.isEmpty { log("CarLife 有线：ch\(channel) id=\(message.id) 内层余 \(inner.count) 字节") }
                 log("CarLife 有线：收 ch\(message.channel) id=\(message.id) len=\(message.payload.count)")
+                // E1 (1.5.3): inbound 98305 full hex beside outbound frames.
+                if message.id == 98305 {
+                    log("CarLife 有线：E1 入站98305完整帧 \(rawFrame.count) 字节 hex=" + rawFrame.map { String(format: "%02x", $0) }.joined())
+                }
                 try session?.receive(message)
             } catch {
                 log("CarLife 有线：协议错误 \(error.localizedDescription)，ch\(channel) innerLen=\(innerLength)")
