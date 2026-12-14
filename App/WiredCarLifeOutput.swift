@@ -141,6 +141,28 @@ final class WiredCarLifeOutput: NSObject {
         thread.start()
     }
 
+    private var reopenAttempts = 0
+    /// Crelay/OpenXPlay recover by reopening the EA session; do the same (max 5)
+    /// instead of dying on the first protocol/stream failure.
+    private func reopenAfterFailure(reason: String) {
+        let acc = accessory
+        closeEA(reason: reason)
+        guard running, let acc, reopenAttempts < 5 else {
+            if running { state(CWL("CarLife 有线：\(reason)，看运行日志")) }
+            return
+        }
+        reopenAttempts += 1
+        log("CarLife 有线：\(reason)，2 秒后重开 EA 会话（第 \(reopenAttempts) 次）")
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.running, self.eaSession == nil else { return }
+            if EAAccessoryManager.shared().connectedAccessories.contains(where: { $0.connectionID == acc.connectionID }) {
+                self.open(acc)
+            } else {
+                self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+            }
+        }
+    }
+
     private func closeEA(reason: String) {
         session?.close(reason: reason); session = nil
         eaSession = nil; accessory = nil; streamThread = nil
@@ -157,6 +179,7 @@ final class WiredCarLifeOutput: NSObject {
 
     // MARK: Stream I/O (delegate callbacks hop to queue)
 
+    fileprivate var queuedBytes: Int { outboundBytes }
     fileprivate func enqueue(_ data: Data) {
         // Called on queue via EALink.write.
         outbound.append(data); outboundBytes += data.count
@@ -182,7 +205,7 @@ final class WiredCarLifeOutput: NSObject {
             if count <= 0 { return }
             inbound.append(contentsOf: buffer.prefix(count))
             if !firstBytesLogged {
-                firstBytesLogged = true
+                firstBytesLogged = true; reopenAttempts = 0
                 log("CarLife 有线：收到车机首包 \(count) 字节，前64字节=" +
                     inbound.prefix(64).map { String(format: "%02x", $0) }.joined())
             }
@@ -224,8 +247,7 @@ final class WiredCarLifeOutput: NSObject {
                 try session?.receive(message)
             } catch {
                 log("CarLife 有线：协议错误 \(error.localizedDescription)，ch\(channel) innerLen=\(innerLength)")
-                closeEA(reason: CWL("协议错误"))
-                if running { state(CWL("CarLife 有线：协议错误，看运行日志")) }
+                reopenAfterFailure(reason: CWL("协议错误"))
                 return
             }
         }
@@ -247,10 +269,10 @@ extension WiredCarLifeOutput: StreamDelegate {
             case .hasSpaceAvailable: self.flush()
             case .errorOccurred:
                 self.log("CarLife 有线：流错误 \(aStream.streamError?.localizedDescription ?? "?")")
-                self.closeEA(reason: CWL("USB 流错误"))
+                self.reopenAfterFailure(reason: CWL("USB 流错误"))
             case .endEncountered:
                 self.log("CarLife 有线：流结束")
-                self.closeEA(reason: CWL("USB 已断开"))
+                self.reopenAfterFailure(reason: CWL("USB 已断开"))
             default: break
             }
         }
@@ -263,7 +285,7 @@ private final class EALink: CarLifeLink {
     private weak var owner: WiredCarLifeOutput?
     private var lastWrite = DispatchTime.now()
     init(channel: Int, owner: WiredCarLifeOutput) { self.channel = channel; self.owner = owner }
-    var pendingBytes: Int { 0 } // EA stream backpressure is handled by hasSpaceAvailable.
+    var pendingBytes: Int { owner?.queuedBytes ?? 0 }
     var stalled: Bool { false }
     func write(_ data: Data) {
         lastWrite = .now()

@@ -732,7 +732,13 @@ final class CarLifeSession {
             }
             if let control { onControl?(control) }
         default:
-            // Empty keepalives and unknown extension messages need no reply.
+            // Wired EA head units also speak small-id commands (capability/module/
+            // audio/heartbeat space) we do not implement yet; log payload hex so a
+            // car session shows exactly what to answer next.
+            log?(CWL("未知命令 ch{1} id={2} (0x{3}) len={4} 前32字节={5}",
+                     [String(message.channel), String(message.id),
+                      String(message.id, radix: 16), String(message.payload.count),
+                      message.payload.prefix(32).map { String(format: "%02x", $0) }.joined()]))
             break
         }
     }
