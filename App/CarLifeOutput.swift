@@ -770,6 +770,9 @@ final class CarLifeSession {
             let noOuter = d.bool(forKey: "duylDiagNoOuter")
             let outerPlus8 = d.bool(forKey: "duylDiagOuterLenPlus8")
             let inner12 = d.bool(forKey: "duylDiagInner12")
+            let btId = d.bool(forKey: "duylDiagBluetoothIdentity")
+            let eaTiming = d.integer(forKey: "duylDiagEATiming")
+            let publishMode = d.integer(forKey: "duylDiagPublishMode")
             log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
                      [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
                       waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
