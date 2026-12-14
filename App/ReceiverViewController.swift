@@ -242,6 +242,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagModuleTimingControl = ChoiceMenu(items: [CWL("整包后500ms"), CWL("MATCH前"), CWL("整包内立即"), CWL("不发")])
     private let diagMDVersionControl = ChoiceMenu(items: [CWL("自定义4.0.0"), CWL("2.0.0"), CWL("省略字段")])
     private let diagEarlyExtrasControl = ChoiceMenu(items: [CWL("无"), CWL("特性配置"), CWL("心跳"), CWL("两者")])
+    /// 1.6.3 matrix front groups A-D.
+    private let diagBTPeripheralSwitch = UISwitch()
+    private let diagModulePeriodicSwitch = UISwitch()
+    private let diagReopenEASwitch = UISwitch()
+    private let diagPreAfterOpenSwitch = UISwitch()
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -2849,6 +2854,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             dflt.set(dflt.integer(forKey: "duylDiagPublishMode"), forKey: "duylDiagAppliedPublish")
             dflt.set(dflt.bool(forKey: "duylDiagRunLoopCommon") ? 1 : 0, forKey: "duylDiagAppliedRunLoop")
             dflt.set(dflt.integer(forKey: "duylDiagPreHandshake"), forKey: "duylDiagAppliedPreHandshake")
+            dflt.set(dflt.bool(forKey: "duylDiagBTPeripheral") ? 1 : 0, forKey: "duylDiagAppliedBTPeripheral")
+            dflt.set(dflt.bool(forKey: "duylDiagPreAfterOpen") ? 1 : 0, forKey: "duylDiagAppliedPreAfterOpen")
+            dflt.set(dflt.bool(forKey: "duylDiagReopenEA") ? 1 : 0, forKey: "duylDiagAppliedReopenEA")
             log(CWL("实验组会话因素：蓝牙身份={1} EA时机={2} publish={3}",
                     [dflt.bool(forKey: "duylDiagBluetoothIdentity") ? "开" : "关",
                      ["配对后", "配对前", "推流后"][min(2, max(0, eaTiming))],
@@ -3626,7 +3634,11 @@ extension ReceiverViewController {
                           (diagWaitStreamSwitch, "duylDiagWaitStream"), (diagPacedSendSwitch, "duylDiagPacedSend"),
                           (diagIdempotentSwitch, "duylDiagIdempotentMatch"), (diagSplitWriteSwitch, "duylDiagSplitWrite"),
                           (diagBluetoothIdentitySwitch, "duylDiagBluetoothIdentity"),
-                          (diagRunLoopCommonSwitch, "duylDiagRunLoopCommon")] {
+                          (diagRunLoopCommonSwitch, "duylDiagRunLoopCommon"),
+                          (diagBTPeripheralSwitch, "duylDiagBTPeripheral"),
+                          (diagModulePeriodicSwitch, "duylDiagModulePeriodic"),
+                          (diagReopenEASwitch, "duylDiagReopenEA"),
+                          (diagPreAfterOpenSwitch, "duylDiagPreAfterOpen")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -5714,6 +5726,10 @@ extension ReceiverViewController {
                     .control(CWL("诊断：模块状态时机"), icon: ("stethoscope", .systemOrange), diagModuleTimingControl),
                     .control(CWL("诊断：MD_INFO版本字段"), icon: ("stethoscope", .systemOrange), diagMDVersionControl),
                     .control(CWL("诊断：早期附加帧"), icon: ("stethoscope", .systemOrange), diagEarlyExtrasControl),
+                    .control(CWL("实验：bluetooth-peripheral后台模式（重启生效）"), icon: ("stethoscope", .systemOrange), diagBTPeripheralSwitch),
+                    .control(CWL("诊断：模块状态1秒周期重发"), icon: ("stethoscope", .systemOrange), diagModulePeriodicSwitch),
+                    .control(CWL("诊断：首收98305后重开EA会话"), icon: ("stethoscope", .systemOrange), diagReopenEASwitch),
+                    .control(CWL("实验：预发改流open后发送（重启生效）"), icon: ("stethoscope", .systemOrange), diagPreAfterOpenSwitch),
                     .note(carLifeStatus)
                 ])
             ]

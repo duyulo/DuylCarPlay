@@ -17,6 +17,7 @@
 //     protobuf {1:2, 2:0} protocol version 2.0. Outbound frames get the same wrap.
 import Foundation
 import ExternalAccessory
+import CoreBluetooth
 
 final class WiredCarLifeOutput: NSObject {
     static let protocolName = "com.baidu.CarLifeVehicleProtocol"
@@ -41,6 +42,10 @@ final class WiredCarLifeOutput: NSObject {
     private var eventSplitAwaitingSpace = false
     private var lastEventSplit = false // purge stale pieces on combo change
     private var identity: AccessoryIdentity?
+    // 1.6.3 A/D: BT peripheral manager (bg mode declared in Info.plist),
+    // pre-send deferred until output stream openCompleted.
+    private var btPeripheralManager: CBPeripheralManager?
+    private var pendingPreHandshakeMode: Int?
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -54,6 +59,12 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.stopOnQueue()
             self.running = true
+            UserDefaults.standard.removeObject(forKey: "duylDiagReopenEADoneManual")
+            if UserDefaults.standard.bool(forKey: "duylDiagBTPeripheral") {
+                self.btPeripheralManager = CBPeripheralManager(delegate: self, queue: nil,
+                    options: [CBPeripheralManagerOptionRestoreIdentifierKey: "DuylCarPlayBTPeripheral"])
+                self.log("CarLife 有线：实验 bluetooth-peripheral 后台模式已启用（外设管理器已创建）")
+            }
             self.sawStreamFrame = false
             self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
             self.identity = try? AccessoryIdentityStore.loadFromBundle()
@@ -132,12 +143,20 @@ final class WiredCarLifeOutput: NSObject {
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
+        session.onReopenEARequest = { [weak self] in self?.reopenEAForHandshake() }
         self.session = session
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
-        // 1.6.2 experiment: pre-handshake content at EA open (default none).
-        session.sendPreHandshake(mode: UserDefaults.standard.integer(forKey: "duylDiagPreHandshake"))
+        // 1.6.2 pre-handshake at EA open; 1.6.3 D defers it until the
+        // output stream reports openCompleted.
+        let preMode = UserDefaults.standard.integer(forKey: "duylDiagPreHandshake")
+        if UserDefaults.standard.bool(forKey: "duylDiagPreAfterOpen"), preMode != 0 {
+            pendingPreHandshakeMode = preMode
+            log("CarLife 有线：预发模式 \(preMode) 改流 open 后发送（等 openCompleted）")
+        } else {
+            session.sendPreHandshake(mode: preMode)
+        }
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
         let run = generation
@@ -158,6 +177,22 @@ final class WiredCarLifeOutput: NSObject {
         thread.name = "DuylCarPlay.ea"
         streamThread = thread
         thread.start()
+    }
+
+    /// 1.6.3 C: close and reopen the EA session on first 98305; the new
+    /// session handshakes when the HU re-sends its version frame.
+    private func reopenEAForHandshake() {
+        guard let acc = accessory else { return }
+        log("CarLife 有线：重开 EA 会话（首收98305后），新会话再握手")
+        closeEA(reason: CWL("实验组重开 EA 会话"))
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.running, self.eaSession == nil else { return }
+            if EAAccessoryManager.shared().connectedAccessories.contains(where: { $0.connectionID == acc.connectionID }) {
+                self.open(acc)
+            } else {
+                self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+            }
+        }
     }
 
     private var reopenAttempts = 0
@@ -189,10 +224,12 @@ final class WiredCarLifeOutput: NSObject {
         session?.close(reason: reason); session = nil
         eaSession = nil; accessory = nil; streamThread = nil
         inbound = Data(); outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false; lastEventSplit = false
+        pendingPreHandshakeMode = nil
     }
 
     private func stopOnQueue() {
         generation = UUID(); running = false
+        btPeripheralManager = nil
         timer?.cancel(); timer = nil
         NotificationCenter.default.removeObserver(self)
         EAAccessoryManager.shared().unregisterForLocalNotifications()
@@ -365,6 +402,14 @@ extension WiredCarLifeOutput: StreamDelegate {
         queue.async { [weak self] in
             guard let self, self.running else { return }
             switch eventCode {
+            case .openCompleted:
+                self.log("CarLife 有线：流 openCompleted")
+                if aStream === self.eaSession?.outputStream, let mode = self.pendingPreHandshakeMode {
+                    self.pendingPreHandshakeMode = nil
+                    self.session?.sendPreHandshake(mode: mode)
+                    self.log("CarLife 有线：预发模式 \(mode) 已在流 open 后发送")
+                }
+                self.flush()
             case .hasBytesAvailable: self.readAvailable()
             case .hasSpaceAvailable: self.flush(fromEvent: true)
             case .errorOccurred:
@@ -417,4 +462,13 @@ private final class EALink: CarLifeLink {
         owner?.enqueue(wrapped)
     }
     func close() {}
+}
+
+
+extension WiredCarLifeOutput: CBPeripheralManagerDelegate {
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        queue.async { [weak self] in
+            self?.log("CarLife 有线：蓝牙外设管理器状态 \(peripheral.state.rawValue)")
+        }
+    }
 }
