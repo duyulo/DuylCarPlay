@@ -164,6 +164,9 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     private func closeEA(reason: String) {
+        // Bump generation so the old stream thread exits even if a reopen
+        // sets eaSession again before it next checks its loop condition.
+        generation = UUID()
         session?.close(reason: reason); session = nil
         eaSession = nil; accessory = nil; streamThread = nil
         inbound = Data(); outbound = []; outboundBytes = 0
@@ -181,8 +184,12 @@ final class WiredCarLifeOutput: NSObject {
 
     fileprivate var queuedBytes: Int { outboundBytes }
     fileprivate func enqueue(_ data: Data) {
-        // Called on queue via EALink.write.
+        // Called on queue via EALink.write. Cap the queue: if the head unit
+        // stops draining, drop oldest whole frames instead of growing memory.
         outbound.append(data); outboundBytes += data.count
+        while outboundBytes > 8 * 1024 * 1024, outbound.count > 1 {
+            outboundBytes -= outbound.removeFirst().count
+        }
         flush()
     }
 
