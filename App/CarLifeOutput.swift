@@ -385,7 +385,7 @@ final class Link: CarLifeLink {
 
 // MARK: - Framing
 
-struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data }
+struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var stamp: Int = 0 }
 
 enum CarLifeError: LocalizedError {
     case protocolViolation(String)
@@ -421,12 +421,14 @@ enum CarLifeFraming {
         let size = headerSize(channel)
         guard buffer.count >= size else { return nil }
         let bytes = [UInt8](buffer.prefix(size))
-        let length: Int, id: Int
+        let length: Int, id: Int, stamp: Int
         if size == 8 {
             length = Int(bytes[0]) << 8 | Int(bytes[1])
+            stamp = Int(bytes[2]) << 8 | Int(bytes[3])
             id = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
         } else {
             length = Int(UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3]))
+            stamp = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
             id = Int(UInt32(bytes[8]) << 24 | UInt32(bytes[9]) << 16 | UInt32(bytes[10]) << 8 | UInt32(bytes[11]))
         }
         try require((0...(maximumMessageBytes - size)).contains(length), "invalid_payload_length")
@@ -435,7 +437,7 @@ enum CarLifeFraming {
         guard buffer.count >= size + length else { return nil }
         let payload = Data(buffer[(buffer.startIndex + size)..<(buffer.startIndex + size + length)])
         buffer.removeFirst(size + length)
-        return CarLifeMessage(channel: channel, id: id, payload: payload)
+        return CarLifeMessage(channel: channel, id: id, payload: payload, stamp: stamp)
     }
 }
 
@@ -677,13 +679,13 @@ final class CarLifeSession {
             }
             profile = selected; versionAt = .now()
             log?(CWL("协议版本 车机声明 {1}.{2}，生效 {3}（{4}）", [String(describing: declared), String(describing: payload.number(2) ?? 0), String(describing: major), String(describing: selected == .legacy ? CWL("3.x 不认证") : CWL("4.x 认证"))]))
-            // A/B step 1 (timing only): MATCH payload kept {1:1,2:2} as in
-            // 1.4.9 to isolate the variable; single-field theory was overturned
-            // by two assistants + headswap Honda实车 doc (2.0 HU waits for the
-            // MD start batch, mutual-wait deadlock). Send whole batch now,
-            // do not wait for HU_INFO (98307): MATCH+FOREGROUND+SCREEN_ON+MD_INFO,
-            // MODULE_STATUS(cnt=7) 500 ms later.
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
+            // A/B step 2 (1.5.1): timing batch alone did not advance the
+            // Civic HU (still re-sends 98305 every 3 s), so MATCH is now the
+            // spec single field matchStatus=1 (08 01). Stamp is logged, not
+            // echoed, to keep one variable per step. Batch order unchanged:
+            // MATCH+FOREGROUND+SCREEN_ON+MD_INFO, MODULE_STATUS +500 ms.
+            log?(CWL("车机版本帧 stamp=0x{1}", [String(message.stamp, radix: 16)]))
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
             send(1, 65563) // FOREGROUND 0x1001B, empty
             send(1, 65560) // SCREEN_ON 0x10018, empty
             sendDevice()   // MD_INFO 65540 immediately, not after 98307
