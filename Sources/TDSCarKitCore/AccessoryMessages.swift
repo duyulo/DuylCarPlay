@@ -24,9 +24,18 @@ public enum AccessoryMessages {
     public static func identification(name: String, deviceID: String) throws -> IAP2Message {
         let mac = deviceID.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6 else { throw ProtocolError.malformed("accessory device ID") }
+        // Parameters 6/7 declare the iAP2 messages this accessory sends and
+        // receives (uint16 big-endian list). Crelay 1.7.7 declares these
+        // lists (IdentificationExtension.declaresMessageLists); without them
+        // iOS keeps the wireless-CarPlay pairing sheet up waiting for the
+        // accessory to confirm, even though the session already runs.
+        func messageList(_ ids: [UInt16]) -> Data {
+            ids.reduce(into: Data()) { $0.append(UInt8($1 >> 8)); $0.append(UInt8($1 & 0xff)) }
+        }
         var fields = [string(0, name), string(1, "CP-Receiver-1"), string(2, "OEM"), string(3, "SN000001"),
             string(4, "1.0.0"), string(5, "1.0.0"),
-            IAP2Parameter(id: 6, value: Data([0x43, 1])), IAP2Parameter(id: 7, value: Data([0x43, 0])),
+            IAP2Parameter(id: 6, value: messageList([0xaa01, 0xaa03, 0x1d01, 0x4301])),
+            IAP2Parameter(id: 7, value: messageList([0xaa00, 0xaa02, 0xaa04, 0xaa05, 0x1d00, 0x1d02, 0x1d03, 0x4300])),
             IAP2Parameter(id: 8, value: Data([0])), IAP2Parameter(id: 9, value: Data([0, 0])),
             string(12, "en"), string(13, "en")]
         fields.append(try group(16, [IAP2Parameter(id: 0, value: Data([0, 1])), string(1, "USBHost"),

@@ -71,6 +71,13 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
             return Failed(error, @"CoreAccessories refused to publish an iAP2 endpoint.");
         }
         self.endpoint = result;
+        // OpenXPlay publishes the connection explicitly after creating the
+        // endpoint; do the same when the selector exists so iOS treats the
+        // accessory as fully published (pairing sheet dismissal path).
+        if (HasMethod(self.client, @"publishConnectionWithUUID:", 1)) {
+            ((void (*)(id, SEL, id))objc_msgSend)(self.client,
+                NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
+        }
         return YES;
     } @catch (NSException *exception) {
         [self stop];

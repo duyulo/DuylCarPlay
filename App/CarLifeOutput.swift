@@ -616,6 +616,9 @@ final class CarLifeSession {
     private var lastKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
     private let createdAt = DispatchTime.now()
     private var framesSent = 0
+    /// Latest keyframe seen before the head unit asks for video; flushed on
+    /// 98313 so the first picture does not wait for the next IDR.
+    private var cachedKeyframe: (picture: [Data], parameterSets: [Data])?
     private var waitingForKeyframe = true
     private var parameterSetsSent = false
     private var skips = 0
@@ -648,7 +651,15 @@ final class CarLifeSession {
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
         case 98305:
-            try require(profile == nil, "unexpected_phase")
+            // Head units re-send the version frame (OpenXPlay has a dedicated
+            // idempotent_eap_version path); re-answer without resetting state
+            // instead of tearing the EA session down into a reconnect loop.
+            if profile != nil {
+                let major = (try? proto())?.number(1) ?? 0
+                log?(CWL("车机重复发送协议版本 {1}，幂等重应答", [String(describing: major)]))
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
+                break
+            }
             let payload = try proto()
             guard let major = payload.number(1), let selected = Profile(major: major) else {
                 log?(CWL("车机协议版本不受支持（{1}）", [String(describing: payload.number(1).map(String.init) ?? CWL("无"))]))
@@ -713,6 +724,11 @@ final class CarLifeSession {
             try require(authenticated, "unexpected_phase")
             streaming = true; waitingForKeyframe = true
             onState?(CWL("CarLife：车机已请求画面，正在等待关键帧"))
+            if let cached = cachedKeyframe {
+                cachedKeyframe = nil
+                log?(CWL("补发握手前缓存的关键帧"))
+                video(picture: cached.picture, keyframe: true, parameterSets: cached.parameterSets)
+            }
             requestKeyframe(CWL("车机请求画面"))
         case 98314:
             streaming = false
@@ -735,9 +751,12 @@ final class CarLifeSession {
             // Wired EA head units also speak small-id commands (capability/module/
             // audio/heartbeat space) we do not implement yet; log payload hex so a
             // car session shows exactly what to answer next.
-            log?(CWL("未知命令 ch{1} id={2} (0x{3}) len={4} 前32字节={5}",
+            let smallIDNames: [Int: String] = [0x20: "反控触摸", 0x24: "麦克风", 0x26: "模块状态",
+                                               0x35: "曲目元数据", 0x8028: "音频应答", 0x8046: "心跳/导航订阅"]
+            log?(CWL("未知命令 ch{1} id={2} (0x{3}) {4} len={5} 前32字节={6}",
                      [String(message.channel), String(message.id),
-                      String(message.id, radix: 16), String(message.payload.count),
+                      String(message.id, radix: 16), smallIDNames[message.id] ?? "",
+                      String(message.payload.count),
                       message.payload.prefix(32).map { String(format: "%02x", $0) }.joined()]))
             break
         }
@@ -758,7 +777,12 @@ final class CarLifeSession {
     // MARK: Video
 
     func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
-        guard active, authenticated, streaming, let videoLink = channels[2], let profile else { return }
+        guard active else { return }
+        if !(authenticated && streaming) {
+            if keyframe { cachedKeyframe = (picture, parameterSets) }
+            return
+        }
+        guard let videoLink = channels[2], let profile else { return }
         if waitingForKeyframe {
             guard keyframe else { return }
             waitingForKeyframe = false
