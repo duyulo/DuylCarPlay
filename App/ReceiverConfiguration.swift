@@ -24,6 +24,8 @@ struct ReceiverConfiguration {
     let deviceID: String
     /// Experimental CarLife output to a head unit; needs H.264 at or below 1920×1080.
     var carLifeEnabled = false
+    /// Wired USB EA CarLife (Civic default); wireless discovery stays as experiment.
+    var carLifeWiredEnabled = false
     /// Head unit IPv4 for CarLife discovery; nil sweeps the local network.
     var carLifeAddress: String?
     var zeehoAddress: String?

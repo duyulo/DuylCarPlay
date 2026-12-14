@@ -57,6 +57,7 @@ final class NativeReceiver {
     private var airPlayIdentity: AirPlayCredentials?
     private let videoOutput = VideoOutputServer()
     private let carLife = CarLifeOutput()
+    private let wiredCarLife = WiredCarLifeOutput()
     private let zeeho = ZeehoOutput()
     private lazy var zeeho62 = Zeeho62Legacy.ReconnectingOutput(queue: queue)
     var onZeehoState: ((String) -> Void)?
@@ -370,6 +371,14 @@ final class NativeReceiver {
                     onLog: { [weak self] in self?.log($0) },
                     requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("ZxMoto 解码恢复")) })
             }
+            if configuration.carLifeWiredEnabled {
+                self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
+                self.wiredCarLife.onState = { [weak self] in self?.onCarLifeState?($0) }
+                self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
+                self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
+                self.wiredCarLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
+                self.wiredCarLife.start(width: configuration.width, height: configuration.height, fps: configuration.maxFPS)
+            }
             if configuration.carLifeEnabled {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
                 self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
@@ -666,6 +675,7 @@ final class NativeReceiver {
         instrumentVideoStale = false
         videoOutput.stop()
         carLife.stop()
+        wiredCarLife.stop()
         zeeho.stop()
         zeeho62.stop()
         ninebot.stop()
@@ -883,6 +893,7 @@ final class NativeReceiver {
                     if configuration.tailingSevenAddress != nil { self.tailingSeven.append(data, codec: codec) }
                     if configuration.zxmotoAddress != nil { self.zxmoto.append(data, codec: codec, keyframe: keyframe) }
                     if configuration.carLifeEnabled { self.carLife.append(data, codec: codec) }
+                    if configuration.carLifeWiredEnabled { self.wiredCarLife.append(data, codec: codec) }
                     if configuration.carLinkHeadUnitAddress != nil { self.carLinkDirect.append(data, codec: codec) }
                     if configuration.carLinkRelayAddress != nil { self.carLink.append(data, codec: codec) }
                     guard self.localVideoEnabled else { return }

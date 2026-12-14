@@ -63,7 +63,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }()
     private var receivesAudioFromAnotherDevice: Bool { modeControl.selectedSegmentIndex == 0 }
     private var soundOutput: SoundOutput {
-        if outputMode == .carLife || outputMode == .carLinkDirect || outputMode == .airPlay || outputMode.usesInstrumentWiFi { return .phone }
+        if outputMode == .carLife || outputMode == .carLifeWired || outputMode == .carLinkDirect || outputMode == .airPlay || outputMode.usesInstrumentWiFi { return .phone }
         if selectedSoundOutput == .carWithin && !receivesAudioFromAnotherDevice { return .phone }
         if selectedSoundOutput == .browser && !videoOutputSwitch.isOn { return .phone }
         return selectedSoundOutput
@@ -127,7 +127,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 帧率全宽行；标题随输出模式切换。
     fileprivate func frameRateSettingsRow() -> SettingsRow {
         let row = SettingsRow.view(frameRateControl)
-        frameRateTitleLabel.text = outputMode == .carLife ? CWL("有线帧率") : CWL("帧率")
+        frameRateTitleLabel.text = (outputMode == .carLife || outputMode == .carLifeWired) ? CWL("有线帧率") : CWL("帧率")
         return row
     }
     private var selectedFrameRate: Int { max(30, min(60, Int(frameRateSlider.value.rounded()))) }
@@ -464,8 +464,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         case cfmoto450MT = 64, cfmoto450NK = 65, cfmoto675NK = 66, cfmoto800NKAdvanced = 67
         case carLinkDirect = 201
         case declaredProtocol = 202
+        case carLifeWired = 203
         // Display order is independent of the persisted raw values above.
-        static let menuOrder: [Self] = [.carLife, .browser, .airPlay, .carLinkDirect]
+        static let menuOrder: [Self] = [.carLifeWired, .carLife, .browser, .airPlay, .carLinkDirect]
         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
         var zxmotoPresetAddress: String? {
@@ -478,7 +479,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var title: String {
             switch self {
             case .browser: return CWL("浏览器")
-            case .carLife: return "CarLife"
+            case .carLife: return CWL("CarLife 无线（实验）")
+            case .carLifeWired: return CWL("CarLife 有线（USB）")
             case .carLinkDirect: return CWL("CarLink（实验）")
             case .airPlay: return "AirPlay"
             case .ninebot43: return CWL("九号 4.3 寸")
@@ -1425,7 +1427,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onCarLinkPairing = { [weak self] request, id in self?.presentCarLinkPairing(request, id: id) }
         receiver.onCarLinkPairingEnded = { [weak self] in self?.carLinkPairingAlert?.dismiss(animated: true) }
         receiver.onCarLifeState = { [weak self] message in
-            guard let self, self.running, self.outputMode == .carLife else { return }
+            guard let self, self.running, self.outputMode == .carLife || self.outputMode == .carLifeWired else { return }
             self.updateCarLifeStatus(message)
         }
         receiver.onBrowserDisplay = { [weak self] display, viewerID in self?.browserReportedDisplay(display, viewerID: viewerID) }
@@ -1709,7 +1711,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var fps = selectedFrameRate
         if lightLevel >= 1 { fps = min(fps, 30) }
         // 有线 CarLife 放开到滑杆值（车机请求帧率在 CarLifeOutput 内取 min 兜底）；其余非浏览器输出仍钳 30。
-        if outputMode != .browser && outputMode != .carLife { fps = min(fps, 30) }
+        if outputMode != .browser && outputMode != .carLife && outputMode != .carLifeWired { fps = min(fps, 30) }
         var codec: VideoCodec
         switch codecControl.selectedSegmentIndex {
         case 1: codec = .h264
@@ -2067,6 +2069,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if outputMode == .carLinkDirect { config.carLinkHeadUnitAddress = carLinkAddress }
         config.carLifeEnabled = outputMode == .carLife
+        config.carLifeWiredEnabled = outputMode == .carLifeWired
         let carLifeAddress = (carLifeAddressField.text ?? "").trimmingCharacters(in: .whitespaces)
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
     }
@@ -3328,18 +3331,18 @@ extension ReceiverViewController {
         automaticVehiclePresetUpdate.addTarget(self, action: #selector(vehiclePresetUpdateSwitchChanged), for: .valueChanged)
         reloadVehiclePresets()
         // DuylCarPlay 默认输出 CarLife：一次性迁移强制选中，之后用户手动改的不再覆盖。
-        if !defaults.bool(forKey: "duylDefaultCarLifeV1") {
-            defaults.set(HeadUnitOutput.carLife.rawValue, forKey: "headUnitOutputV2")
+        if !defaults.bool(forKey: "duylDefaultCarLifeWiredV1") {
+            defaults.set(HeadUnitOutput.carLifeWired.rawValue, forKey: "headUnitOutputV2")
             defaults.removeObject(forKey: "importedVehiclePresetID")
-            defaults.set(true, forKey: "duylDefaultCarLifeV1")
+            defaults.set(true, forKey: "duylDefaultCarLifeWiredV1")
         }
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = .carLife
+        let legacyOutput: HeadUnitOutput = .carLifeWired
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
         let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
-        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? HeadUnitOutput.carLife.menuIndex
+        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? HeadUnitOutput.carLifeWired.menuIndex
         if let id = defaults.string(forKey: "importedVehiclePresetID"),
            let index = vehiclePresets.firstIndex(where: { $0.id == id }) {
             headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.count + index
@@ -4978,7 +4981,7 @@ extension ReceiverViewController {
         switch outputMode {
         case .declaredProtocol: return []
         case .browser: return browserOutputSections()
-        case .carLife: return carLifeOutputSections()
+        case .carLife, .carLifeWired: return carLifeOutputSections()
         case .carLinkDirect: return carLinkDirectSections()
         case .airPlay: return airPlayOutputSections()
         case .tailing: return tailingOutputSections()
@@ -5298,8 +5301,15 @@ extension ReceiverViewController {
     }
 
     private func carLifeOutputSections() -> [SettingsSection] {
-        [
-            SettingsSection("CarLife", footer: CWL("车机与 iPhone 连同一个 Wi-Fi，打开车机上的 CarLife 后启动 CarPlay。使用 H.264，最高 1080p、30 FPS。"), [
+        if outputMode == .carLifeWired {
+            return [
+                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。"), [
+                    .note(carLifeStatus)
+                ])
+            ]
+        }
+        return [
+            SettingsSection(CWL("CarLife 无线（实验）"), footer: CWL("车机与 iPhone 连同一个 Wi-Fi，打开车机上的 CarLife 后启动 CarPlay。使用 H.264，最高 1080p。"), [
                 .field(CWL("车机 IP 地址"), carLifeAddressField, placeholder: CWL("留空自动发现"))
             ]),
             SettingsSection(CWL("连接状态"), footer: CWL("CarLife 传输画面和触控，声音走 iPhone 与车机的蓝牙。"), [.note(carLifeStatus)])

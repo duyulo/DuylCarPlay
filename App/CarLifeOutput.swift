@@ -21,7 +21,7 @@ final class CarLifeOutput {
 
     private let queue = DispatchQueue(label: "CarWithin.carlife", qos: .userInitiated)
     private var listeners: [NWListener] = []
-    private var session: Session?
+    private var session: CarLifeSession?
     private var generation = UUID()
     private var running = false
     private var targetAddress: String?
@@ -128,8 +128,8 @@ final class CarLifeOutput {
         connection.start(queue: queue)
     }
 
-    private func makeSession(peer: String) -> Session {
-        let session = Session(peer: peer, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
+    private func makeSession(peer: String) -> CarLifeSession {
+        let session = CarLifeSession(peer: peer, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
         session.log = { [weak self] in self?.log("CarLife \($0)") }
         session.onState = { [weak self] in self?.state($0) }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
@@ -138,7 +138,7 @@ final class CarLifeOutput {
         return session
     }
 
-    private func receive(_ link: Link, session: Session) {
+    private func receive(_ link: Link, session: CarLifeSession) {
         link.connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, weak session, weak link] data, _, complete, error in
             guard let self, let session, let link, self.session === session, session.owns(link) else { return }
             if let data { link.buffer.append(data) }
@@ -156,7 +156,7 @@ final class CarLifeOutput {
         }
     }
 
-    private func ended(_ session: Session, link: Link, reason: String?) {
+    private func ended(_ session: CarLifeSession, link: Link, reason: String?) {
         link.connection.cancel()
         guard self.session === session, session.owns(link) || !session.active else { return }
         session.close(reason: reason ?? CWL("会话结束"))
@@ -349,7 +349,17 @@ final class CarLifeOutput {
 
 // MARK: - Transport link
 
-private final class Link {
+/// Transport abstraction: wireless uses one TCP link per channel, wired EA multiplexes
+/// every channel over a single stream (see WiredCarLifeOutput).
+protocol CarLifeLink: AnyObject {
+    var channel: Int { get }
+    var pendingBytes: Int { get }
+    var stalled: Bool { get }
+    func write(_ data: Data)
+    func close()
+}
+
+final class Link: CarLifeLink {
     let connection: NWConnection
     let channel: Int
     var buffer = Data()
@@ -369,6 +379,7 @@ private final class Link {
         })
     }
     var stalled: Bool { pendingBytes > 0 && DispatchTime.now().uptimeNanoseconds - progressAt.uptimeNanoseconds > 4_000_000_000 }
+    func close() { connection.cancel() }
 }
 
 // MARK: - Framing
@@ -580,7 +591,7 @@ private final class CarLifeCrypto {
 
 /// One head unit and one authenticated lifetime; a reconnect always gets a new instance.
 /// Confined to the CarLifeOutput queue.
-private final class Session {
+final class CarLifeSession {
     /// 3.x receivers (protocol 1) neither challenge nor accept parameter sets on every keyframe.
     private enum Profile { case legacy, current
         init?(major: Int64) { switch major { case 1: self = .legacy; case 3, 4: self = .current; default: return nil } }
@@ -591,7 +602,7 @@ private final class Session {
     let peer: String
     private(set) var active = true
     private(set) var authenticated = false
-    private var channels: [Int: Link] = [:]
+    private var channels: [Int: CarLifeLink] = [:]
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
     private var deviceSent = false, authAnswered = false, authAccepted = false
@@ -622,11 +633,11 @@ private final class Session {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
     }
 
-    func attach(_ link: Link) {
-        channels.updateValue(link, forKey: link.channel)?.connection.cancel()
+    func attach(_ link: CarLifeLink) {
+        channels.updateValue(link, forKey: link.channel)?.close()
         if link.channel == 1 { log?(CWL("车机 {1} 已连接", [String(describing: peer)])) }
     }
-    func owns(_ link: Link) -> Bool { channels[link.channel] === link }
+    func owns(_ link: CarLifeLink) -> Bool { channels[link.channel] === link }
     func ownsChannel(_ channel: Int) -> Bool { channels[channel] != nil }
 
     func receive(_ wire: CarLifeMessage) throws {
@@ -913,8 +924,33 @@ private final class Session {
         guard active else { return }
         active = false
         log?(CWL("会话结束：{1}（已发送 {2} 帧）", [String(describing: reason), String(describing: framesSent)]))
-        channels.values.forEach { $0.connection.cancel() }
+        channels.values.forEach { $0.close() }
         channels.removeAll()
         releaseTouches()
+    }
+}
+
+
+/// Splits Annex-B access units and feeds a session; shared by wireless and wired outputs.
+final class CarLifeVideoFeeder {
+    private var parameters = VideoParameterSets(codec: .h264)
+    private var warnedCodec = false
+    var onLog: ((String) -> Void)?
+    func reset() { parameters = VideoParameterSets(codec: .h264); warnedCodec = false }
+    func append(_ accessUnit: Data, codec: VideoCodec, to session: CarLifeSession?) {
+        guard codec == .h264 else {
+            if !warnedCodec { warnedCodec = true; onLog?(CWL("CarLife 只支持 H.264，当前 CarPlay 输出 {1}，已忽略画面", [String(describing: codec.displayName)])) }
+            return
+        }
+        guard let units = try? AnnexB.units(in: accessUnit) else { return }
+        var picture: [Data] = []
+        var keyframe = false
+        for unit in units {
+            if codec.parameterSet(unit) != nil { _ = parameters.absorb(unit); continue }
+            if codec.isRandomAccess(unit) { keyframe = true }
+            picture.append(unit)
+        }
+        guard !picture.isEmpty, let session, parameters.isComplete else { return }
+        session.video(picture: picture, keyframe: keyframe, parameterSets: parameters.ordered)
     }
 }
