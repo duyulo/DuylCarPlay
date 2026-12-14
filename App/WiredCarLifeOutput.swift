@@ -10,9 +10,11 @@
 //  1. Whether the head unit expects an iAP2/MFiSAP exchange before CarLife frames.
 //     We detect an MFiSAP request (33 bytes, first byte 1) and answer it with the
 //     bundled identity; anything else is hex-logged and parsed as CarLife.
-//  2. EA single-stream framing: assumed identical CarLife framing with the channel
-//     inferred from the message id (no extra multiplex header). Inbound parsing tries
-//     both 8-byte (command/touch) and 12-byte headers and validates id/length.
+//  2. EA single-stream framing (confirmed by 2026-12-14 car log): an 8-byte outer
+//     header [BE32 channel][BE32 inner length] wraps the standard CarLife frame.
+//     First packet 00000001 0000000c 000420b4 00018001 08021000 = channel 1,
+//     inner 12 bytes: 8-byte header (payload 4, stamp 0x20b4, id 98305) +
+//     protobuf {1:2, 2:0} protocol version 2.0. Outbound frames get the same wrap.
 import Foundation
 import ExternalAccessory
 
@@ -189,62 +191,44 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     private func drainInbound() {
-        // MFiSAP request detection before any CarLife frame: 33 bytes, version byte 1,
-        // and not a plausible CarLife header. Answer once with the bundled identity.
-        if !authAnswered, session?.authenticated != true, inbound.count >= 33, inbound.first == 1,
-           Self.plausibleMessage(inbound) == nil {
-            authAnswered = true
-            if let identity, let response = try? MFiSAP.respond(to: Data(inbound.prefix(33)), identity: identity) {
-                log("CarLife 有线：检测到 MFiSAP 请求，已用内置身份应答 \(response.count) 字节")
-                inbound.removeFirst(33)
-                enqueue(response)
-            } else {
-                log("CarLife 有线：疑似 MFiSAP 请求但应答失败（身份未加载或格式不符），按 CarLife 帧继续解析")
+        while inbound.count >= 8 {
+            let bytes = [UInt8](inbound.prefix(8))
+            func be32(_ at: Int) -> Int { Int(UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8 | UInt32(bytes[at + 3])) }
+            let channel = be32(0), innerLength = be32(4)
+            guard (1...7).contains(channel), innerLength >= 8, innerLength <= 4 * 1024 * 1024 else {
+                // Not an EA-wrapped frame. A bare 33-byte MFiSAP request is the only
+                // other expected inbound shape; answer it once, raw, with the identity.
+                if !authAnswered, session?.authenticated != true, inbound.count == 33, inbound.first == 1,
+                   let identity, let response = try? MFiSAP.respond(to: inbound, identity: identity) {
+                    authAnswered = true
+                    log("CarLife 有线：检测到裸 MFiSAP 请求，已用内置身份应答 \(response.count) 字节")
+                    inbound = Data()
+                    enqueue(response)
+                } else {
+                    log("CarLife 有线：入站外层头无效 channel=\(channel) len=\(innerLength)，前64字节=" +
+                        inbound.prefix(64).map { String(format: "%02x", $0) }.joined() + "，丢弃缓冲等待重同步")
+                    inbound = Data()
+                }
+                return
             }
-        }
-        while let parsed = Self.plausibleMessage(inbound) {
-            guard inbound.count >= parsed.total else { return }
-            let frame = Data(inbound.prefix(parsed.total))
-            inbound.removeFirst(parsed.total)
-            var copy = frame
+            guard inbound.count >= 8 + innerLength else { return }
+            var inner = Data(inbound[inbound.startIndex + 8 ..< inbound.startIndex + 8 + innerLength])
+            inbound.removeFirst(8 + innerLength)
             do {
-                guard let message = try CarLifeFraming.take(from: &copy, channel: parsed.channel) else { return }
+                guard let message = try CarLifeFraming.take(from: &inner, channel: channel) else {
+                    log("CarLife 有线：ch\(channel) 内层帧不完整 innerLen=\(innerLength)")
+                    continue
+                }
+                if !inner.isEmpty { log("CarLife 有线：ch\(channel) id=\(message.id) 内层余 \(inner.count) 字节") }
                 log("CarLife 有线：收 ch\(message.channel) id=\(message.id) len=\(message.payload.count)")
                 try session?.receive(message)
             } catch {
-                log("CarLife 有线：协议错误 \(error.localizedDescription)，原始帧前64字节=" +
-                    frame.prefix(64).map { String(format: "%02x", $0) }.joined())
+                log("CarLife 有线：协议错误 \(error.localizedDescription)，ch\(channel) innerLen=\(innerLength)")
                 closeEA(reason: CWL("协议错误"))
                 if running { state(CWL("CarLife 有线：协议错误，看运行日志")) }
                 return
             }
         }
-        if inbound.count > 1024 * 1024 {
-            log("CarLife 有线：入站缓冲 \(inbound.count) 字节无法解析，前64字节=" +
-                inbound.prefix(64).map { String(format: "%02x", $0) }.joined())
-            inbound = Data()
-        }
-    }
-
-    /// Guesses header size/channel from a candidate frame. Command (98xxx/65xxx) and
-    /// touch/key (425xxx) ids use 8-byte headers on channels 1/6; the rest 12-byte.
-    private static func plausibleMessage(_ data: Data) -> (channel: Int, total: Int)? {
-        let bytes = [UInt8](data.prefix(12))
-        func be32(_ at: Int) -> Int { Int(UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8 | UInt32(bytes[at + 3])) }
-        if bytes.count >= 8 {
-            let length = Int(bytes[0]) << 8 | Int(bytes[1])
-            let id = be32(4)
-            if (65_000...99_999).contains(id) || (425_000...426_999).contains(id) {
-                return (id > 400_000 ? 6 : 1, 8 + length)
-            }
-        }
-        if bytes.count >= 12 {
-            let length = be32(0), id = be32(8)
-            if length >= 0, length <= 4 * 1024 * 1024, id > 0, id < 1_000_000 {
-                return (2, 12 + length)
-            }
-        }
-        return nil
     }
 
     private func log(_ message: String) { onLog?(message) }
@@ -273,8 +257,7 @@ extension WiredCarLifeOutput: StreamDelegate {
     }
 }
 
-/// Per-channel facade over the single EA stream. Writes are raw CarLife frames
-/// (no multiplex header) — see framing note at the top of this file.
+/// Per-channel facade over the single EA stream; writes add the 8-byte EA wrap.
 private final class EALink: CarLifeLink {
     let channel: Int
     private weak var owner: WiredCarLifeOutput?
@@ -284,7 +267,13 @@ private final class EALink: CarLifeLink {
     var stalled: Bool { false }
     func write(_ data: Data) {
         lastWrite = .now()
-        owner?.enqueue(data)
+        // EA multiplex wrap: [BE32 channel][BE32 inner length] + standard frame.
+        var wrapped = Data(capacity: data.count + 8)
+        for value in [UInt32(channel), UInt32(data.count)] {
+            withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }
+        }
+        wrapped.append(data)
+        owner?.enqueue(wrapped)
     }
     func close() {}
 }

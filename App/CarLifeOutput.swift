@@ -594,7 +594,7 @@ private final class CarLifeCrypto {
 final class CarLifeSession {
     /// 3.x receivers (protocol 1) neither challenge nor accept parameter sets on every keyframe.
     private enum Profile { case legacy, current
-        init?(major: Int64) { switch major { case 1: self = .legacy; case 3, 4: self = .current; default: return nil } }
+        init?(major: Int64) { switch major { case 1, 2: self = .legacy; case 3, 4: self = .current; default: return nil } }
     }
     // Device information the auth hash is computed over; kept equal to the OpenXPlay relay.
     private static let brand = "OpenXPlay", model = "Relay", sdk = "1"
@@ -606,6 +606,7 @@ final class CarLifeSession {
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
     private var deviceSent = false, authAnswered = false, authAccepted = false
+    private var versionAt: DispatchTime?
     private var streaming = false
     private var encryptionRequested = false
     private let width: Int, height: Int, maxFPS: Int
@@ -653,8 +654,8 @@ final class CarLifeSession {
                 log?(CWL("车机协议版本不受支持（{1}）", [String(describing: payload.number(1).map(String.init) ?? CWL("无"))]))
                 throw CarLifeError.protocolViolation("version_mismatch")
             }
-            profile = selected
-            log?(CWL("协议版本 {1}.{2}，{3}", [String(describing: major), String(describing: payload.number(2) ?? 0), String(describing: selected == .legacy ? CWL("3.x 车机") : CWL("4.x 车机"))]))
+            profile = selected; versionAt = .now()
+            log?(CWL("协议版本 {1}.{2}，{3}", [String(describing: major), String(describing: payload.number(2) ?? 0), String(describing: selected == .legacy ? CWL("旧版车机（无挑战）") : CWL("4.x 车机"))]))
             send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
             onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
         case 98343, 98307:
@@ -787,6 +788,11 @@ final class CarLifeSession {
 
     func tick() {
         guard active, profile != nil else { return }
+        if !deviceSent, let versionAt,
+           DispatchTime.now().uptimeNanoseconds - versionAt.uptimeNanoseconds > 2_000_000_000 {
+            log?(CWL("车机未请求设备信息，主动发送"))
+            sendDevice()
+        }
         let now = DispatchTime.now().uptimeNanoseconds
         if now - lastSent.uptimeNanoseconds > 1_000_000_000 { send(channels[2] != nil ? 2 : 1, 131074) }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
@@ -809,6 +815,7 @@ final class CarLifeSession {
         guard active, let link = channels[channel] else { return false }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload), encrypt: true)
+            if id != 131073 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()
             return true
