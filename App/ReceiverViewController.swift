@@ -208,6 +208,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     /// DuylCarPlay MyLife 式声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线）
     private let audioRouteControl = ChoiceMenu(items: [CWL("自动"), CWL("车机蓝牙"), CWL("iPhone 扬声器"), CWL("MyLife（有线）")])
+    /// 车机协议：0 自动 / 1 MyLife 4.x（认证）/ 2 MyLife 3.x（不认证），参考 OpenXPlay 设置
+    private let carLifeProtocolControl = ChoiceMenu(items: [CWL("自动"), CWL("MyLife 4.x"), CWL("MyLife 3.x（不认证）")])
+    private let carLifeCustomVersionField = UITextField()
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -3346,6 +3349,16 @@ extension ReceiverViewController {
         driveControl.addTarget(self, action: #selector(driveChanged), for: .valueChanged)
         audioRouteControl.selectedSegmentIndex = min(3, max(0, defaults.object(forKey: "duylAudioRoute") as? Int ?? 0))
         audioRouteControl.addTarget(self, action: #selector(audioRouteChanged), for: .valueChanged)
+        carLifeProtocolControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylCarLifeProtocolMode")))
+        carLifeProtocolControl.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            UserDefaults.standard.set(self.carLifeProtocolControl.selectedSegmentIndex, forKey: "duylCarLifeProtocolMode")
+        }, for: .valueChanged)
+        carLifeCustomVersionField.text = defaults.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0"
+        carLifeCustomVersionField.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            UserDefaults.standard.set(self.carLifeCustomVersionField.text ?? "4.0.0", forKey: "duylCarLifeCustomVersion")
+        }, for: .editingChanged)
         for (control, key) in [(audioRouteMusicControl, "duylAudioRouteMusic"), (audioRouteNavControl, "duylAudioRouteNav"),
                                (audioRouteSiriControl, "duylAudioRouteSiri"), (audioRouteCallControl, "duylAudioRouteCall")] {
             control.selectedSegmentIndex = min(2, max(0, defaults.object(forKey: key) as? Int ?? 0))
@@ -3765,6 +3778,7 @@ extension ReceiverViewController {
         if let navigation = settingsNavigation {
             if wifi, activeWiFiForm == nil {
                 navigation.popToRootViewController(animated: false)
+                navigation.pushViewController(presetsPage(), animated: false)
                 navigation.pushViewController(wifiPage(), animated: true)
             }
             return
@@ -3777,7 +3791,10 @@ extension ReceiverViewController {
             self?.settingsNavigation?.dismiss(animated: true) { self?.settingsDismissed() }
         })
         navigation.presentationController?.delegate = self
-        if wifi { navigation.pushViewController(wifiPage(), animated: false) }
+        if wifi {
+            navigation.pushViewController(presetsPage(), animated: false)
+            navigation.pushViewController(wifiPage(), animated: false)
+        }
         if output { navigation.pushViewController(headUnitPage(), animated: false) }
         if vehicle, supportsNinebotVehicle { navigation.pushViewController(ninebotVehiclePage(), animated: false) }
         settingsNavigation = navigation
@@ -3844,7 +3861,7 @@ extension ReceiverViewController {
                     .guide(CWL("让 iPhone 加入 Wi-Fi"), icon: ("wifi", .systemBlue),
                            CWL("路由器、车机 Wi-Fi 或另一台手机的热点都可以。有网、没网都能投屏。运行 CarWithin 的 iPhone 需要实际加入 Wi-Fi，自己开热点不能代替这一步。")),
                     .guide(CWL("选择同名预设"), icon: ("list.bullet", .systemBlue),
-                           CWL("回到 CarWithin，在「Wi-Fi 预设」选择刚连的网络。第一次用，在「Wi-Fi 与网络」添加。"))
+                           CWL("回到 DuylCarPlay，在「Wi-Fi 预设」选择刚连的网络。第一次用，在「Wi-Fi 预设」里添加。"))
                 ]),
                 SettingsSection(CWL("2. 选一种输出"), [
                     .guide(CWL("浏览器"), icon: ("globe", .systemTeal),
@@ -3965,12 +3982,7 @@ extension ReceiverViewController {
             var connection: [SettingsRow] = [
                 .page(CWL("使用说明"), icon: ("book.fill", .systemOrange)) { [unowned self] in self.usagePage() }
             ]
-            if needsNetworkDetails {
-                connection.append(.page(CWL("Wi-Fi 与网络"), icon: ("wifi", .systemBlue), detail: { [unowned self] in
-                    self.running || self.waitingForNetwork ? nil : CWL("添加")
-                }) { [unowned self] in self.wifiForm(adding: true) })
-            }
-            connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
+            connection.append(.page(CWL("Wi-Fi 预设"), icon: ("wifi", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
             connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
             connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
             if outputMode == .browser {
@@ -4678,7 +4690,7 @@ extension ReceiverViewController {
             openNetworkSwitch.isOn = false; passwordLoadedForSSID = nil; passwordStatus.text = nil
         }
         activeWiFiForm = form
-        let title = isAdding ? CWL("添加 Wi-Fi") : editable ? CWL("编辑 Wi-Fi") : CWL("Wi-Fi 与网络")
+        let title = isAdding ? CWL("添加 Wi-Fi") : editable ? CWL("编辑 Wi-Fi") : CWL("Wi-Fi 预设")
         let controller = page(title) { [unowned self] in
             var current: [SettingsRow] = []
             if canDetectWiFiName && editable {
@@ -4735,15 +4747,22 @@ extension ReceiverViewController {
         return controller
     }
 
-    /// Select, edit or remove a saved Wi-Fi preset.
+    /// Select, edit or remove a saved Wi-Fi preset. Wi-Fi 与网络的添加/验证
+    /// 入口也合并在本页（根设置只保留「Wi-Fi 预设」一个入口）。
     fileprivate func presetsPage() -> SettingsPageController {
         page(CWL("Wi-Fi 预设")) { [unowned self] in
             let presets = WiFiPresetStore.presets()
             let editable = !running && !waitingForNetwork
+            let checkSection = SettingsSection([
+                .note(wifiCheckSettingsLabel),
+                .action(CWL("验证当前 Wi-Fi 与预设"), icon: ("checkmark.shield", .systemOrange)) { [unowned self] in
+                    self.checkWiFiPresetConsistency(requestPermission: true, logResult: true)
+                }
+            ])
             guard !presets.isEmpty else {
                 return [SettingsSection(footer: editable ? CWL("添加预设后，切换网络时可直接选用。") : editingLockedFooter, editable ? [
                     .page(CWL("添加 Wi-Fi"), icon: ("plus", .systemBlue)) { [unowned self] in self.wifiForm(adding: true) }
-                ] : [])]
+                ] : []), checkSection]
             }
             let rows = presets.map { preset in
                 var row = SettingsRow.action(preset.ssid) { [unowned self] in if editable { self.applyWiFiPreset(preset) } }
@@ -4768,8 +4787,12 @@ extension ReceiverViewController {
             }
             var sections = [SettingsSection(footer: editable ? CWL("轻点选用，左滑后确认删除。") : editingLockedFooter, rows)]
             if editable {
-                sections.append(SettingsSection([.page(CWL("编辑当前预设"), icon: ("pencil", .systemBlue)) { [unowned self] in self.wifiPage() }]))
+                sections.append(SettingsSection([
+                    .page(CWL("添加 Wi-Fi"), icon: ("plus", .systemBlue)) { [unowned self] in self.wifiForm(adding: true) },
+                    .page(CWL("编辑当前预设"), icon: ("pencil", .systemBlue)) { [unowned self] in self.wifiPage() }
+                ]))
             }
+            sections.append(checkSection)
             return sections
         }
     }
@@ -5366,7 +5389,7 @@ extension ReceiverViewController {
 
     private func tailingOutputSections() -> [SettingsSection] {
         [
-            SettingsSection(CWL("台铃 4.3 寸"), footer: CWL("适用于 TL-DASH-V2 仪表。iPhone 加入仪表 Wi-Fi，在「Wi-Fi 与网络」填写该网络信息；开启仪表投屏后启动 CarPlay。请先退出其他投屏 App。"), [
+            SettingsSection(CWL("台铃 4.3 寸"), footer: CWL("适用于 TL-DASH-V2 仪表。iPhone 加入仪表 Wi-Fi，在「Wi-Fi 预设」填写该网络信息；开启仪表投屏后启动 CarPlay。请先退出其他投屏 App。"), [
                 .field(CWL("仪表 IP 地址"), tailingAddressField, placeholder: "192.168.1.1")
             ]),
             SettingsSection(footer: CWL("仪表输出固定为 480×272、JPEG，最高 20 FPS。本机 CarPlay 使用 H.264、960×544、30 FPS。声音由 iPhone／蓝牙输出；仪表不回传触控。"), [.note(tailingStatus)])
@@ -5376,7 +5399,9 @@ extension ReceiverViewController {
     private func carLifeOutputSections() -> [SettingsSection] {
         if outputMode == .carLifeWired {
             return [
-                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。"), [
+                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。"), [
+                    .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
+                    .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
                     .note(carLifeStatus)
                 ])
             ]

@@ -118,6 +118,7 @@ final class WiredCarLifeOutput: NSObject {
         session.onState = { [weak self] in self?.state($0) }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
+        session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         self.session = session
         // One EA stream carries every channel; attach a link per channel sharing the stream.

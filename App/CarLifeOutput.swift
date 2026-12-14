@@ -134,6 +134,7 @@ final class CarLifeOutput {
         session.onState = { [weak self] in self?.state($0) }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
+        session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife：\($0)") }
         return session
     }
@@ -632,6 +633,8 @@ final class CarLifeSession {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
+    /// Owner-queue delayed execution (session is queue-confined); set by both owners.
+    var scheduleAfter: ((TimeInterval, @escaping () -> Void) -> Void)?
 
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
@@ -655,19 +658,37 @@ final class CarLifeSession {
             // idempotent_eap_version path); re-answer without resetting state
             // instead of tearing the EA session down into a reconnect loop.
             if profile != nil {
+                // headswap Honda Vezel实车: HU sends version twice; repeat is
+                // ignored, second MATCH is NOT sent (1.5.0 A/B timing fix).
                 let major = (try? proto())?.number(1) ?? 0
-                log?(CWL("车机重复发送协议版本 {1}，幂等重应答", [String(describing: major)]))
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
+                log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
                 break
             }
             let payload = try proto()
-            guard let major = payload.number(1), let selected = Profile(major: major) else {
+            // Settings: 0 auto (follow HU declaration), 1 MyLife 4.x (auth
+            // challenge flow), 2 MyLife 3.x (no auth). Civic declares 2.0
+            // yet OpenXPlay treats it via 4.x settings, so allow forcing.
+            let mode = UserDefaults.standard.integer(forKey: "duylCarLifeProtocolMode")
+            let declared = payload.number(1) ?? 0
+            let major: Int64 = mode == 1 ? 4 : mode == 2 ? 3 : declared
+            guard let selected = Profile(major: major) else {
                 log?(CWL("车机协议版本不受支持（{1}）", [String(describing: payload.number(1).map(String.init) ?? CWL("无"))]))
                 throw CarLifeError.protocolViolation("version_mismatch")
             }
             profile = selected; versionAt = .now()
-            log?(CWL("协议版本 {1}.{2}，{3}", [String(describing: major), String(describing: payload.number(2) ?? 0), String(describing: selected == .legacy ? CWL("旧版车机（无挑战）") : CWL("4.x 车机"))]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
+            log?(CWL("协议版本 车机声明 {1}.{2}，生效 {3}（{4}）", [String(describing: declared), String(describing: payload.number(2) ?? 0), String(describing: major), String(describing: selected == .legacy ? CWL("3.x 不认证") : CWL("4.x 认证"))]))
+            // A/B step 1 (timing only): MATCH payload kept {1:1,2:2} as in
+            // 1.4.9 to isolate the variable; single-field theory was overturned
+            // by two assistants + headswap Honda实车 doc (2.0 HU waits for the
+            // MD start batch, mutual-wait deadlock). Send whole batch now,
+            // do not wait for HU_INFO (98307): MATCH+FOREGROUND+SCREEN_ON+MD_INFO,
+            // MODULE_STATUS(cnt=7) 500 ms later.
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
+            send(1, 65563) // FOREGROUND 0x1001B, empty
+            send(1, 65560) // SCREEN_ON 0x10018, empty
+            sendDevice()   // MD_INFO 65540 immediately, not after 98307
+            if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus() } }
+            else { sendModuleStatus() }
             onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
         case 98343, 98307:
             sendDevice()
@@ -770,8 +791,20 @@ final class CarLifeSession {
     private func sendDevice() {
         guard !deviceSent else { return }
         send(1, 65540, CarLifeProtoWriter().text(1, "Android").text(4, Self.brand).text(14, Self.model)
-            .text(20, Self.sdk).text(24, "4.0.0").data)
+            .text(20, Self.sdk).text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0").data)
         deviceSent = true
+    }
+
+    /// MODULE_STATUS 0x10026: cnt=7, (moduleID,statusID) pairs per headswap
+    /// CarLife 2.0 handshake doc (major>=2); 44-byte body.
+    private func sendModuleStatus() {
+        guard active, profile != nil else { return }
+        let modules: [Int64] = [1, 2, 3, 4, 6, 8, 9]
+        var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
+        for module in modules {
+            writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, 0).data)
+        }
+        send(1, 65574, writer.data)
     }
 
     // MARK: Video
@@ -818,13 +851,10 @@ final class CarLifeSession {
 
     func tick() {
         guard active, profile != nil else { return }
-        if !deviceSent, let versionAt,
-           DispatchTime.now().uptimeNanoseconds - versionAt.uptimeNanoseconds > 2_000_000_000 {
-            log?(CWL("车机未请求设备信息，主动发送"))
-            sendDevice()
-        }
+        // MD_INFO goes out in the start batch right after MATCH (1.5.0);
+        // tick only handles heartbeat/keyframe refresh.
         let now = DispatchTime.now().uptimeNanoseconds
-        if now - lastSent.uptimeNanoseconds > 1_000_000_000 { send(channels[2] != nil ? 2 : 1, 131074) }
+        if authenticated, now - lastSent.uptimeNanoseconds > 1_000_000_000 { send(channels[2] != nil ? 2 : 1, 131074) }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
     }
