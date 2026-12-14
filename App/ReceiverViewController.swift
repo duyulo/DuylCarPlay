@@ -79,6 +79,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let pictureInPictureButton = UIButton(type: .system)
     private let driveControl = ChoiceMenu(items: [CWL("左舵"), CWL("右舵")])
     private let networkSummary = UILabel()
+    /// Wi-Fi 预设一致性状态（主页常显；不一致只警告不阻断）。
+    private let wifiCheckLabel = UILabel()
+    private let wifiCheckSettingsLabel = UILabel()
+    private var awaitingWiFiCheckPermission = false
+    private var wifiCheckInFlight = false
     private let locationManager = CLLocationManager()
     private var awaitingNetworkPermission = false
     private var activeWiFiForm: UUID?
@@ -877,6 +882,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if !running { modeChanged() }
+        checkWiFiPresetConsistency(requestPermission: false, logResult: false)
         runPendingProjectionCommand()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -949,7 +955,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         heading.numberOfLines = 0
 
         explanation.font = .preferredFont(forTextStyle: .body); explanation.textColor = .secondaryLabel; explanation.numberOfLines = 0
-        [heading, explanation, statusLabel, connectionHelp, networkSummary].forEach { $0.adjustsFontForContentSizeCategory = true; $0.lineBreakMode = .byWordWrapping }
+        [heading, explanation, statusLabel, connectionHelp, networkSummary, wifiCheckLabel, wifiCheckSettingsLabel].forEach { $0.adjustsFontForContentSizeCategory = true; $0.lineBreakMode = .byWordWrapping }
+        wifiCheckLabel.font = .preferredFont(forTextStyle: .subheadline); wifiCheckLabel.numberOfLines = 0
+        wifiCheckLabel.textColor = .secondaryLabel
+        wifiCheckSettingsLabel.font = .preferredFont(forTextStyle: .subheadline); wifiCheckSettingsLabel.numberOfLines = 0
+        wifiCheckSettingsLabel.textColor = .secondaryLabel
         statusLabel.font = .systemFont(ofSize: 26, weight: .bold); statusLabel.numberOfLines = 0
         statusLabel.textColor = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
         let savedName = UserDefaults.standard.string(forKey: "receiverName")
@@ -1000,7 +1010,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.numberOfLines = 0
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary])
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary, wifiCheckLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -2226,9 +2236,55 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         } else {
             networkSummary.text = CWL("让两台设备连接同一个 Wi-Fi。")
         }
+        checkWiFiPresetConsistency(requestPermission: false, logResult: false)
+    }
+    /// 校验当前实际 Wi-Fi 与预设是否一致：主页/设置页明示 + 打日志，
+    /// 不一致只警告，绝不阻断启动。无定位权限时显示无法读取；
+    /// requestPermission 时才弹定位授权（设置页手动验证/启动时）。
+    private func checkWiFiPresetConsistency(requestPermission: Bool, logResult: Bool) {
+        let preset = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorization = locationManager.authorizationStatus
+        if authorization == .notDetermined {
+            if requestPermission {
+                awaitingWiFiCheckPermission = true
+                locationManager.requestWhenInUseAuthorization()
+            }
+            applyWiFiCheckResult(WiFiPresetCheck.evaluate(preset: preset, current: nil,
+                                unknownReason: CWL("无法读取（未授权定位）")), logResult: logResult)
+            return
+        }
+        guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways else {
+            applyWiFiCheckResult(WiFiPresetCheck.evaluate(preset: preset, current: nil,
+                                unknownReason: CWL("无法读取（定位未授权）")), logResult: logResult)
+            return
+        }
+        guard !wifiCheckInFlight else { return }
+        wifiCheckInFlight = true
+        WiFiPresetCheck.fetchCurrentSSID { [weak self] current in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.wifiCheckInFlight = false
+                let presetNow = (self.ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let result = WiFiPresetCheck.evaluate(preset: presetNow, current: current,
+                                                     unknownReason: CWL("无法读取（未连 Wi-Fi 或签名无 wifi-info 权限）"))
+                self.applyWiFiCheckResult(result, logResult: logResult)
+            }
+        }
+    }
+    private func applyWiFiCheckResult(_ result: WiFiPresetCheck.Result, logResult: Bool) {
+        wifiCheckLabel.text = result.summaryText
+        wifiCheckSettingsLabel.text = result.summaryText
+        let color: UIColor = result.isWarning ? .systemOrange : .secondaryLabel
+        wifiCheckLabel.textColor = color
+        wifiCheckSettingsLabel.textColor = color
+        if logResult { log(result.logText) }
     }
     @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if awaitingWiFiCheckPermission, manager.authorizationStatus != .notDetermined {
+            awaitingWiFiCheckPermission = false
+            checkWiFiPresetConsistency(requestPermission: false, logResult: true)
+        }
         guard awaitingNetworkPermission, manager.authorizationStatus != .notDetermined else { return }
         awaitingNetworkPermission = false
         guard activeWiFiForm != nil else { return }
@@ -2424,6 +2480,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
+        // 启动前校验实际 Wi-Fi 与预设：只警告打日志，不阻断启动。
+        checkWiFiPresetConsistency(requestPermission: true, logResult: true)
         stopVogeTestPattern()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
@@ -4639,8 +4697,12 @@ extension ReceiverViewController {
                 .control(CWL("开放网络（无密码）"), openNetworkSwitch),
                 .field(CWL("兼容信道"), channelField, placeholder: "36")
             ]
+            current.append(.note(wifiCheckSettingsLabel))
+            current.append(.action(CWL("验证当前 Wi-Fi 与预设"), icon: ("checkmark.shield", .systemOrange)) { [unowned self] in
+                self.checkWiFiPresetConsistency(requestPermission: true, logResult: true)
+            })
             var sections: [SettingsSection] = []
-            if !current.isEmpty { sections.append(SettingsSection(current)) }
+            sections.append(SettingsSection(current))
             sections.append(SettingsSection(footer: editingLockedFooter ?? CWL("返回自动保存。同名网络会更新原预设，兼容信道通常保持 36。"), fields))
             if editable, passwordStatus.text?.isEmpty == false { sections.append(SettingsSection([.note(passwordStatus)])) }
             return sections
