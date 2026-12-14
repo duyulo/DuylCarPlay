@@ -161,7 +161,7 @@ struct ReleaseHistoryView: View {
                 Button(CWL("加载更多")) { Task { await load() } }
             }
             Section {
-                Link(CWL("在 GitHub 查看"), destination: AppRelease.repository.appendingPathComponent("releases"))
+                SwiftUI.Link(CWL("在 GitHub 查看"), destination: AppRelease.repository.appendingPathComponent("releases"))
             }
         }
         .navigationTitle(CWL("版本记录"))
@@ -241,7 +241,7 @@ struct ReleaseDetailView: View {
                         ReleaseNotesView(markdown: body).padding(.top, 12)
                     }
                 }
-                Link(CWL("在 GitHub 查看"), destination: release.pageURL)
+                SwiftUI.Link(CWL("在 GitHub 查看"), destination: release.pageURL)
                     .frame(maxWidth: .infinity)
             }
             .padding(24)
