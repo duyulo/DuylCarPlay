@@ -58,6 +58,11 @@ final class NativeReceiver {
     private let videoOutput = VideoOutputServer()
     private let carLife = CarLifeOutput()
     private let wiredCarLife = WiredCarLifeOutput()
+    /// When true, the wired EA session is held until openWiredSession()
+    /// (iAP2 identification accepted, or the caller's 2 s fallback),
+    /// mirroring Crelay's pairing gate before opening the head-unit session.
+    var deferWiredStart = false
+    private var pendingWiredStart: (width: Int, height: Int, fps: Int)?
     private let zeeho = ZeehoOutput()
     private lazy var zeeho62 = Zeeho62Legacy.ReconnectingOutput(queue: queue)
     var onZeehoState: ((String) -> Void)?
@@ -377,7 +382,12 @@ final class NativeReceiver {
                 self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
                 self.wiredCarLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
-                self.wiredCarLife.start(width: configuration.width, height: configuration.height, fps: configuration.maxFPS)
+                if self.deferWiredStart {
+                    self.pendingWiredStart = (configuration.width, configuration.height, configuration.maxFPS)
+                    self.log(CWL("有线 CarLife：等待 iAP2 配对完成再打开车机会话"))
+                } else {
+                    self.wiredCarLife.start(width: configuration.width, height: configuration.height, fps: configuration.maxFPS)
+                }
             }
             if configuration.carLifeEnabled {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
@@ -529,6 +539,15 @@ final class NativeReceiver {
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
+    /// Opens the deferred wired EA session exactly once per start.
+    func openWiredSession(reason: String) {
+        queue.async { [weak self] in
+            guard let self, let pending = self.pendingWiredStart else { return }
+            self.pendingWiredStart = nil
+            self.log(reason)
+            self.wiredCarLife.start(width: pending.width, height: pending.height, fps: pending.fps)
+        }
+    }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.
     func touches(source: String, _ points: [TouchPoint]) {
@@ -675,6 +694,7 @@ final class NativeReceiver {
         instrumentVideoStale = false
         videoOutput.stop()
         carLife.stop()
+        pendingWiredStart = nil
         wiredCarLife.stop()
         zeeho.stop()
         zeeho62.stop()

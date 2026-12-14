@@ -2558,6 +2558,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.sameDevice.didReceiveVideo()
                 self.updateProjectionActivity("video")
             }
+            receiver.deferWiredStart = config.carLifeWiredEnabled
+            sameDevice.onIdentified = { [weak self] in
+                guard let self, self.running, self.localStartupID == startupID else { return }
+                self.receiver.openWiredSession(reason: CWL("iAP2 配对完成，现在打开车机会话"))
+            }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
@@ -2565,6 +2570,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 var live = config; live.port = port
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
+                if config.carLifeWiredEnabled {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        guard let self, self.running, self.localStartupID == startupID else { return }
+                        self.receiver.openWiredSession(reason: CWL("iAP2 未在 2 秒内完成配对，先打开车机会话"))
+                    }
+                }
             }
             prepareExternalOutput(configuration: config)
             let requestNinebotNavigation: (() -> Void)? = retriesNinebotNavigation && ninebotVehicle?.garage.selected != nil

@@ -21,7 +21,43 @@ public enum AccessoryMessages {
     private static func group(_ id: UInt16, _ values: [IAP2Parameter]) throws -> IAP2Parameter {
         IAP2Parameter(id: id, value: try values.reduce(into: Data()) { $0.append(try $1.encoded()) })
     }
-    public static func identification(name: String, deviceID: String) throws -> IAP2Message {
+    /// Identification declaration levels, mirroring Crelay 1.7.7 (binary
+    /// evidence 2026-12-14: IdentificationExtension with nextLower, labels
+    /// "仅 CarPlay 基础识别（0x4301/0x4300）" / "基础识别 + 扩展消息列表
+    /// （不带参数 30）", log "idps_tx level=%@ sent6=[%@] recv7=[%@]",
+    /// on 0x1D03 "降一档到{3}重发0x1D01"). The parameter-30 component
+    /// levels are not implemented: their group structure is unconfirmed.
+    public enum IdentificationExtension: Int, CaseIterable {
+        case basic = 0
+        case messageLists = 1
+        public var nextLower: IdentificationExtension? {
+            rawValue > 0 ? IdentificationExtension(rawValue: rawValue - 1) : nil
+        }
+        public var label: String {
+            switch self {
+            case .basic: return "仅 CarPlay 基础识别（0x4301/0x4300）"
+            case .messageLists: return "基础识别 + 扩展消息列表（不带参数 30）"
+            }
+        }
+        /// Messages the accessory sends (parameter 6). Never list auth
+        /// (0xAAxx) or identification (0x1Dxx) messages: iOS rejects them
+        /// with 0x1D03 (device evidence 2026-12-14, 1.4.6).
+        public var sentMessages: [UInt16] {
+            switch self {
+            case .basic: return [0x4301]
+            case .messageLists: return [0x4301, 0x5001, 0x5201]
+            }
+        }
+        /// Messages the accessory receives (parameter 7).
+        public var receivedMessages: [UInt16] {
+            switch self {
+            case .basic: return [0x4300]
+            case .messageLists: return [0x4300, 0x5000, 0x5200]
+            }
+        }
+    }
+    public static func identification(name: String, deviceID: String,
+                                      extension level: IdentificationExtension = .basic) throws -> IAP2Message {
         let mac = deviceID.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6 else { throw ProtocolError.malformed("accessory device ID") }
         // Parameters 6/7 declare the iAP2 messages this accessory sends and
@@ -36,8 +72,8 @@ public enum AccessoryMessages {
         }
         var fields = [string(0, name), string(1, "CP-Receiver-1"), string(2, "OEM"), string(3, "SN000001"),
             string(4, "1.0.0"), string(5, "1.0.0"),
-            IAP2Parameter(id: 6, value: messageList([0x4301])),
-            IAP2Parameter(id: 7, value: messageList([0x4300])),
+            IAP2Parameter(id: 6, value: messageList(level.sentMessages)),
+            IAP2Parameter(id: 7, value: messageList(level.receivedMessages)),
             IAP2Parameter(id: 8, value: Data([0])), IAP2Parameter(id: 9, value: Data([0, 0])),
             string(12, "en"), string(13, "en")]
         fields.append(try group(16, [IAP2Parameter(id: 0, value: Data([0, 1])), string(1, "USBHost"),

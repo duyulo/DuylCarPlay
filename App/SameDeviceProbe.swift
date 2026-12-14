@@ -23,6 +23,11 @@ final class SameDeviceProbe {
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
+    /// Fired once identification is accepted (0x1D02); the wired head-unit
+    /// session opens after this, mirroring Crelay ("iAP2 配对完成，现在
+    /// 打开车机会话" / 2 s timeout opens anyway).
+    var onIdentified: (() -> Void)?
+    private var identificationLevel = AccessoryMessages.IdentificationExtension.messageLists
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -67,6 +72,7 @@ final class SameDeviceProbe {
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlVerified = false; receivedVideo = false
+        identificationLevel = .messageLists
     }
     func didVerifyControl() {
         guard active, !controlVerified else { return }
@@ -76,6 +82,13 @@ final class SameDeviceProbe {
     func didReceiveVideo() {
         guard active else { return }
         receivedVideo = true
+    }
+    private func sendIdentification(_ configuration: ReceiverConfiguration) throws {
+        let level = identificationLevel
+        let sent = level.sentMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
+        let received = level.receivedMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
+        onLog?("idps_tx level=\(level.rawValue) sent6=[\(sent)] recv7=[\(received)]")
+        try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID, extension: level))
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
@@ -138,11 +151,29 @@ final class SameDeviceProbe {
             try send(IAP2Message(id: 0xaa03, parameters: [IAP2Parameter(id: 0, value: identity.sign(challenge: challenge))]))
         case 0xaa04: finish(CWL("iOS 拒绝了配件认证（0xAA04）"))
         case 0xaa05: authenticated = true; stage(CWL("iOS 已接受配件认证"))
-        case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID))
-        case 0x1d02: identified = true; stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+        case 0x1d00: try sendIdentification(configuration)
+        case 0x1d02:
+            identified = true
+            onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
+            if identificationLevel == .basic {
+                onLog?(CWL("本轮识别没声明 0x5000/0x5001/0x5200/0x52xx，跳过多媒体与路线引导订阅"))
+            }
+            stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+            onIdentified?()
         case 0x1d03:
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
-            finish(CWL("iOS 拒绝了配件识别（0x1D03）：{1}", [String(describing: rejected)]))
+            if let lower = identificationLevel.nextLower {
+                onLog?(CWL("iOS 拒绝了识别档位 {1}（0x1D03：{2}）；降一档到 {3} 重发 0x1D01",
+                           [String(describing: identificationLevel.rawValue), rejected, String(describing: lower.rawValue)]))
+                identificationLevel = lower
+                try sendIdentification(configuration)
+            } else {
+                finish(CWL("iOS 拒绝了基础识别（0x1D03）：{1}", [String(describing: rejected)]))
+            }
+        case 0x5000, 0x5200:
+            // Now Playing / Route Guidance subscription from iOS; recorded
+            // only until the wired module-state path needs the data.
+            onLog?(String(format: CWL("iAP2 订阅消息 0x%04X（仅记录）"), message.id))
         case 0x4300:
             guard authenticated, identified else { throw ProtocolError.malformed(CWL("认证或识别完成前收到 CarPlay 可用通知")) }
             for group in message.parameters {
