@@ -247,6 +247,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagModulePeriodicSwitch = UISwitch()
     private let diagReopenEASwitch = UISwitch()
     private let diagPreAfterOpenSwitch = UISwitch()
+    private let diagOXOrderSwitch = UISwitch()
+    private let diagOXIdentSwitch = UISwitch()
+    private let diagOXMainLoopSwitch = UISwitch()
+    private let diagOXPluginSwitch = UISwitch()
+    private let diagOXTriggerSwitch = UISwitch()
+    private let diagVideoBootstrapSwitch = UISwitch()
+    private let diagHeartbeatControl = ChoiceMenu(items: [CWL("1秒默认"), CWL("5秒"), CWL("停发")])
+    private let diagRebuildSessionSwitch = UISwitch()
+    private let diagDualOuterSwitch = UISwitch()
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -2857,6 +2866,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             dflt.set(dflt.bool(forKey: "duylDiagBTPeripheral") ? 1 : 0, forKey: "duylDiagAppliedBTPeripheral")
             dflt.set(dflt.bool(forKey: "duylDiagPreAfterOpen") ? 1 : 0, forKey: "duylDiagAppliedPreAfterOpen")
             dflt.set(dflt.bool(forKey: "duylDiagReopenEA") ? 1 : 0, forKey: "duylDiagAppliedReopenEA")
+            dflt.set(dflt.bool(forKey: "duylDiagOXIdent") ? 1 : 0, forKey: "duylDiagAppliedOXIdent")
+            dflt.set(dflt.bool(forKey: "duylDiagOXMainLoop") ? 1 : 0, forKey: "duylDiagAppliedOXMainLoop")
+            dflt.set(dflt.bool(forKey: "duylDiagOXPlugin") ? 1 : 0, forKey: "duylDiagAppliedOXPlugin")
             log(CWL("实验组会话因素：蓝牙身份={1} EA时机={2} publish={3}",
                     [dflt.bool(forKey: "duylDiagBluetoothIdentity") ? "开" : "关",
                      ["配对后", "配对前", "推流后"][min(2, max(0, eaTiming))],
@@ -3638,7 +3650,15 @@ extension ReceiverViewController {
                           (diagBTPeripheralSwitch, "duylDiagBTPeripheral"),
                           (diagModulePeriodicSwitch, "duylDiagModulePeriodic"),
                           (diagReopenEASwitch, "duylDiagReopenEA"),
-                          (diagPreAfterOpenSwitch, "duylDiagPreAfterOpen")] {
+                          (diagPreAfterOpenSwitch, "duylDiagPreAfterOpen"),
+                          (diagOXOrderSwitch, "duylDiagOXOrder"),
+                          (diagOXIdentSwitch, "duylDiagOXIdent"),
+                          (diagOXMainLoopSwitch, "duylDiagOXMainLoop"),
+                          (diagOXPluginSwitch, "duylDiagOXPlugin"),
+                          (diagOXTriggerSwitch, "duylDiagOXTrigger"),
+                          (diagVideoBootstrapSwitch, "duylDiagVideoBootstrap"),
+                          (diagRebuildSessionSwitch, "duylDiagRebuildSession"),
+                          (diagDualOuterSwitch, "duylDiagDualOuter")] {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
@@ -3649,7 +3669,8 @@ extension ReceiverViewController {
         }, for: .valueChanged)
         for (control, key) in [(diagEATimingControl, "duylDiagEATiming"), (diagPublishControl, "duylDiagPublishMode"),
                                (diagPreHandshakeControl, "duylDiagPreHandshake"), (diagModuleTimingControl, "duylDiagModuleTiming"),
-                               (diagMDVersionControl, "duylDiagMDVersion"), (diagEarlyExtrasControl, "duylDiagEarlyExtras")] {
+                               (diagMDVersionControl, "duylDiagMDVersion"), (diagEarlyExtrasControl, "duylDiagEarlyExtras"),
+                               (diagHeartbeatControl, "duylDiagHeartbeatMode")] {
             control.selectedSegmentIndex = min(3, max(0, defaults.integer(forKey: key)))
             control.addAction(UIAction { [weak control] _ in
                 guard let control else { return }
@@ -5730,6 +5751,15 @@ extension ReceiverViewController {
                     .control(CWL("诊断：模块状态1秒周期重发"), icon: ("stethoscope", .systemOrange), diagModulePeriodicSwitch),
                     .control(CWL("诊断：首收98305后重开EA会话"), icon: ("stethoscope", .systemOrange), diagReopenEASwitch),
                     .control(CWL("实验：预发改流open后发送（重启生效）"), icon: ("stethoscope", .systemOrange), diagPreAfterOpenSwitch),
+                    .control(CWL("实验A：OpenXPlay原序批（无SCREEN_ON+八模块）"), icon: ("stethoscope", .systemOrange), diagOXOrderSwitch),
+                    .control(CWL("实验B：OpenXPlay识别整表复刻（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXIdentSwitch),
+                    .control(CWL("实验C：main RunLoop每轮一写调度（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXMainLoopSwitch),
+                    .control(CWL("实验D：端点插件整序（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXPluginSwitch),
+                    .control(CWL("实验E：statistics/resume+tick兜底"), icon: ("stethoscope", .systemOrange), diagOXTriggerSwitch),
+                    .control(CWL("实验F：video bootstrap占位帧前置"), icon: ("stethoscope", .systemOrange), diagVideoBootstrapSwitch),
+                    .control(CWL("实验G：心跳节奏"), icon: ("stethoscope", .systemOrange), diagHeartbeatControl),
+                    .control(CWL("实验H：重发未推进整会话重建"), icon: ("stethoscope", .systemOrange), diagRebuildSessionSwitch),
+                    .control(CWL("实验I：双外帧拆分（内头/payload各一外帧）"), icon: ("stethoscope", .systemOrange), diagDualOuterSwitch),
                     .note(carLifeStatus)
                 ])
             ]

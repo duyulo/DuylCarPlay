@@ -83,6 +83,41 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
             ((void (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
         }
+        // 1.6.4 D experiment: OpenXPlay endpoint-plugin sequence tail —
+        // setActiveConnectionUUIDs -> setAuthenticationStatus (unknown2).
+        // Signatures unconfirmed: probe arity, call defensively, log each.
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"duylDiagOXPlugin"]) {
+            if (HasMethod(self.client, @"setActiveConnectionUUIDs:", 1)) {
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(self.client,
+                        NSSelectorFromString(@"setActiveConnectionUUIDs:"), @[self.connection]);
+                    NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs called");
+                } @catch (NSException *e) {
+                    NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs exception %@", e.name);
+                }
+            } else {
+                NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs unavailable");
+            }
+            if (HasMethod(self.client, @"setAuthenticationStatus:", 1)) {
+                @try {
+                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.client,
+                        NSSelectorFromString(@"setAuthenticationStatus:"), 1);
+                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus(1) called");
+                } @catch (NSException *e) {
+                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus exception %@", e.name);
+                }
+            } else if (HasMethod(self.client, @"setAuthenticationStatus:forConnectionWithUUID:", 2)) {
+                @try {
+                    ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(self.client,
+                        NSSelectorFromString(@"setAuthenticationStatus:forConnectionWithUUID:"), 1, self.connection);
+                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus:forConnectionWithUUID: called");
+                } @catch (NSException *e) {
+                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus:forConnection exception %@", e.name);
+                }
+            } else {
+                NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus unavailable");
+            }
+        }
         return YES;
     } @catch (NSException *exception) {
         [self stop];

@@ -46,6 +46,10 @@ final class WiredCarLifeOutput: NSObject {
     // pre-send deferred until output stream openCompleted.
     private var btPeripheralManager: CBPeripheralManager?
     private var pendingPreHandshakeMode: Int?
+    // 1.6.4 C: OpenXPlay EA scheduling — streams on main RunLoop+Common,
+    // one write per main-loop turn (<=64KiB), self-rescheduling.
+    private var oxMainScheduled = false
+    private var oxMainLoopOn: Bool { UserDefaults.standard.bool(forKey: "duylDiagOXMainLoop") }
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -60,6 +64,7 @@ final class WiredCarLifeOutput: NSObject {
             self.stopOnQueue()
             self.running = true
             UserDefaults.standard.removeObject(forKey: "duylDiagReopenEADoneManual")
+            UserDefaults.standard.removeObject(forKey: "duylDiagRebuildDoneManual")
             if UserDefaults.standard.bool(forKey: "duylDiagBTPeripheral") {
                 self.btPeripheralManager = CBPeripheralManager(delegate: self, queue: nil,
                     options: [CBPeripheralManagerOptionRestoreIdentifierKey: "DuylCarPlayBTPeripheral"])
@@ -144,6 +149,7 @@ final class WiredCarLifeOutput: NSObject {
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         session.onReopenEARequest = { [weak self] in self?.reopenEAForHandshake() }
+        session.onRebuildSessionRequest = { [weak self] in self?.rebuildWholeSession() }
         self.session = session
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
@@ -159,6 +165,17 @@ final class WiredCarLifeOutput: NSObject {
         }
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
+        if oxMainLoopOn {
+            // Input scheduled before output, both main+Common (unknown2).
+            if let input = ea.inputStream, let output = ea.outputStream {
+                input.delegate = self; output.delegate = self
+                input.schedule(in: .main, forMode: .common)
+                output.schedule(in: .main, forMode: .common)
+                input.open(); output.open()
+                log("CarLife 有线：实验C EA双流挂main RunLoop+Common（input先于output），每轮一写")
+            }
+            return
+        }
         let run = generation
         let thread = Thread { [weak self] in
             guard let self, let input = ea.inputStream, let output = ea.outputStream else { return }
@@ -195,6 +212,23 @@ final class WiredCarLifeOutput: NSObject {
         }
     }
 
+    /// 1.6.4 H: whole-session rebuild (close EA + fresh session +
+    /// feeder reset via open) after repeated 98305 without progress;
+    /// matrix resume index preserved by the session layer.
+    private func rebuildWholeSession() {
+        guard let acc = accessory else { return }
+        log("CarLife 有线：整会话重建（98305重发未推进），新会话再握手")
+        closeEA(reason: CWL("实验H整会话重建"))
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.running, self.eaSession == nil else { return }
+            if EAAccessoryManager.shared().connectedAccessories.contains(where: { $0.connectionID == acc.connectionID }) {
+                self.open(acc)
+            } else {
+                self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+            }
+        }
+    }
+
     private var reopenAttempts = 0
     /// Crelay/OpenXPlay recover by reopening the EA session; do the same (max 5)
     /// instead of dying on the first protocol/stream failure.
@@ -218,6 +252,13 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     private func closeEA(reason: String) {
+        if oxMainLoopOn, let ea = eaSession {
+            ea.inputStream?.remove(from: .main, forMode: .common)
+            ea.outputStream?.remove(from: .main, forMode: .common)
+            ea.inputStream?.delegate = nil; ea.outputStream?.delegate = nil
+            ea.inputStream?.close(); ea.outputStream?.close()
+        }
+        oxMainScheduled = false
         // Bump generation so the old stream thread exits even if a reopen
         // sets eaSession again before it next checks its loop condition.
         generation = UUID()
@@ -282,7 +323,36 @@ final class WiredCarLifeOutput: NSObject {
         flush()
     }
 
+    /// 1.6.4 C: schedule exactly one write on the next main-loop turn;
+    /// after writing, self-reschedule while the queue is non-empty.
+    /// Queue mutation stays on `queue` (session confinement); the main
+    /// loop only paces the writes, one head item (<=64KiB) per turn.
+    private func scheduleOXMainWrite() {
+        guard !oxMainScheduled else { return }
+        oxMainScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                self.oxMainScheduled = false
+                guard self.running, let output = self.eaSession?.outputStream,
+                      output.hasSpaceAvailable, let head = self.outbound.first else { return }
+                let chunk = Data(head.prefix(65536))
+                let written = chunk.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: chunk.count) }
+                if head.count <= 2048 {
+                    self.log("CarLife 有线：实验C main每轮一写 write 返回 \(written)/\(chunk.count) 字节 队列余 \(self.outbound.count) 帧/\(self.outboundBytes) 字节")
+                }
+                if written > 0 {
+                    self.outboundBytes -= written
+                    if written == head.count { self.outbound.removeFirst() }
+                    else { self.outbound[0] = head.dropFirst(written) }
+                }
+                if !self.outbound.isEmpty { self.scheduleOXMainWrite() }
+            }
+        }
+    }
+
     private func flush(fromEvent: Bool = false) {
+        if oxMainLoopOn { scheduleOXMainWrite(); return }
         guard let output = eaSession?.outputStream, output.hasSpaceAvailable else { return }
         let eventSplit = UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix")
             && UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite")
@@ -305,7 +375,7 @@ final class WiredCarLifeOutput: NSObject {
         }
         eventSplitAwaitingSpace = false
         // 1.5.4 matrix merge-write: combine queued whole EA frames into one write().
-        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite"), outbound.count > 1 {
+        if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveDualOuter"), outbound.count > 1 {
             let merged = outbound.reduce(into: Data()) { $0.append($1) }
             let written = merged.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: merged.count) }
             log("CarLife 有线：E1 合并write 返回 \(written)/\(merged.count) 字节（\(outbound.count) 帧）")
@@ -453,13 +523,29 @@ private final class EALink: CarLifeLink {
             inner = widened
         }
         if flag("duylDiagNoOuter", "duylDiagEffectiveNoOuter") { owner?.enqueue(inner); return }
-        let declared = inner.count + (flag("duylDiagOuterLenPlus8", "duylDiagEffectiveOuterLenPlus8") ? 8 : 0)
-        var wrapped = Data(capacity: inner.count + 8)
-        for value in [UInt32(channel), UInt32(declared)] {
-            withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }
+        func wrap(_ body: Data) -> Data {
+            let declared = body.count + (flag("duylDiagOuterLenPlus8", "duylDiagEffectiveOuterLenPlus8") ? 8 : 0)
+            var wrapped = Data(capacity: body.count + 8)
+            for value in [UInt32(channel), UInt32(declared)] {
+                withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }
+            }
+            wrapped.append(body)
+            return wrapped
         }
-        wrapped.append(inner)
-        owner?.enqueue(wrapped)
+        // 1.6.4 I 双外帧拆分 dual-outer-frame (github-similar VW Tharu XR): some HU
+        // stacks assemble by outer-frame boundary; send inner header and
+        // payload as two outer frames. Header 8B on ch1/6, 12B on ch2/3
+        // (12B also when inner12 widening applied). Empty payload sends
+        // the header frame only (no zero-length payload frame).
+        if flag("duylDiagDualOuter", "duylDiagEffectiveDualOuter") {
+            let headerLen = (channel == 1 || channel == 6) && !flag("duylDiagInner12", "duylDiagEffectiveInner12") ? 8 : 12
+            if inner.count > headerLen {
+                owner?.enqueue(wrap(Data(inner.prefix(headerLen))))
+                owner?.enqueue(wrap(Data(inner.dropFirst(headerLen))))
+                return
+            }
+        }
+        owner?.enqueue(wrap(inner))
     }
     func close() {}
 }

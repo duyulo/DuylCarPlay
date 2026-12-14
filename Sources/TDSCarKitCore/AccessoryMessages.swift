@@ -109,6 +109,37 @@ public enum AccessoryMessages {
             IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 4, value: Data())]))
         return IAP2Message(id: 0x1d01, parameters: fields)
     }
+    /// EXPERIMENTAL (1.6.4 B): OpenXPlay identification table replica
+    /// (unknown2.md: param6 15 ids, param7 13 ids, no params 8/9/16,
+    /// param10 org.openxplay.receiver group, param30 route-guidance
+    /// group, param17 Bluetooth sub4 fixed MAC 02:4F:58:50:00:01,
+    /// param24 WiFi group). Group sub-structures and name/model values
+    /// unconfirmed; 0x1D03 falls back to the normal table in the probe.
+    public static func identificationOpenXPlay(name: String, ssid: String,
+                                               language: String = "zh-Hans") throws -> IAP2Message {
+        func messageList(_ ids: [UInt16]) -> Data {
+            ids.reduce(into: Data()) { $0.append(UInt8($1 >> 8)); $0.append(UInt8($1 & 0xff)) }
+        }
+        let sent: [UInt16] = [0x5000, 0x5002, 0x5200, 0x5203, 0xAE00, 0xAE02, 0x4157, 0x4159,
+                              0x4154, 0x4156, 0x4301, 0x6800, 0x6802, 0x6803, 0x5703]
+        let received: [UInt16] = [0xEA00, 0xEA01, 0x5001, 0x5201, 0x5202, 0xAE01, 0x4158, 0x4155,
+                                  0x4300, 0x6801, 0x4E0D, 0x4E0E, 0x5702]
+        var fields = [string(0, name), string(1, "CP-Receiver-1"), string(2, "OEM"), string(3, "SN000001"),
+            string(4, "1.0.0"), string(5, "1.0.0"),
+            IAP2Parameter(id: 6, value: messageList(sent)),
+            IAP2Parameter(id: 7, value: messageList(received)),
+            string(12, language), string(13, language)]
+        fields.append(try group(10, [string(0, "org.openxplay.receiver")]))
+        fields.append(try group(17, [IAP2Parameter(id: 0, value: Data([0, 1])), string(1, "Bluetooth"),
+            IAP2Parameter(id: 2, value: Data()),
+            IAP2Parameter(id: 4, value: Data([0x02, 0x4F, 0x58, 0x50, 0x00, 0x01]))]))
+        fields.append(try group(24, [IAP2Parameter(id: 0, value: Data([0, 2])),
+            string(1, ssid.isEmpty ? "WiFiCarPlay" : ssid),
+            IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 4, value: Data())]))
+        fields.append(try group(30, [IAP2Parameter(id: 0, value: Data([0, 1])),
+            string(1, "RouteGuidance"), IAP2Parameter(id: 2, value: Data())]))
+        return IAP2Message(id: 0x1d01, parameters: fields)
+    }
     public static func startSession(address: String, port: UInt16, deviceID: String, wifi: WiFi? = nil) throws -> IAP2Message {
         // sendCarPlayStartSessionManual calls appendU32TLV for parameter 2.
         let portBytes = Data([0, 0, UInt8(truncatingIfNeeded: port >> 8), UInt8(truncatingIfNeeded: port)])

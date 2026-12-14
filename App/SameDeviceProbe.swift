@@ -28,6 +28,7 @@ final class SameDeviceProbe {
     /// 打开车机会话" / 2 s timeout opens anyway).
     var onIdentified: (() -> Void)?
     private var identificationLevel = AccessoryMessages.IdentificationExtension.messageLists
+    private var oxIdentRejected = false // 1.6.4 B: fall back after 0x1D03
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -73,6 +74,7 @@ final class SameDeviceProbe {
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlVerified = false; receivedVideo = false
         identificationLevel = .messageLists
+        oxIdentRejected = false
     }
     func didVerifyControl() {
         guard active, !controlVerified else { return }
@@ -88,7 +90,10 @@ final class SameDeviceProbe {
         let sent = level.sentMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         let received = level.receivedMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         onLog?("idps_tx level=\(level.rawValue) sent6=[\(sent)] recv7=[\(received)]")
-        if UserDefaults.standard.bool(forKey: "duylDiagBluetoothIdentity") {
+        if UserDefaults.standard.bool(forKey: "duylDiagOXIdent"), !oxIdentRejected {
+            onLog?(CWL("实验B：OpenXPlay识别整表复刻（参数6/7全表+固定MAC+参数10/30，组结构未确证）"))
+            try send(AccessoryMessages.identificationOpenXPlay(name: configuration.name, ssid: configuration.ssid))
+        } else if UserDefaults.standard.bool(forKey: "duylDiagBluetoothIdentity") {
             onLog?(CWL("实验组：蓝牙配件身份识别（bluetoothMac/ssid/language，取值未确证）"))
             try send(AccessoryMessages.identificationBluetooth(name: configuration.name, deviceID: configuration.deviceID,
                                                                 ssid: configuration.ssid, extension: level))
@@ -167,6 +172,12 @@ final class SameDeviceProbe {
             stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
             onIdentified?()
         case 0x1d03:
+            if UserDefaults.standard.bool(forKey: "duylDiagOXIdent"), !oxIdentRejected {
+                oxIdentRejected = true
+                onLog?(CWL("实验B识别整表被拒（0x1D03），回落我方识别表重发"))
+                try sendIdentification(configuration)
+                return
+            }
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
             if let lower = identificationLevel.nextLower {
                 onLog?(CWL("iOS 拒绝了识别档位 {1}（0x1D03：{2}）；降一档到 {3} 重发 0x1D01",
