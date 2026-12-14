@@ -211,6 +211,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 车机协议：0 自动 / 1 MyLife 4.x（认证）/ 2 MyLife 3.x（不认证），参考 OpenXPlay 设置
     private let carLifeProtocolControl = ChoiceMenu(items: [CWL("自动"), CWL("MyLife 4.x"), CWL("MyLife 3.x（不认证）")])
     private let carLifeCustomVersionField = UITextField()
+    /// 1.5.2 诊断开关（默认关=1.5.1行为）
+    private let diagStampEchoSwitch = UISwitch()
+    private let diagMDInfoFullSwitch = UISwitch()
+    private let diagMatchDoubleSwitch = UISwitch()
+    private let diagOrderControl = ChoiceMenu(items: [CWL("默认顺序"), CWL("MD_INFO提前"), CWL("MD_INFO延后")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -3355,6 +3360,16 @@ extension ReceiverViewController {
             UserDefaults.standard.set(self.carLifeProtocolControl.selectedSegmentIndex, forKey: "duylCarLifeProtocolMode")
         }, for: .valueChanged)
         carLifeCustomVersionField.text = defaults.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0"
+        for (sw, key) in [(diagStampEchoSwitch, "duylDiagStampEcho"), (diagMDInfoFullSwitch, "duylDiagMDInfoFull"),
+                          (diagMatchDoubleSwitch, "duylDiagMatchDouble")] {
+            sw.isOn = defaults.bool(forKey: key)
+            sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
+        }
+        diagOrderControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylDiagOrderVariant")))
+        diagOrderControl.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            UserDefaults.standard.set(self.diagOrderControl.selectedSegmentIndex, forKey: "duylDiagOrderVariant")
+        }, for: .valueChanged)
         carLifeCustomVersionField.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             UserDefaults.standard.set(self.carLifeCustomVersionField.text ?? "4.0.0", forKey: "duylCarLifeCustomVersion")
@@ -5402,6 +5417,10 @@ extension ReceiverViewController {
                 SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。"), [
                     .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
                     .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
+                    .control(CWL("诊断：stamp回显"), icon: ("stethoscope", .systemOrange), diagStampEchoSwitch),
+                    .control(CWL("诊断：MD_INFO补字段"), icon: ("stethoscope", .systemOrange), diagMDInfoFullSwitch),
+                    .control(CWL("诊断：整包顺序"), icon: ("stethoscope", .systemOrange), diagOrderControl),
+                    .control(CWL("诊断：MATCH双字段"), icon: ("stethoscope", .systemOrange), diagMatchDoubleSwitch),
                     .note(carLifeStatus)
                 ])
             ]

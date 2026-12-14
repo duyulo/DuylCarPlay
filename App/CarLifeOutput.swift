@@ -407,9 +407,9 @@ enum CarLifeFraming {
         var data = Data(capacity: header + message.payload.count)
         if header == 8 {
             try require(message.payload.count <= 65535, "invalid_payload_length")
-            data.appendBE(UInt16(message.payload.count)); data.appendBE(UInt16(0))
+            data.appendBE(UInt16(message.payload.count)); data.appendBE(UInt16(truncatingIfNeeded: message.stamp))
         } else {
-            data.appendBE(UInt32(message.payload.count)); data.appendBE(UInt32(0))
+            data.appendBE(UInt32(message.payload.count)); data.appendBE(UInt32(truncatingIfNeeded: message.stamp))
         }
         data.appendBE(UInt32(truncatingIfNeeded: message.id))
         data.append(message.payload)
@@ -685,12 +685,27 @@ final class CarLifeSession {
             // echoed, to keep one variable per step. Batch order unchanged:
             // MATCH+FOREGROUND+SCREEN_ON+MD_INFO, MODULE_STATUS +500 ms.
             log?(CWL("车机版本帧 stamp=0x{1}", [String(message.stamp, radix: 16)]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-            send(1, 65563) // FOREGROUND 0x1001B, empty
-            send(1, 65560) // SCREEN_ON 0x10018, empty
-            sendDevice()   // MD_INFO 65540 immediately, not after 98307
-            if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus() } }
-            else { sendModuleStatus() }
+            // 1.5.2 diagnostic toggles (default off = 1.5.1 behaviour), one
+            // install tests all variants in-car.
+            let d = UserDefaults.standard
+            let stampEcho = d.bool(forKey: "duylDiagStampEcho")
+            let mdFull = d.bool(forKey: "duylDiagMDInfoFull")
+            let order = d.integer(forKey: "duylDiagOrderVariant") // 0 default 1 MD early 2 MD late
+            let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
+            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4}",
+                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关"]))
+            let st = stampEcho ? message.stamp : 0
+            let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                                    : CarLifeProtoWriter().number(1, 1).data
+            if order == 1 { sendDevice(stamp: st) } // MD_INFO before MATCH
+            send(1, 65538, match, stamp: st)
+            send(1, 65563, stamp: st) // FOREGROUND 0x1001B, empty
+            send(1, 65560, stamp: st) // SCREEN_ON 0x10018, empty
+            if order == 0 { sendDevice(stamp: st) }
+            if let scheduleAfter { scheduleAfter(0.5) { [weak self] in
+                if order == 2 { self?.sendDevice(stamp: st) } // MD_INFO late, with MODULE_STATUS
+                self?.sendModuleStatus() } }
+            else { if order == 2 { sendDevice(stamp: st) }; sendModuleStatus() }
             onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
         case 98343, 98307:
             sendDevice()
@@ -790,10 +805,19 @@ final class CarLifeSession {
         onState?(CWL("CarLife：已与车机 {1} 建立会话（{2}）", [String(describing: peer), String(describing: reason)]))
     }
 
-    private func sendDevice() {
+    private func sendDevice(stamp: Int = 0) {
         guard !deviceSent else { return }
-        send(1, 65540, CarLifeProtoWriter().text(1, "Android").text(4, Self.brand).text(14, Self.model)
-            .text(20, Self.sdk).text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0").data)
+        var w = CarLifeProtoWriter().text(1, "Android")
+        if UserDefaults.standard.bool(forKey: "duylDiagMDInfoFull") {
+            // Diagnostic: fill optional CarlifeDeviceInfo string fields.
+            w = w.text(2, "DuylCarPlay").text(3, "unknown").text(5, "arm64-v8a")
+                 .text(6, "DuylCarPlay").text(7, "DuylCarPlay").text(8, "DuylCarPlay/Relay")
+                 .text(9, "DuylCarPlay").text(10, "DuylCarPlay").text(11, "1")
+                 .text(12, Self.brand).text(15, "Relay").text(16, "unknown")
+                 .text(21, "REL").text(22, "1").text(23, "1")
+        }
+        send(1, 65540, w.text(4, Self.brand).text(14, Self.model)
+            .text(20, Self.sdk).text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0").data, stamp: stamp)
         deviceSent = true
     }
 
@@ -873,10 +897,10 @@ final class CarLifeSession {
     }
 
     @discardableResult
-    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), stamp: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
-            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload), encrypt: true)
+            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: stamp), encrypt: true)
             if id != 131073 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()
