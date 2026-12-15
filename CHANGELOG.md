@@ -186,7 +186,11 @@
 
 - 音频主路由（自动/车机蓝牙/iPhone 扬声器/MyLife 有线；有线 PCM 当时未真实现，应用内标注待接入）、方向盘键检测页。音频默认定版：蓝牙优先，CarLife PCM 三路为实验。
 
-## 1.2.0（build 28）· 2026-12-13
+## 1.2.1（build 28）· 2026-12-13
+
+- 推送后未交付即被 1.3.0 取代。
+
+## 1.2.0（build 27）· 2026-12-13
 
 - 立项：CarWithin 源码为底座（用户批准），私有仓库 duyulo/DuylCarPlay，bundle `com.duyl.carplay`；MFi 身份三件套经 GitHub Actions secrets 云构建注入，IdentityImport 回退；帧率滑杆 30–60；默认输出 CarLife。手机端可用，未实车。
 - 目标车型唯一：2023 款混动思域（11 代 e:HEV）Alpine 车机 01.000.330，仅有线百度 CarLife，数据口左前 USB。已证流程：手机连行车记录仪 Wi-Fi 开无线 CarPlay 会话 + USB 直连车机传数据，车机不连 Wi-Fi。
