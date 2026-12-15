@@ -55,6 +55,17 @@ final class WiredCarLifeOutput: NSObject {
     // open (re-fetching the accessory) and watchdog a silent EA session.
     private var eaOpenRetryCount = 0
     private var noFirstPacketCount = 0
+    // 1.6.9: combo #16 stuck waiting for the first packet. Root cause:
+    // streams were scheduled AND run in .common, a pseudo-mode set that
+    // no real RunLoop mode drives, so openCompleted/hasBytesAvailable
+    // never dispatched. Schedule may be .common; run is always .default.
+    // Watchdogs: 2 s without any openCompleted = scheduling fault ->
+    // downgrade to schedule .default and reopen once; watchdog reopens
+    // (either watchdog) are capped at 2 per combo, then the combo is
+    // skipped (resume index advances, in-app auto stop/start resumes).
+    private var streamOpenCompleted = false
+    private var openCompletedDowngradeDone = false
+    private var forceDefaultSchedule = false
     // 1.6.6: 2026-12-15 log, stop/start then EASession creation failed
     // 10x in a row. Root cause: closeEA only tore streams down when
     // oxMainLoopOn was CURRENTLY on; combo #2 ran OX main-loop, matrix
@@ -79,6 +90,8 @@ final class WiredCarLifeOutput: NSObject {
             self.stopOnQueue()
             self.running = true
             self.eaOpenRetryCount = 0; self.noFirstPacketCount = 0
+            self.streamOpenCompleted = false
+            self.openCompletedDowngradeDone = false; self.forceDefaultSchedule = false
             UserDefaults.standard.removeObject(forKey: "duylDiagReopenEADoneManual")
             UserDefaults.standard.removeObject(forKey: "duylDiagRebuildDoneManual")
             // 1.6.8: bluetooth-peripheral experiment permanently disabled.
@@ -136,7 +149,22 @@ final class WiredCarLifeOutput: NSObject {
         queue.async { [weak self] in
             guard let self, self.running else { return }
             self.log("CarLife 有线：配件接入 \(acc.name) 协议=\(acc.protocolStrings.joined(separator: ","))")
-            if acc.protocolStrings.contains(Self.protocolName), self.eaSession == nil { self.open(acc) }
+            if acc.protocolStrings.contains(Self.protocolName), self.eaSession == nil {
+                self.open(acc)
+                // 1.6.9: open() refuses when connectedAccessories has no
+                // matching accessory yet (list can lag the notification);
+                // re-check once after 1 s so a genuine plug-in still opens.
+                if self.eaSession == nil {
+                    self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                        guard let self, self.running, self.eaSession == nil,
+                              let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                                  $0.protocolStrings.contains(Self.protocolName)
+                              }) else { return }
+                        self.log("CarLife 有线：配件接入后重查 connectedAccessories 已有匹配配件，打开 EA 会话")
+                        self.open(fresh)
+                    }
+                }
+            }
         }
     }
 
@@ -150,7 +178,22 @@ final class WiredCarLifeOutput: NSObject {
         }
     }
 
-    private func open(_ acc: EAAccessory) {
+    private func open(_ requested: EAAccessory) {
+        guard eaSession == nil else { return }
+        // 1.6.9: never build a session without a matching accessory.
+        // 2026-12-15 log: after unplug (0 accessories) an EA session was
+        // still opened from a stale accessory object and waited forever.
+        // Resolve a fresh matching accessory from connectedAccessories;
+        // none -> wait-for-USB state, the connect notification reopens.
+        let connected = EAAccessoryManager.shared().connectedAccessories
+        guard let acc = connected.first(where: {
+                  $0.connectionID == requested.connectionID
+                      && $0.protocolStrings.contains(Self.protocolName)
+              }) ?? connected.first(where: { $0.protocolStrings.contains(Self.protocolName) }) else {
+            log("CarLife 有线：无匹配配件（connectedAccessories \(connected.count) 个，无 \(Self.protocolName)），不建 EA 会话，等待 USB 接入")
+            state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+            return
+        }
         // 1.6.6 release wait: iOS refuses a second EASession for the
         // same protocol while the previous one is still releasing.
         // If we closed <1.5 s ago, defer instead of burning a failure.
@@ -204,6 +247,7 @@ final class WiredCarLifeOutput: NSObject {
             return
         }
         eaOpenRetryCount = 0
+        streamOpenCompleted = false
         accessory = acc; eaSession = ea
         inbound = Data(); outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false; lastEventSplit = false
         firstBytesLogged = false; authAnswered = false
@@ -233,30 +277,41 @@ final class WiredCarLifeOutput: NSObject {
         }
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
+        scheduleOpenCompletedWatchdog()
         scheduleFirstPacketWatchdog()
         if oxMainLoopOn {
-            // Input scheduled before output, both main+Common (unknown2).
+            // Input scheduled before output, both on the main RunLoop
+            // (unknown2). 1.6.9: schedule .common is driven by the main
+            // loop's real modes; after a downgrade schedule .default.
+            let scheduleMode: RunLoop.Mode = forceDefaultSchedule ? .default : .common
             if let input = ea.inputStream, let output = ea.outputStream {
                 input.delegate = self; output.delegate = self
-                input.schedule(in: .main, forMode: .common)
-                output.schedule(in: .main, forMode: .common)
+                input.schedule(in: .main, forMode: scheduleMode)
+                output.schedule(in: .main, forMode: scheduleMode)
                 input.open(); output.open()
-                log("CarLife 有线：实验C EA双流挂main RunLoop+Common（input先于output），每轮一写")
+                log("CarLife 有线：实验C EA双流 schedule=\(forceDefaultSchedule ? ".default（已降级）" : ".common") run=main RunLoop真实模式（input先于output），每轮一写")
             }
             return
         }
+        // 1.6.9 RunLoopCommon fix: .common (NSRunLoopCommonModes) is a
+        // pseudo-mode set, not a runnable mode. Scheduling in .common
+        // registers the streams in every common real mode, but running
+        // the loop in .common drives nothing and stream events never
+        // dispatch (combo #16: no openCompleted, no first packet).
+        // Schedule .common when the switch is on, always run .default.
+        let runLoopCommonOn = UserDefaults.standard.bool(forKey: "duylDiagRunLoopCommon")
+        let scheduleCommon = runLoopCommonOn && !forceDefaultSchedule
+        let scheduleMode: RunLoop.Mode = scheduleCommon ? .common : .default
+        log("CarLife 有线：EA双流 schedule=\(scheduleCommon ? ".common" : ".default") run=.default（RunLoopCommon开关=\(runLoopCommonOn ? "开" : "关")\(forceDefaultSchedule ? "，已降级 schedule .default" : "")）")
         let run = generation
         let thread = Thread { [weak self] in
             guard let self, let input = ea.inputStream, let output = ea.outputStream else { return }
             input.delegate = self; output.delegate = self
-            // 1.6.2 experiment: both reference apps reference
-            // NSRunLoopCommonModes; ours used .default. Switchable.
-            let mode: RunLoop.Mode = UserDefaults.standard.bool(forKey: "duylDiagRunLoopCommon") ? .common : .default
-            input.schedule(in: .current, forMode: mode)
-            output.schedule(in: .current, forMode: mode)
+            input.schedule(in: .current, forMode: scheduleMode)
+            output.schedule(in: .current, forMode: scheduleMode)
             input.open(); output.open()
             while self.generation == run, self.eaSession != nil {
-                RunLoop.current.run(mode: mode, before: Date(timeIntervalSinceNow: 0.25))
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
             }
             input.close(); output.close()
         }
@@ -265,35 +320,106 @@ final class WiredCarLifeOutput: NSObject {
         thread.start()
     }
 
-    /// 1.6.5: if the EA session opens but the HU stays silent (no first
-    /// packet in 10 s) during auto-matrix, close and reopen instead of
-    /// stalling the resume forever. Max 6 reopen cycles per start; the
-    /// resume index is untouched, so the same combo retries.
+    /// 1.6.9: EA open but neither stream reports openCompleted within
+    /// 2 s = scheduling fault (combo #16 signature). Downgrade to
+    /// schedule .default and reopen once; still nothing -> the shared
+    /// watchdog budget (2 reopens per combo) runs out and the combo is
+    /// skipped instead of stalling forever. Outside auto-matrix only
+    /// the one downgrade reopen happens, then it stops and logs.
+    private func scheduleOpenCompletedWatchdog() {
+        let gen = generation
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.running, self.generation == gen,
+                  self.eaSession != nil, !self.streamOpenCompleted,
+                  !self.firstBytesLogged else { return }
+            let matrix = UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix")
+            if !matrix, self.openCompletedDowngradeDone {
+                self.log("CarLife 有线：降级 schedule .default 重开后仍无 openCompleted，停止自动重开（检查车机是否已进百度 CarLife）")
+                self.state(CWL("CarLife 有线：等待车机握手（流未打开，看运行日志）"))
+                return
+            }
+            let downgrading = !self.openCompletedDowngradeDone
+            if downgrading {
+                self.openCompletedDowngradeDone = true
+                self.forceDefaultSchedule = true
+            }
+            self.watchdogReopenOrSkip(
+                reason: downgrading
+                    ? "EA 打开 2 秒无 openCompleted，判定调度故障，降级 schedule .default 重开"
+                    : "EA 打开 2 秒仍无 openCompleted，自动重开 EA 会话",
+                matrix: matrix)
+        }
+    }
+
+    /// 1.6.5/1.6.9: EA session opens but the HU stays silent (no first
+    /// packet in 10 s) during auto-matrix: reopen, at most 2 watchdog
+    /// reopens per combo (shared with the openCompleted watchdog),
+    /// then skip the combo. Never retry in place forever.
     private func scheduleFirstPacketWatchdog() {
         let gen = generation
         queue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, self.running, self.generation == gen,
                   self.eaSession != nil, !self.firstBytesLogged,
                   UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") else { return }
-            guard let acc = self.accessory else { return }
-            self.noFirstPacketCount += 1
-            guard self.noFirstPacketCount <= 6 else {
-                self.log("CarLife 有线：EA 打开后无首包已重开 6 次仍无数据，停止自动重开（检查车机是否已进百度 CarLife）")
-                self.state(CWL("CarLife 有线：等待车机握手（无首包，看运行日志）"))
-                return
+            self.watchdogReopenOrSkip(reason: "EA 打开 10 秒无首包，自动重开 EA 会话",
+                                      matrix: true)
+        }
+    }
+
+    /// Shared watchdog budget: reopens 1 and 2 retry the same combo;
+    /// the next watchdog firing skips it (matrix) so the run always
+    /// advances. Outside matrix the caller already limited itself to
+    /// the single downgrade reopen.
+    private func watchdogReopenOrSkip(reason: String, matrix: Bool) {
+        guard let acc = accessory else { return }
+        if matrix, noFirstPacketCount >= 2 {
+            skipCurrentMatrixCombo(reason: reason)
+            return
+        }
+        if matrix { noFirstPacketCount += 1 }
+        log("CarLife 有线：\(reason)（第 \(matrix ? noFirstPacketCount : 1) 次）\(matrix ? "，矩阵续跑索引保留" : "")")
+        closeEA(reason: CWL("看门狗自动重开"))
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.running, self.eaSession == nil else { return }
+            if let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                $0.connectionID == acc.connectionID && $0.protocolStrings.contains(Self.protocolName)
+            }) {
+                self.open(fresh)
+            } else {
+                self.log("CarLife 有线：看门狗重开时无匹配配件，不建 EA 会话，等待 USB 接入")
+                self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
             }
-            self.log("CarLife 有线：EA 打开 10 秒无首包，自动重开 EA 会话（第 \(self.noFirstPacketCount) 次），矩阵续跑索引保留")
-            self.closeEA(reason: CWL("无首包自动重开"))
-            self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, self.running, self.eaSession == nil else { return }
-                if let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
-                    $0.connectionID == acc.connectionID && $0.protocolStrings.contains(Self.protocolName)
-                }) {
-                    self.open(fresh)
-                } else {
-                    self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
-                }
+        }
+    }
+
+    /// 1.6.9 matrix anti-stall: same combo, 2 watchdog reopens, still
+    /// no first packet -> mark the combo skipped (untested), advance
+    /// the resume index to N+1 and auto stop/start in-app via the
+    /// existing holdRestart progress path. Last combo -> finished.
+    private func skipCurrentMatrixCombo(reason: String) {
+        let total = CarLifeSession.matrixCombos.count
+        let current = min(max(UserDefaults.standard.integer(forKey: "duylDiagMatrixResumeIndex"), 0),
+                          total - 1)
+        let next = current + 1
+        noFirstPacketCount = 0
+        openCompletedDowngradeDone = false; forceDefaultSchedule = false
+        closeEA(reason: CWL("组合无首包跳过"))
+        if next >= total {
+            UserDefaults.standard.removeObject(forKey: "duylDiagMatrixResumeIndex")
+            log("CarLife 有线：组合 #\(current) 无首包跳过（未测，\(reason)），已是最后一组，自动矩阵结束")
+            state(CWL("CarLife 有线：组合 #\(current) 无首包跳过（未测），矩阵结束"))
+            DispatchQueue.main.async { [weak self] in
+                self?.onMatrixProgress?(MatrixProgress(current: current, total: total,
+                                                       finished: true, skipped: current))
             }
+            return
+        }
+        UserDefaults.standard.set(next, forKey: "duylDiagMatrixResumeIndex")
+        log("CarLife 有线：组合 #\(current) 无首包跳过（未测，\(reason)），续跑索引推进到 #\(next)，App 内自动停启续跑")
+        state(CWL("CarLife 有线：组合 #\(current) 无首包跳过（未测），自动停启续跑 #\(next)"))
+        DispatchQueue.main.async { [weak self] in
+            self?.onMatrixProgress?(MatrixProgress(current: next, total: total,
+                                                   holdRestart: true, skipped: current))
         }
     }
 
@@ -370,6 +496,7 @@ final class WiredCarLifeOutput: NSObject {
             log("CarLife 有线：EA 会话已释放（双流摘除+关闭，原因：\(reason)）")
         }
         oxMainScheduled = false
+        streamOpenCompleted = false
         // Bump generation so the old stream thread exits even if a reopen
         // sets eaSession again before it next checks its loop condition.
         generation = UUID()
@@ -382,6 +509,8 @@ final class WiredCarLifeOutput: NSObject {
     private func stopOnQueue() {
         generation = UUID(); running = false
         eaOpenRetryCount = 0; noFirstPacketCount = 0
+        streamOpenCompleted = false
+        openCompletedDowngradeDone = false; forceDefaultSchedule = false
         btPeripheralManager = nil
         timer?.cancel(); timer = nil
         NotificationCenter.default.removeObserver(self)
@@ -520,6 +649,7 @@ final class WiredCarLifeOutput: NSObject {
             inbound.append(contentsOf: buffer.prefix(count))
             if !firstBytesLogged {
                 firstBytesLogged = true; reopenAttempts = 0; noFirstPacketCount = 0
+                openCompletedDowngradeDone = false
                 log("CarLife 有线：收到车机首包 \(count) 字节，前64字节=" +
                     inbound.prefix(64).map { String(format: "%02x", $0) }.joined())
             }
@@ -585,7 +715,8 @@ extension WiredCarLifeOutput: StreamDelegate {
             guard let self, self.running else { return }
             switch eventCode {
             case .openCompleted:
-                self.log("CarLife 有线：流 openCompleted")
+                self.streamOpenCompleted = true
+                self.log("CarLife 有线：流 openCompleted（\(aStream === self.eaSession?.inputStream ? "input" : aStream === self.eaSession?.outputStream ? "output" : "?")）")
                 if aStream === self.eaSession?.outputStream, let mode = self.pendingPreHandshakeMode {
                     self.pendingPreHandshakeMode = nil
                     self.session?.sendPreHandshake(mode: mode)

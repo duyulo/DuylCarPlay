@@ -753,14 +753,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             matrixProgressBar.progressTintColor = .systemOrange
             matrixProgressBar.setProgress(1, animated: true)
             matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            matrixProgressDetail.text = CWL("导出日志发给臣判读")
+            matrixProgressDetail.text = p.skipped >= 0
+                ? CWL("组合 #{1} 无首包跳过（未测），导出日志发给臣判读", [String(p.skipped)])
+                : CWL("导出日志发给臣判读")
         } else if p.holdRestart {
             matrixProgressTitle.text = CWL("自动矩阵组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
             matrixProgressTitle.textColor = .systemOrange
             matrixProgressBar.progressTintColor = .systemOrange
             matrixProgressBar.setProgress(p.fraction, animated: true)
             matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            matrixProgressDetail.text = CWL("实验组需重启会话：App 内自动停启，自动从本组继续，请勿退出")
+            matrixProgressDetail.text = p.skipped >= 0
+                ? CWL("组合 #{1} 无首包跳过（未测）：App 内自动停启，自动从组合 #{2} 继续，请勿退出",
+                      [String(p.skipped), String(p.current)])
+                : CWL("实验组需重启会话：App 内自动停启，自动从本组继续，请勿退出")
             scheduleMatrixAutoRestart(combo: p.current)
         } else {
             matrixProgressTitle.text = CWL("自动矩阵测试中 组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])

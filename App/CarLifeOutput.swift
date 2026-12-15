@@ -22,6 +22,7 @@ struct MatrixProgress {
     var hit: Bool = false
     var finished: Bool = false // all combos ran, no hit
     var holdRestart: Bool = false
+    var skipped: Int = -1 // 1.6.9: combo skipped untested (no first packet), -1 = none
     var etaSeconds: Int = 0
     var percent: Int { total > 0 ? min(100, (current + 1) * 100 / total) : 0 }
     var fraction: Float { total > 0 ? Float(current + 1) / Float(total) : 0 }
@@ -788,6 +789,10 @@ final class CarLifeSession {
                     // rotate to next combo and re-send handshake in-session.
                     matrixIndex += 1
                     if matrixIndex >= Self.matrixCombos.count {
+                        // 1.6.9: resume index now tracks the running combo;
+                        // clear it when the matrix finishes so a fresh
+                        // start begins at #0 again.
+                        UserDefaults.standard.removeObject(forKey: "duylDiagMatrixResumeIndex")
                         log?(CWL("自动矩阵 {1} 组全部跑完仍未命中", [String(Self.matrixCombos.count)]))
                         matrixHit = true; emitMatrixProgress(finished: true); break
                     }
@@ -1277,7 +1282,11 @@ final class CarLifeSession {
             return
         }
         matrixHoldSession = false
-        dflt.removeObject(forKey: "duylDiagMatrixResumeIndex")
+        // 1.6.9: persist the running combo as the resume index (was:
+        // removed). A restart resumes this combo, and the wired
+        // no-first-packet watchdog can identify/skip exactly this
+        // combo. Cleared when the matrix finishes.
+        dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
         effectiveMDFull = mdFull
         effectiveModuleTiming = moduleTiming
         effectiveMDVersion = mdVersion
