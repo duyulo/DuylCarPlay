@@ -90,13 +90,9 @@ final class SameDeviceProbe {
         let sent = level.sentMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         let received = level.receivedMessages.map { String(format: "%04X", $0) }.joined(separator: ",")
         onLog?("idps_tx level=\(level.rawValue) sent6=[\(sent)] recv7=[\(received)]")
-        if UserDefaults.standard.bool(forKey: "duylDiagOXIdent"), !oxIdentRejected {
-            onLog?(CWL("实验B：OpenXPlay识别整表复刻（参数6/7全表+固定MAC+参数10/30，组结构未确证）"))
+        if UserDefaults.standard.bool(forKey: "duylLayerOXIdent"), !oxIdentRejected {
+            onLog?(CWL("OpenXPlay会话层：识别整表复刻（参数6/7全表+固定MAC+参数10/30，组结构未确证）"))
             try send(AccessoryMessages.identificationOpenXPlay(name: configuration.name, ssid: configuration.ssid))
-        } else if UserDefaults.standard.bool(forKey: "duylDiagBluetoothIdentity") {
-            onLog?(CWL("实验组：蓝牙配件身份识别（bluetoothMac/ssid/language，取值未确证）"))
-            try send(AccessoryMessages.identificationBluetooth(name: configuration.name, deviceID: configuration.deviceID,
-                                                                ssid: configuration.ssid, extension: level))
         } else {
             try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID, extension: level))
         }
@@ -165,9 +161,6 @@ final class SameDeviceProbe {
         case 0x1d00: try sendIdentification(configuration)
         case 0x1d02:
             identified = true
-            // 1.6.7: OXPlugin disabled; clear legacy armed marker
-            // crash-loop breaker marker (see DirectAccessoryTransport).
-            UserDefaults.standard.set(false, forKey: "duylDiagOXPluginArmed")
             onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
             if identificationLevel == .basic {
                 onLog?(CWL("本轮识别没声明 0x5000/0x5001/0x5200/0x52xx，跳过多媒体与路线引导订阅"))
@@ -175,9 +168,9 @@ final class SameDeviceProbe {
             stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
             onIdentified?()
         case 0x1d03:
-            if UserDefaults.standard.bool(forKey: "duylDiagOXIdent"), !oxIdentRejected {
+            if UserDefaults.standard.bool(forKey: "duylLayerOXIdent"), !oxIdentRejected {
                 oxIdentRejected = true
-                onLog?(CWL("实验B识别整表被拒（0x1D03），回落我方识别表重发"))
+                onLog?(CWL("OpenXPlay识别整表被拒（0x1D03），回落我方识别表重发"))
                 try sendIdentification(configuration)
                 return
             }

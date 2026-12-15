@@ -64,9 +64,8 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
                 if ([strongSelf.generation isEqual:generation] && strongSelf.onData) strongSelf.onData(copy);
             });
         };
-        NSInteger publishMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"duylDiagPublishMode"];
         id result = ((id (*)(id, SEL, NSUInteger, NSUInteger, id, id, id, BOOL))objc_msgSend)(
-            self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, publishMode != 2);
+            self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, YES);
         if (![result isKindOfClass:NSString.class]) {
             [self stop];
             return Failed(error, @"CoreAccessories refused to publish an iAP2 endpoint.");
@@ -78,27 +77,11 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
         BOOL canPublish = HasMethod(self.client, @"publishConnectionWithUUID:", 1);
         NSLog(@"[DuylCarPlay] endpoint published=%@ explicitPublishSelector=%@",
               self.endpoint ? @"YES" : @"NO", canPublish ? @"YES" : @"NO");
-        NSLog(@"[DuylCarPlay] publishMode=%ld (0 both, 1 endpoint only, 2 none)", (long)publishMode);
-        if (canPublish && publishMode == 0) {
+        if (canPublish) {
             ((void (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
         }
-        // 1.6.7: experiment D endpoint-plugin private calls are
-        // permanently disabled. Even with argument-type checks and a
-        // crash-loop breaker, starts with duylDiagOXPlugin=1 still
-        // crashed around the identification send (2026-12-15 log:
-        // after downgrade resend of 0x1D01, process restarted; the
-        // breaker only skipped once then re-armed). Never call
-        // setActiveConnectionUUIDs:/setAuthenticationStatus: again;
-        // force the persisted switch off so matrix combo #3 is a
-        // no-op duplicate of baseline and cannot re-arm the crash.
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        if ([defaults boolForKey:@"duylDiagOXPlugin"] ||
-            [defaults boolForKey:@"duylDiagOXPluginArmed"]) {
-            [defaults setBool:NO forKey:@"duylDiagOXPlugin"];
-            [defaults setBool:NO forKey:@"duylDiagOXPluginArmed"];
-            NSLog(@"[DuylCarPlay] OXPlugin permanently disabled in 1.6.7; switch forced off");
-        }
+        // 端点插件私有调用曾致闪退环，已彻底删除，绝不恢复。
         return YES;
     } @catch (NSException *exception) {
         [self stop];

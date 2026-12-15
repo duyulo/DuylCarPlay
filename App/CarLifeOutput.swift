@@ -15,19 +15,6 @@ import Darwin
 /// channel), announces itself with a one-byte UDP datagram to port 7999, and the head unit
 /// connects in. Video is H.264 Annex-B on channel 2. CarLife carries no audio: sound stays on the
 /// iPhone and reaches the car over its Bluetooth link.
-/// Auto-matrix progress for the home progress bar (1.6.2).
-struct MatrixProgress {
-    var current: Int          // combo index being tested (0-based)
-    var total: Int
-    var hit: Bool = false
-    var finished: Bool = false // all combos ran, no hit
-    var holdRestart: Bool = false
-    var skipped: Int = -1 // 1.6.9: combo skipped untested (no first packet), -1 = none
-    var etaSeconds: Int = 0
-    var percent: Int { total > 0 ? min(100, (current + 1) * 100 / total) : 0 }
-    var fraction: Float { total > 0 ? Float(current + 1) / Float(total) : 0 }
-}
-
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -52,7 +39,8 @@ final class CarLifeOutput {
     /// 1.8.0: first video frame actually sent to the head unit
     /// (after it requested the picture); UI shows 连接成功 once.
     var onConnected: (() -> Void)?
-    var onMatrixProgress: ((MatrixProgress) -> Void)?
+    /// 1.8.3 自动会话层判定信号：98305 到达/重复、98313 推流请求（主线程）。
+    var onHandshakeEvent: ((Int) -> Void)?
     /// Every finger the head unit holds, normalized 0…1; an empty list releases them.
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
@@ -149,8 +137,8 @@ final class CarLifeOutput {
         let session = CarLifeSession(peer: peer, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
         session.log = { [weak self] in self?.log("CarLife \($0)") }
         session.onState = { [weak self] in self?.state($0) }
-        session.onMatrixProgress = { [weak self] p in DispatchQueue.main.async { self?.onMatrixProgress?(p) } }
         session.onConnected = { [weak self] in DispatchQueue.main.async { self?.onConnected?() } }
+        session.onHandshakeEvent = { [weak self] id in DispatchQueue.main.async { self?.onHandshakeEvent?(id) } }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
@@ -652,43 +640,26 @@ final class CarLifeSession {
     var log: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onConnected: (() -> Void)?
-    var onMatrixProgress: ((MatrixProgress) -> Void)?
+    /// 1.8.3 自动会话层判定信号（只通知，不改握手帧与时序）。
+    var onHandshakeEvent: ((Int) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
     /// Owner-queue delayed execution (session is queue-confined); set by both owners.
     var scheduleAfter: ((TimeInterval, @escaping () -> Void) -> Void)?
-    // 1.5.4 auto-matrix: combo index within this session, -1 = not started.
-    private var matrixIndex = -1
-    private var matrixHit = false
-    private var effectiveMDFull: Bool?
-    // 1.6.2 matrix-external factors (nil = manual switch value).
-    private var effectiveModuleTiming: Int?
-    private var effectiveMDVersion: Int?
-    private var effectiveEarlyExtras: Int?
-    // 1.6.3 front groups: B module-status 1 s periodic, C reopen EA on
-    // first 98305 then handshake on the fresh session.
-    private var effectiveModulePeriodic: Bool?
-    // 1.6.4 OpenXPlay-benchmark front groups A/E (in-session factors).
-    private var effectiveOXOrder: Bool?
-    private var effectiveOXTrigger: Bool?
+    // 会话层因素（applyConcreteSessionLayerFactors 写入）：OpenXPlay
+    // 层开原序批+触发兜底；百度层走百度批序，其余层 type 表+旧批序。
+    // 内帧第二字段是 type 不是 stamp（百度/OpenXPlay/Crelay 三家
+    // 一致：MATCH=2、主动帧=3，例外表见 send）。
+    private var oxOrderOn: Bool { UserDefaults.standard.bool(forKey: "duylLayerOXOrder") }
+    private var oxTriggerOn: Bool { UserDefaults.standard.bool(forKey: "duylLayerOXTrigger") }
     private var oxTick65642Sent = false
     private var oxTick65611Sent = false
-    private var oxOrderOn: Bool { effectiveOXOrder ?? UserDefaults.standard.bool(forKey: "duylDiagOXOrder") }
-    private var oxTriggerOn: Bool { effectiveOXTrigger ?? UserDefaults.standard.bool(forKey: "duylDiagOXTrigger") }
-    // 1.6.4 F/G/H (unknown3): video bootstrap placeholder pre-MATCH,
-    // heartbeat cadence 0=1s/1=5s/2=off, whole-session rebuild after
-    // repeated 98305 without progress.
-    private var effectiveVideoBootstrap: Bool?
-    private var effectiveHeartbeatMode: Int?
-    private var effectiveRebuildSession: Bool?
-    // 1.7.0 Baidu transplant (baidu-carlife-ipa.md): inner-header 2nd
-    // field is type, not stamp. Modes: 1 full (MATCH type2 -> MD type3,
-    // no FG/SCREEN, MODULE +500ms type3, single-buffer write),
-    // 2 same without MODULE, 3 MATCH type2 only, 4 all type3,
-    // 5 type2/3 with old batch order, 6 old stamp=0 baseline.
-    private var effectiveBaiduMode: Int?
-    private var baiduMode: Int { effectiveBaiduMode ?? UserDefaults.standard.integer(forKey: "duylDiagBaiduMode") }
+    /// 百度会话层（当前实际层=0）走百度批序；OpenXPlay/Crelay 层
+    /// 走 type 表+旧批序。type 写法本身三层一致，不再可选。
+    private var baiduLayer: Bool {
+        UserDefaults.standard.integer(forKey: "duylSessionLayerCurrent") == 0
+    }
     // 1.7.1 (after-hit.md): 98307/98343 fallback FG+MODULE once per
     // handshake round; heartbeat start logged once (per-frame exempt).
     private var huInfoFallbackSent = false
@@ -698,41 +669,11 @@ final class CarLifeSession {
     private var dataSubscribeAnswered = false
     private var heartbeatLogged = false
     private var lastHeartbeatAt: DispatchTime?
-    private var rebuildRepeatCount = 0
-    private var videoBootstrapOn: Bool { effectiveVideoBootstrap ?? UserDefaults.standard.bool(forKey: "duylDiagVideoBootstrap") }
-    private var heartbeatMode: Int { effectiveHeartbeatMode ?? UserDefaults.standard.integer(forKey: "duylDiagHeartbeatMode") }
-    var onReopenEARequest: (() -> Void)?
-    var onRebuildSessionRequest: (() -> Void)?
-    // 1.5.5 timing diagnostics: framing is byte-identical to Crelay, so the
-    // remaining suspects are timing/queueing. streamReady = first CarPlay
-    // video frame seen; pendingHandshake defers MATCH until then.
+    // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
+    // 已到；pendingHandshake 挂起握手直到推流到达。
     private var streamReady = false
     private var pendingHandshake: (() -> Void)?
     private var pendingWaits = 0
-    private var matrixIdempotentRepeats = 0
-    // 1.6.0 combo A: single MATCH then absolute silence; repeats ignored
-    // until this deadline so the HU gets a full 15 s window.
-    private var matrixSilenceUntil: DispatchTime?
-    private var matrixSilenceRepeats = 0
-    private var matrixHoldSession = false
-    private var matrixStartedAt: DispatchTime?
-    private var matrixStartIndex = 0
-    /// Emit home progress: current/total, ETA from measured per-combo pace
-    /// (nominal 3.5 s/combo before the first combo completes).
-    private func emitMatrixProgress(hit: Bool = false, finished: Bool = false, holdRestart: Bool = false) {
-        let total = Self.matrixCombos.count
-        let current = min(max(matrixIndex, 0), total - 1)
-        let remaining = max(0, total - 1 - current)
-        var eta = Int(Double(remaining) * 3.5)
-        if let started = matrixStartedAt {
-            let done = current - matrixStartIndex
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-            if done > 0 { eta = Int(elapsed / Double(done) * Double(remaining)) }
-        }
-        onMatrixProgress?(MatrixProgress(current: current, total: total, hit: hit,
-                                         finished: finished, holdRestart: holdRestart, etaSeconds: eta))
-    }
-
     init(peer: String, width: Int, height: Int, maxFPS: Int) {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
     }
@@ -754,10 +695,10 @@ final class CarLifeSession {
                      [String(message.channel), String(message.id), String(message.payload.count)]))
             return
         }
-        if matrixIndex >= 0, !matrixHit, message.id != 98305 {
-            matrixHit = true
-            emitMatrixProgress(hit: true)
-            log?(CWL("★★★ 自动矩阵命中组合 #{1}：车机发新命令 id={2}，停发98305/推进握手 ★★★", [String(matrixIndex), String(message.id)]))
+        // 1.8.3: notify auto session-layer judge (98305 arrival/repeat,
+        // 98313 stream request); handshake handling below unchanged.
+        if message.id == 98305 || message.id == 98313 {
+            onHandshakeEvent?(message.id)
         }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
@@ -769,93 +710,22 @@ final class CarLifeSession {
                 if pendingHandshake != nil {
                     pendingWaits += 1
                     log?(CWL("等CarPlay推流中，车机重发98305第{1}次，暂不答MATCH", [String(pendingWaits)]))
-                    if !(UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") && pendingWaits >= 3) { break }
-                    pendingHandshake = nil; pendingWaits = 0
-                }
-                if UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix"), !matrixHit {
-                    if matrixHoldSession { break }
-                    let cur = matrixIndex >= 0 && matrixIndex < Self.matrixCombos.count ? Self.matrixCombos[matrixIndex] : nil
-                    if let cur, cur.14, let until = matrixSilenceUntil, DispatchTime.now() < until {
-                        matrixSilenceRepeats += 1
-                        log?(CWL("自动矩阵组合 #{1} 长静默中，车机重发98305第{2}次，绝对静默不答", [String(matrixIndex), String(matrixSilenceRepeats)]))
-                        break
-                    }
-                    if let cur, cur.9, matrixIdempotentRepeats < 3 {
-                        matrixIdempotentRepeats += 1
-                        let m = cur.0 ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                                      : CarLifeProtoWriter().number(1, 1).data
-                        send(1, 65538, m, stamp: cur.1 ? message.stamp : 0)
-                        log?(CWL("自动矩阵组合 #{1} 幂等重答MATCH（第{2}次）", [String(matrixIndex), String(matrixIdempotentRepeats)]))
-                        break
-                    }
-                    // 1.6.4 H: repeats without progress -> whole-session
-                    // rebuild once, resume this combo on the fresh session.
-                    if let cur, cur.35 == 1,
-                       UserDefaults.standard.integer(forKey: "duylDiagRebuildDoneCombo") != matrixIndex {
-                        rebuildRepeatCount += 1
-                        if rebuildRepeatCount < 3 {
-                            log?(CWL("自动矩阵组合 #{1} 整会话重建实验：车机重发98305第{2}次未推进", [String(matrixIndex), String(rebuildRepeatCount)]))
-                            break
-                        }
-                        rebuildRepeatCount = 0
-                        UserDefaults.standard.set(matrixIndex, forKey: "duylDiagRebuildDoneCombo")
-                        UserDefaults.standard.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
-                        log?(CWL("自动矩阵组合 #{1} 重发3次未推进，整会话重建再握手", [String(matrixIndex)]))
-                        onRebuildSessionRequest?()
-                        break
-                    }
-                    matrixIdempotentRepeats = 0
-                    matrixSilenceUntil = nil; matrixSilenceRepeats = 0
-                    // 1.5.4: HU still re-sending => previous combo failed;
-                    // rotate to next combo and re-send handshake in-session.
-                    matrixIndex += 1
-                    if matrixIndex >= Self.matrixCombos.count {
-                        // 1.6.9: resume index now tracks the running combo;
-                        // clear it when the matrix finishes so a fresh
-                        // start begins at #0 again.
-                        UserDefaults.standard.removeObject(forKey: "duylDiagMatrixResumeIndex")
-                        log?(CWL("自动矩阵 {1} 组全部跑完仍未命中", [String(Self.matrixCombos.count)]))
-                        matrixHit = true; emitMatrixProgress(finished: true); break
-                    }
-                    deviceSent = false
-                    sendMatrixCombo(stamp: message.stamp)
                     break
                 }
                 let major = (try? proto())?.number(1) ?? 0
-                if UserDefaults.standard.bool(forKey: "duylDiagRebuildSession"),
-                   !UserDefaults.standard.bool(forKey: "duylDiagRebuildDoneManual"), !matrixHit {
-                    rebuildRepeatCount += 1
-                    if rebuildRepeatCount >= 3 {
-                        rebuildRepeatCount = 0
-                        UserDefaults.standard.set(true, forKey: "duylDiagRebuildDoneManual")
-                        log?(CWL("诊断H：重发98305达3次未推进，整会话重建再握手"))
-                        onRebuildSessionRequest?()
-                    } else {
-                        log?(CWL("诊断H：车机重发98305第{1}次未推进", [String(rebuildRepeatCount)]))
-                    }
-                } else if (1...5).contains(baiduMode) || matrixHit
-                            || UserDefaults.standard.bool(forKey: "duylDiagIdempotentMatch") {
-                    // 1.7.1 (after-hit.md #5): HU timed out and re-sent
-                    // 98305; idempotently re-answer the full batch
-                    // MATCH+MD_INFO+FOREGROUND (OpenXPlay
-                    // idempotent_eap_version), resetting deviceSent,
-                    // heartbeat timing and the 98307 fallback, instead
-                    // of ignoring it into a dead loop.
-                    deviceSent = false
-                    huInfoFallbackSent = false
-                    statisticChainSent = false; dataSubscribeAnswered = false
-                    streaming = false; waitingForKeyframe = true
-                    lastHeartbeatAt = nil
-                    let d = UserDefaults.standard
-                    let m = d.bool(forKey: "duylDiagMatchDouble")
-                        ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                        : CarLifeProtoWriter().number(1, 1).data
-                    log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
-                    sendBatch(match: m, stamp: d.bool(forKey: "duylDiagStampEcho") ? message.stamp : 0,
-                              order: 0, paced: false)
-                } else {
-                    log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
-                }
+                // 1.7.1 (after-hit.md #5): HU timed out and re-sent
+                // 98305; idempotently re-answer the full batch
+                // MATCH+MD_INFO+FOREGROUND (OpenXPlay
+                // idempotent_eap_version), resetting deviceSent,
+                // heartbeat timing and the 98307 fallback, instead
+                // of ignoring it into a dead loop.
+                deviceSent = false
+                huInfoFallbackSent = false
+                statisticChainSent = false; dataSubscribeAnswered = false
+                streaming = false; waitingForKeyframe = true
+                lastHeartbeatAt = nil
+                log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
+                sendBatch(match: CarLifeProtoWriter().number(1, 1).data)
                 break
             }
             let payload = try proto()
@@ -871,82 +741,12 @@ final class CarLifeSession {
             }
             profile = selected; versionAt = .now()
             log?(CWL("协议版本 车机声明 {1}.{2}，生效 {3}（{4}）", [String(describing: declared), String(describing: payload.number(2) ?? 0), String(describing: major), String(describing: selected == .legacy ? CWL("3.x 不认证") : CWL("4.x 认证"))]))
-            // A/B step 2 (1.5.1): timing batch alone did not advance the
-            // Civic HU (still re-sends 98305 every 3 s), so MATCH is now the
-            // spec single field matchStatus=1 (08 01). Stamp is logged, not
-            // echoed, to keep one variable per step. Batch order unchanged:
-            // MATCH+FOREGROUND+SCREEN_ON+MD_INFO, MODULE_STATUS +500 ms.
+            // MATCH 单字段 matchStatus=1（08 01）；车机 stamp 只记录
+            // 不回显（内帧第二字段写 type，见 send）。
             log?(CWL("车机版本帧 stamp=0x{1}", [String(message.stamp, radix: 16)]))
-            // 1.6.3 C: first 98305 -> reopen EA session, handshake on the
-            // fresh session (resume index preserved, once per combo).
-            if onReopenEARequest != nil {
-                let dflt = UserDefaults.standard
-                if d_matrixOn() {
-                    let idx = min(max(0, dflt.integer(forKey: "duylDiagMatrixResumeIndex")), Self.matrixCombos.count - 1)
-                    if Self.matrixCombos[idx].26 == 1, dflt.integer(forKey: "duylDiagReopenEADoneCombo") != idx {
-                        dflt.set(idx, forKey: "duylDiagReopenEADoneCombo")
-                        dflt.set(idx, forKey: "duylDiagMatrixResumeIndex")
-                        log?(CWL("自动矩阵组合 #{1} 首收98305后重开EA会话再握手", [String(idx)]))
-                        onReopenEARequest?()
-                        break
-                    }
-                } else if dflt.bool(forKey: "duylDiagReopenEA"), !dflt.bool(forKey: "duylDiagReopenEADoneManual") {
-                    dflt.set(true, forKey: "duylDiagReopenEADoneManual")
-                    log?(CWL("诊断：首收98305后重开EA会话再握手"))
-                    onReopenEARequest?()
-                    break
-                }
-            }
-            if d_matrixOn() {
-                matrixIndex = min(max(0, UserDefaults.standard.integer(forKey: "duylDiagMatrixResumeIndex")), Self.matrixCombos.count - 1)
-                matrixHit = false; matrixHoldSession = false
-                matrixStartedAt = DispatchTime.now(); matrixStartIndex = matrixIndex
-                if matrixIndex > 0 { log?(CWL("自动矩阵从组合 #{1} 继续（实验组重启续跑）", [String(matrixIndex)])) }
-                sendMatrixCombo(stamp: message.stamp)
-                onState?(CWL("CarLife：自动矩阵测试中（共 {1} 组）", [String(Self.matrixCombos.count)]))
-                break
-            }
-            // 1.5.2 diagnostic toggles (default off = 1.5.1 behaviour), one
-            // install tests all variants in-car.
-            let d = UserDefaults.standard
-            let stampEcho = d.bool(forKey: "duylDiagStampEcho")
-            let mdFull = d.bool(forKey: "duylDiagMDInfoFull")
-            let order = d.integer(forKey: "duylDiagOrderVariant") // 0 default 1 MD early 2 MD late
-            let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
-            let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
-            let waitStream = d.bool(forKey: "duylDiagWaitStream")
-            let paced = d.bool(forKey: "duylDiagPacedSend")
-            let idempotent = d.bool(forKey: "duylDiagIdempotentMatch")
-            let split = d.bool(forKey: "duylDiagSplitWrite")
-            let noOuter = d.bool(forKey: "duylDiagNoOuter")
-            let outerPlus8 = d.bool(forKey: "duylDiagOuterLenPlus8")
-            let inner12 = d.bool(forKey: "duylDiagInner12")
-            let btId = d.bool(forKey: "duylDiagBluetoothIdentity")
-            let eaTiming = d.integer(forKey: "duylDiagEATiming")
-            let publishMode = d.integer(forKey: "duylDiagPublishMode")
-            let runLoopCommon = d.bool(forKey: "duylDiagRunLoopCommon")
-            let preHandshake = d.integer(forKey: "duylDiagPreHandshake")
-            let moduleTiming = d.integer(forKey: "duylDiagModuleTiming")
-            let mdVersion = d.integer(forKey: "duylDiagMDVersion")
-            let earlyExtras = d.integer(forKey: "duylDiagEarlyExtras")
-            let btPeripheral = d.bool(forKey: "duylDiagBTPeripheral")
-            let modulePeriodic = d.bool(forKey: "duylDiagModulePeriodic")
-            let reopenEA = d.bool(forKey: "duylDiagReopenEA")
-            let preAfterOpen = d.bool(forKey: "duylDiagPreAfterOpen")
-            let oxOrder = d.bool(forKey: "duylDiagOXOrder")
-            let oxIdent = d.bool(forKey: "duylDiagOXIdent")
-            let oxMainLoop = d.bool(forKey: "duylDiagOXMainLoop")
-            let oxPlugin = d.bool(forKey: "duylDiagOXPlugin")
-            let oxTrigger = d.bool(forKey: "duylDiagOXTrigger")
-            let videoBootstrap = d.bool(forKey: "duylDiagVideoBootstrap")
-            let heartbeatMode = d.integer(forKey: "duylDiagHeartbeatMode")
-            let rebuildSession = d.bool(forKey: "duylDiagRebuildSession")
-            let dualOuter = d.bool(forKey: "duylDiagDualOuter")
-            log?(CWL("诊断开关 stamp回显={1} MD补字段={2} 顺序={3} MATCH双字段={4} MATCH单帧={5} 等推流={6} 节奏发送={7} 幂等重答={8}",
-                     [stampEcho ? "开" : "关", mdFull ? "开" : "关", String(order), matchDouble ? "开" : "关", matchOnly ? "开" : "关",
-                      waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras) 蓝牙外设后台=\(btPeripheral) 模块周期=\(modulePeriodic) 重开EA=\(reopenEA) 预发流open后=\(preAfterOpen) OX原序=\(oxOrder) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin) OX触发兜底=\(oxTrigger) 视频占位前置=\(videoBootstrap) 心跳节奏=\(heartbeatMode) 整会话重建=\(rebuildSession) 双外帧=\(dualOuter) 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关")")
-            if waitStream, !streamReady {
+            // Crelay 会话层：等 CarPlay 推流后再答 MATCH（推流未到
+            // 先挂起，车机重发 98305 只计数不答）。
+            if UserDefaults.standard.bool(forKey: "duylLayerWaitStream"), !streamReady {
                 let stamp = message.stamp
                 pendingWaits = 0
                 pendingHandshake = { [weak self] in self?.sendManualHandshake(stamp: stamp) }
@@ -961,17 +761,13 @@ final class CarLifeSession {
             log?(CWL("收 {1} len={2} payload={3}", [String(message.id), String(message.payload.count),
                      message.payload.map { String(format: "%02x", $0) }.joined()]))
             if !authenticated, profile == .legacy { established(reason: CWL("车机HU_INFO到达")) }
-            if UserDefaults.standard.bool(forKey: "duylDiagMatchOnly") {
-                log?(CWL("E2 MATCH单帧实验中，忽略 {1} 不发 MD_INFO", [String(message.id)]))
-            } else {
-                sendDevice()
-                if !huInfoFallbackSent {
-                    huInfoFallbackSent = true
-                    send(1, 65563)
-                    if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
-                    else { sendModuleStatus(force: true) }
-                    log?(CWL("98307 兜底重发 FOREGROUND+MODULE 一次"))
-                }
+            sendDevice()
+            if !huInfoFallbackSent {
+                huInfoFallbackSent = true
+                send(1, 65563)
+                if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
+                else { sendModuleStatus(force: true) }
+                log?(CWL("98307 兜底重发 FOREGROUND+MODULE 一次"))
             }
         case 98343, 98344, 98316, 98345:
             // 1.7.2 statistic chain default (v171-log.md): Baidu
@@ -1023,7 +819,7 @@ final class CarLifeSession {
             let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
             var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
             for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
-            if oxTriggerOn { send(1, 65617); log?(CWL("实验E：feature_config 空载荷")) }
+            if oxTriggerOn { send(1, 65617); log?(CWL("OpenXPlay会话层：feature_config 空载荷")) }
             else { send(1, 65617, writer.data) }
         case 98386:
             let wantsEncryption = try proto().messages(2).contains { $0.text(1) == "CONTENT_ENCRYPTION" && $0.number(2) == 1 }
@@ -1098,345 +894,53 @@ final class CarLifeSession {
         }
     }
 
-    /// 1.6.4 F: OpenXPlay sends a video bootstrap/placeholder frame
-    /// before auth (video.before_auth/bootstrap/placeholder); ours only
-    /// sends after 98313. Send cached keyframe on ch2 before MATCH.
-    private func sendVideoBootstrap() {
-        guard videoBootstrapOn else { return }
-        if let cached = cachedKeyframe {
-            let units = cached.parameterSets + cached.picture
-            let data = units.reduce(into: Data()) { $0.append(contentsOf: [0, 0, 0, 1]); $0.append($1) }
-            send(2, 131073, data)
-            log?(CWL("实验F：MATCH前发video bootstrap占位关键帧 len={1}", [String(data.count)]))
-        } else {
-            requestKeyframe(CWL("实验F占位帧"))
-            log?(CWL("实验F：无缓存关键帧，已请求关键帧（占位帧未发）"))
-        }
-    }
-
-    /// Manual (non-matrix) handshake, honouring diagnostic toggles.
+    /// 握手批：MATCH 单字段 matchStatus=1（08 01），stamp 不回显
+    /// （第二字段由 send 写 type）。批序按会话层分三路，见 sendBatch。
     private func sendManualHandshake(stamp huStamp: Int) {
-        let d = UserDefaults.standard
-        let stampEcho = d.bool(forKey: "duylDiagStampEcho")
-        let order = d.integer(forKey: "duylDiagOrderVariant")
-        let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
-        let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
-        let paced = d.bool(forKey: "duylDiagPacedSend")
-        if matchOnly || baiduMode == 3 {
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).data, stamp: stampEcho ? huStamp : 0)
-            log?(CWL("E2 MATCH单帧已发，等待60秒观察车机是否停发98305（不发整包）"))
-            onState?(CWL("CarLife：E2 MATCH单帧实验中"))
-            return
-        }
-        let st = stampEcho ? huStamp : 0
-        let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                                : CarLifeProtoWriter().number(1, 1).data
-        sendVideoBootstrap()
-        sendBatch(match: match, stamp: st, order: order, paced: paced)
+        _ = huStamp
+        sendBatch(match: CarLifeProtoWriter().number(1, 1).data)
         onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
     }
 
-    /// Whole handshake batch. Paced (1.5.5): MATCH, wait 300 ms, then
-    /// FOREGROUND/SCREEN_ON/MD_INFO 100 ms apart; MODULE_STATUS +500 ms
-    /// after the last frame. Non-paced keeps the immediate batch.
-    private func sendBatch(match: Data, stamp st: Int, order: Int, paced: Bool) {
-        // 1.7.1 Baidu order (after-hit.md #1): MATCH (type2) ->
-        // MD_INFO (type3) -> FOREGROUND 65563 (type3, empty) at once;
-        // Baidu doAfterConnectedAndProtocolMatched packs FG right
-        // after phone info, and 1.7.0 omitting it stalled at 100%.
-        // Mode 1/4 keep MODULE +500ms; mode 2 omits MODULE. Mode 5
-        // falls through to the old batch below (type still applied).
-        if baiduMode == 1 || baiduMode == 2 || baiduMode == 4 {
+    /// Whole handshake batch, per session layer:
+    /// - 百度层：MATCH(type2) → MD_INFO(type3) → FOREGROUND 65563
+    ///   (type3 空载荷) 立即发，MODULE_STATUS +500 ms（百度官方
+    ///   doAfterConnectedAndProtocolMatched；1.7.0 漏 FG 卡 100%）。
+    /// - OpenXPlay 层：同序 MATCH → MD_INFO → FOREGROUND，无
+    ///   SCREEN_ON，MODULE +500 ms 八模块动态载荷。
+    /// - Crelay 层：旧批序 MATCH → FOREGROUND → SCREEN_ON →
+    ///   MD_INFO，MODULE_STATUS +500 ms。
+    /// 三层 type 写法一致（send 内例外表），区别只在批序与因素。
+    private func sendBatch(match: Data) {
+        if baiduLayer {
             huInfoFallbackSent = false
-            send(1, 65538, match, stamp: st)
-            sendDevice(stamp: st)
-            send(1, 65563, stamp: st)
+            send(1, 65538, match)
+            sendDevice()
+            send(1, 65563)
             if !authenticated, profile == .legacy { established(reason: CWL("FOREGROUND已发")) }
-            if baiduMode != 2 {
-                let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true) }
-                if let scheduleAfter { scheduleAfter(0.5, finishBaidu) } else { finishBaidu() }
-            }
-            log?(CWL("百度移植模式 {1}：MATCH→MD_INFO→FOREGROUND{2}，单缓冲写", [String(baiduMode), baiduMode == 2 ? "无MODULE" : "，MODULE+500ms"]))
+            let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true) }
+            if let scheduleAfter { scheduleAfter(0.5, finishBaidu) } else { finishBaidu() }
+            log?(CWL("百度会话层：MATCH→MD_INFO→FOREGROUND，MODULE+500ms，单缓冲写"))
             return
         }
-        // 1.6.4 A: OpenXPlay original batch MATCH -> MD_INFO -> FOREGROUND,
-        // no SCREEN_ON (65560 absent from its binary), MODULE_STATUS
-        // +500 ms with 8-module dynamic payload (incl. module 5).
         if oxOrderOn {
             huInfoFallbackSent = false
-            send(1, 65538, match, stamp: st)
-            sendDevice(stamp: st)
-            send(1, 65563, stamp: st)
+            send(1, 65538, match)
+            sendDevice()
+            send(1, 65563)
             if !authenticated, profile == .legacy { established(reason: CWL("FOREGROUND已发")) }
             let finishOX: () -> Void = { [weak self] in self?.sendModuleStatus(force: true, oxPayload: true) }
             if let scheduleAfter { scheduleAfter(0.5, finishOX) } else { finishOX() }
-            log?(CWL("实验A：OpenXPlay原序批 MATCH→MD_INFO→FOREGROUND，无SCREEN_ON，模块+500ms八模块动态载荷"))
+            log?(CWL("OpenXPlay会话层：MATCH→MD_INFO→FOREGROUND，无SCREEN_ON，模块+500ms八模块动态载荷"))
             return
         }
-        // 1.6.2: module-status timing (OpenXPlay earlyModuleStatus) and
-        // early extras (feature-config flags / ch1 heartbeat pre-auth).
-        let moduleTiming = effectiveModuleTiming ?? UserDefaults.standard.integer(forKey: "duylDiagModuleTiming")
-        let earlyExtras = effectiveEarlyExtras ?? UserDefaults.standard.integer(forKey: "duylDiagEarlyExtras")
-        var steps: [(isMatch: Bool, run: () -> Void)] = []
-        if moduleTiming == 1 { steps.append((false, { [weak self] in self?.sendModuleStatus(force: true) })) }
-        if order == 1 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
-        steps.append((true, { [weak self] in self?.send(1, 65538, match, stamp: st) }))
-        steps.append((false, { [weak self] in self?.send(1, 65563, stamp: st) }))
-        steps.append((false, { [weak self] in self?.send(1, 65560, stamp: st) }))
-        if order == 0 { steps.append((false, { [weak self] in self?.sendDevice(stamp: st) })) }
-        let finish: () -> Void = { [weak self] in
-            if order == 2 { self?.sendDevice(stamp: st) }
-            if moduleTiming == 0 { self?.sendModuleStatus() }
-            if earlyExtras == 1 || earlyExtras == 3 { self?.sendFeatureConfig() }
-            if earlyExtras == 2 || earlyExtras == 3 { self?.send(1, 131074) }
-        }
-        if moduleTiming == 2 { steps.append((false, { [weak self] in self?.sendModuleStatus(force: true) })) }
-        guard paced, let scheduleAfter else {
-            steps.forEach { $0.run() }
-            if let scheduleAfter { scheduleAfter(0.5, finish) } else { finish() }
-            return
-        }
-        log?(CWL("节奏发送：MATCH后等300ms，帧间100ms"))
-        var delay = 0.0
-        for step in steps {
-            if delay == 0 { step.run() } else { scheduleAfter(delay, step.run) }
-            delay += step.isMatch ? 0.3 : 0.1
-        }
-        scheduleAfter(delay + 0.4, finish)
-    }
-
-    private func d_matrixOn() -> Bool { UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") }
-
-    /// Auto-matrix combos: (matchDouble, stampEcho, mdFull, order,
-    /// matchOnly, mergeWrite, protocolMode 0auto/1=4.x/2=3.x,
-    /// waitStream, paced, idempotent, splitWrite, noOuter,
-    /// outerLenPlus8, inner12, silence15, eventSplit, btIdentity, eaTiming, publishMode) — 1.6.1 session groups first.
-    /// HU repeat advances combo (idempotent combos re-answer first;
-    /// silence combo holds repeats for 15 s before advancing).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)] = [
-    // 1.7.0 three session layers, one package rotation (user order):
-    // #0 Baidu CarLife full (type2/3 + Baidu order + single-buffer),
-    // #1 OpenXPlay session (ident full table + main-loop scheduling
-    //    + original batch order + statistics/trigger resume),
-    // #2 Crelay session (ident tiers/pairing gate default + split
-    //    write granularity + wait-stream confirm + RunLoop Common),
-    // #3-7 Baidu controls (no MODULE / MATCH only / all type3 /
-    //    type2/3 old order / stamp=0 baseline). Then old 91. Total 99.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,1,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6),
-    // 1.6.3 front groups (btPeripheral, modulePeriodic1s, reopenEA,
-    // preAfterOpen): A BT-peripheral bg, B module 1s, C reopen EA,
-    // D pre-send after stream open (preHandshake=1), A+B, C+B.
-    // 1.6.4 OpenXPlay-benchmark front five (oxOrder, oxIdent,
-    // oxMainLoop, oxPlugin, oxTrigger): A original batch, B ident
-    // table replica, C main-RunLoop one-write, D endpoint plugin
-    // sequence, E statistics/resume+tick. B/C/D session-level.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0),
-    // 1.6.4 F/G/H after front five (videoBootstrap, heartbeatMode
-    // 0=1s/1=5s/2=off, rebuildSession): F placeholder pre-MATCH,
-    // G heartbeat 5s, G heartbeat off, H rebuild after 3 repeats.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0),
-    // 1.6.4 I dual-outer-frame (github-similar VW Tharu): inner
-    // header and payload each in own outer frame (dualOuter).
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0),
-    // 1.6.2 matrix-external factors first (runLoopCommon, preHandshake
-    // 0none/1FG+SCREEN/2MODULE/3MATCH, moduleTiming 0+500ms/1before
-    // MATCH/2immediate/3omit, mdVersion 0custom/1=2.0.0/2omit,
-    // earlyExtras 0none/1feature-config/2heartbeat/3both).
-    // runLoop/preHandshake are session-level (restart-resume like 1.6.1).
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,1,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    // 1.6.1 EXPERIMENT session-level groups first (btIdentity, eaTiming
-    // 0pairing-after/1before/2after-stream, publish 0both/1endpoint/2none).
-    // Mismatch with applied session holds matrix and resumes after restart.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    // 1.6.0: A single MATCH + 15 s absolute silence, B hasSpace-event
-    // split-write, then 1.5.9 order unchanged (#2-52). Total 53.
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
-    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    // legacy combos (pre-1.5.8 order preserved)
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    ]
-
-    private func sendMatrixCombo(stamp huStamp: Int) {
-        let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode, runLoopCommon, preHandshake, moduleTiming, mdVersion, earlyExtras, btPeripheral, modulePeriodic, reopenEA, preAfterOpen, oxOrder, oxIdent, oxMainLoop, oxPlugin, oxTrigger, videoBootstrap, heartbeatMode, rebuildSession, dualOuter, baiduMode) = c
-        let dflt = UserDefaults.standard
-        if btId != dflt.integer(forKey: "duylDiagAppliedBT") || eaTiming != dflt.integer(forKey: "duylDiagAppliedEA")
-            || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish")
-            || runLoopCommon != dflt.integer(forKey: "duylDiagAppliedRunLoop")
-            || preHandshake != dflt.integer(forKey: "duylDiagAppliedPreHandshake")
-            || preAfterOpen != dflt.integer(forKey: "duylDiagAppliedPreAfterOpen")
-            || reopenEA != dflt.integer(forKey: "duylDiagAppliedReopenEA")
-            || oxIdent != dflt.integer(forKey: "duylDiagAppliedOXIdent")
-            || oxMainLoop != dflt.integer(forKey: "duylDiagAppliedOXMainLoop") {
-            // 1.6.8: btPeripheral + oxPlugin permanently disabled (crash), not
-            // session factor; combo #3 runs as baseline, no restart.
-            dflt.set(btId == 1, forKey: "duylDiagBluetoothIdentity")
-            dflt.set(eaTiming, forKey: "duylDiagEATiming")
-            dflt.set(publishMode, forKey: "duylDiagPublishMode")
-            dflt.set(runLoopCommon == 1, forKey: "duylDiagRunLoopCommon")
-            dflt.set(preHandshake, forKey: "duylDiagPreHandshake")
-            dflt.set(false, forKey: "duylDiagBTPeripheral") // 1.6.8 permanently disabled (crash)
-            dflt.set(preAfterOpen == 1, forKey: "duylDiagPreAfterOpen")
-            dflt.set(reopenEA == 1, forKey: "duylDiagReopenEA")
-            dflt.set(oxIdent == 1, forKey: "duylDiagOXIdent")
-            dflt.set(oxMainLoop == 1, forKey: "duylDiagOXMainLoop")
-            dflt.set(false, forKey: "duylDiagOXPlugin") // 1.6.7 permanently disabled
-            dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
-            matrixHoldSession = true
-            log?(CWL("实验组组合 #{1} 会话因素与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
-                     [String(matrixIndex)]) +
-                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 蓝牙外设后台=\(btPeripheral) 预发流open后=\(preAfterOpen) 重开EA=\(reopenEA) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin)")
-            onState?(CWL("CarLife：实验组需重启会话（组合 #{1}）", [String(matrixIndex)]))
-            emitMatrixProgress(holdRestart: true)
-            return
-        }
-        matrixHoldSession = false
-        // 1.6.9: persist the running combo as the resume index (was:
-        // removed). A restart resumes this combo, and the wired
-        // no-first-packet watchdog can identify/skip exactly this
-        // combo. Cleared when the matrix finishes.
-        dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
-        effectiveMDFull = mdFull
-        effectiveModuleTiming = moduleTiming
-        effectiveMDVersion = mdVersion
-        effectiveEarlyExtras = earlyExtras
-        effectiveModulePeriodic = modulePeriodic == 1
-        effectiveOXOrder = oxOrder == 1
-        effectiveOXTrigger = oxTrigger == 1
-        effectiveVideoBootstrap = videoBootstrap == 1
-        effectiveHeartbeatMode = heartbeatMode
-        effectiveRebuildSession = rebuildSession == 1
-        effectiveBaiduMode = baiduMode
-        UserDefaults.standard.set((1...5).contains(baiduMode), forKey: "duylDiagEffectiveSingleBuffer")
-        rebuildRepeatCount = 0
-        UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
-        // 1.5.8: frame-format/split factors via Effective keys so manual
-        // switches are not clobbered; EALink/flush read Effective in matrix.
-        UserDefaults.standard.set(split, forKey: "duylDiagEffectiveSplitWrite")
-        UserDefaults.standard.set(noOuter, forKey: "duylDiagEffectiveNoOuter")
-        UserDefaults.standard.set(outerPlus8, forKey: "duylDiagEffectiveOuterLenPlus8")
-        UserDefaults.standard.set(inner12, forKey: "duylDiagEffectiveInner12")
-        UserDefaults.standard.set(eventSplit, forKey: "duylDiagEffectiveEventSplitWrite")
-        UserDefaults.standard.set(dualOuter == 1, forKey: "duylDiagEffectiveDualOuter")
-        if protoMode != 0 { profile = Profile(major: protoMode == 1 ? 4 : 3) }
-        log?(CWL("自动矩阵组合 #{1}/{2}：MATCH{3} stamp回显={4} MD补字段={5} 顺序={6} 单帧={7} 合并写={8} 协议={9} 等推流={10} 节奏={11} 幂等={12}",
-                 [String(matrixIndex), String(Self.matrixCombos.count - 1),
-                  matchDouble ? "双字段" : "单字段", stampEcho ? "开" : "关",
-                  mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
-                  merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
-                  waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关") RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras) 蓝牙外设后台=\(btPeripheral) 模块周期1秒=\(modulePeriodic) 重开EA=\(reopenEA) 预发流open后=\(preAfterOpen) OX原序=\(oxOrder) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin) OX触发兜底=\(oxTrigger) 视频占位前置=\(videoBootstrap) 心跳节奏=\(heartbeatMode) 整会话重建=\(rebuildSession) 双外帧=\(dualOuter) 百度模式=\(baiduMode) 会话层=\(matrixIndex == 0 ? "百度CarLife" : matrixIndex == 1 ? "OpenXPlay" : matrixIndex == 2 ? "Crelay" : matrixIndex <= 7 ? "百度对照" : "旧矩阵")")
-        emitMatrixProgress()
-        if waitStream, !streamReady {
-            pendingWaits = 0
-            pendingHandshake = { [weak self] in self?.sendMatrixCombo(stamp: huStamp) }
-            log?(CWL("自动矩阵组合 #{1} 等CarPlay推流后再答MATCH", [String(matrixIndex)]))
-            return
-        }
-        let st = stampEcho ? huStamp : 0
-        let match = matchDouble ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                                : CarLifeProtoWriter().number(1, 1).data
-        sendVideoBootstrap()
-        if matchOnly {
-            send(1, 65538, match, stamp: st)
-            if silence15 {
-                matrixSilenceUntil = .now() + 15; matrixSilenceRepeats = 0
-                log?(CWL("自动矩阵组合 #{1} 单发MATCH后绝对静默15秒（重发不答、不推进）", [String(matrixIndex)]))
-            }
-            return
-        }
-        sendBatch(match: match, stamp: st, order: order, paced: paced)
+        send(1, 65538, match)
+        send(1, 65563)
+        send(1, 65560)
+        sendDevice()
+        let finish: () -> Void = { [weak self] in self?.sendModuleStatus() }
+        if let scheduleAfter { scheduleAfter(0.5, finish) } else { finish() }
+        log?(CWL("Crelay会话层：MATCH→FOREGROUND→SCREEN_ON→MD_INFO，MODULE+500ms"))
     }
 
     private func established(reason: String) {
@@ -1446,21 +950,9 @@ final class CarLifeSession {
 
     private func sendDevice(stamp: Int = 0) {
         guard !deviceSent else { return }
-        var w = CarLifeProtoWriter().text(1, "Android")
-        if effectiveMDFull ?? UserDefaults.standard.bool(forKey: "duylDiagMDInfoFull") {
-            // Diagnostic: fill optional CarlifeDeviceInfo string fields.
-            w = w.text(2, "DuylCarPlay").text(3, "unknown").text(5, "arm64-v8a")
-                 .text(6, "DuylCarPlay").text(7, "DuylCarPlay").text(8, "DuylCarPlay/Relay")
-                 .text(9, "DuylCarPlay").text(10, "DuylCarPlay").text(11, "1")
-                 .text(12, Self.brand).text(15, "Relay").text(16, "unknown")
-                 .text(21, "REL").text(22, "1").text(23, "1")
-        }
-        // 1.6.2: MD_INFO field24 version variants 0=custom(4.0.0) 1=2.0.0
-        // (match HU declaration) 2=omit field entirely.
-        let mdVersion = effectiveMDVersion ?? UserDefaults.standard.integer(forKey: "duylDiagMDVersion")
-        w = w.text(4, Self.brand).text(14, Self.model).text(20, Self.sdk)
-        if mdVersion == 1 { w = w.text(24, "2.0.0") }
-        else if mdVersion != 2 { w = w.text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0") }
+        let w = CarLifeProtoWriter().text(1, "Android")
+            .text(4, Self.brand).text(14, Self.model).text(20, Self.sdk)
+            .text(24, UserDefaults.standard.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0")
         send(1, 65540, w.data, stamp: stamp)
         deviceSent = true
     }
@@ -1479,28 +971,6 @@ final class CarLifeSession {
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
-    }
-
-    /// 1.6.2 experiment: feature-config flags early (normally only after
-    /// auth 98380). Same payload as the post-auth send; timing is the variable.
-    private func sendFeatureConfig() {
-        let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
-        var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
-        for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
-        send(1, 65617, writer.data)
-    }
-
-    /// 1.6.2 experiment: content sent at EA open, before HU version frame
-    /// (ours normally sends nothing first). 1=FOREGROUND+SCREEN_ON,
-    /// 2=MODULE_STATUS, 3=MATCH single-field.
-    func sendPreHandshake(mode: Int) {
-        switch mode {
-        case 1: send(1, 65563); send(1, 65560)
-        case 2: sendModuleStatus(force: true)
-        case 3: send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-        default: return
-        }
-        log?(CWL("握手前预发模式 {1}（EA 打开即发，不等车机版本帧）", [String(mode)]))
     }
 
     // MARK: Video
@@ -1575,21 +1045,13 @@ final class CarLifeSession {
 
     func tick() {
         guard active, profile != nil else { return }
-        // 1.6.3 B: MODULE_STATUS resent every 1 s tick until authenticated.
-        if effectiveModulePeriodic ?? UserDefaults.standard.bool(forKey: "duylDiagModulePeriodic"), !authenticated {
-            sendModuleStatus(force: true)
-        }
         // MD_INFO goes out in the start batch right after MATCH (1.5.0);
         // tick only handles heartbeat/keyframe refresh.
         let now = DispatchTime.now().uptimeNanoseconds
-        // 1.6.4 G: heartbeat cadence 0=1s default, 1=5s, 2=off
-        // (OpenXPlay heartbeat timeout 15000 ms; ours 1 s).
-        let heartbeatInterval: UInt64 = heartbeatMode == 1 ? 5_000_000_000 : 1_000_000_000
-        // 1.7.1: heartbeat due on its own clock (tick is 1 s; 0.9x
-        // threshold lands one heartbeat per tick, not every other).
-        let heartbeatDue = heartbeatMode != 2
-            && (lastHeartbeatAt == nil
-                || now - lastHeartbeatAt!.uptimeNanoseconds >= heartbeatInterval * 9 / 10)
+        // 心跳每 1 秒（OpenXPlay 超时 15000 ms）；0.9x 阈值让每 tick
+        // 落一拍，不隔拍（1.7.1）。
+        let heartbeatDue = lastHeartbeatAt == nil
+            || now - lastHeartbeatAt!.uptimeNanoseconds >= 900_000_000
         if oxTriggerOn {
             // 1.6.4 E tick fallbacks: heartbeat not gated on authenticated;
             // legacy MD +2 s no video -> 65642; current 3 s no challenge
@@ -1598,11 +1060,11 @@ final class CarLifeSession {
             let age = versionAt.map { Double(now - $0.uptimeNanoseconds) / 1e9 } ?? 0
             if profile == .legacy, deviceSent, !streaming, age >= 2, !oxTick65642Sent {
                 oxTick65642Sent = true; send(1, 65642)
-                log?(CWL("实验E：legacy MD后2秒无视频，tick兜底发65642"))
+                log?(CWL("OpenXPlay会话层：legacy MD后2秒无视频，tick兜底发65642"))
             }
             if profile == .current, !authAnswered, age >= 3, !oxTick65611Sent {
                 oxTick65611Sent = true; send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-                log?(CWL("实验E：current 3秒无挑战，tick兜底发65611"))
+                log?(CWL("OpenXPlay会话层：current 3秒无挑战，tick兜底发65611"))
             }
         } else if heartbeatDue {
             // 1.7.1 (after-hit.md #2): heartbeat ungated. Baidu
@@ -1630,23 +1092,18 @@ final class CarLifeSession {
     @discardableResult
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), stamp: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
-        // 1.7.0: ch1 inner-header 2nd field = type (Baidu wire):
-        // MATCH 65538 -> 2, other phone-initiated control frames -> 3
-        // (mode 4: all 3). Media channels untouched. Mode 0/6 keep
-        // the caller's stamp (old baseline / stamp-echo diagnostics).
-        // 1.7.1 (after-hit.md #6) type exceptions, confirmed in all
-        // three apps: FEATURE_CONFIG 65617 -> 1, AUTHEN_RESULT
-        // 65611 -> 2, metadata 65589 (0x10035) -> 0.
+        // ch1 内帧第二字段是 type 不是 stamp（百度/OpenXPlay/
+        // Crelay 三家一致，1.7.0 确证）：MATCH 65538 -> 2，其余
+        // 主动控制帧 -> 3；例外 FEATURE_CONFIG 65617 -> 1、
+        // AUTHEN_RESULT 65611 -> 2、metadata 65589 -> 0。
+        // 媒体通道不动，保留调用方 stamp。
         var wireStamp = stamp
-        if channel == 1, (1...5).contains(baiduMode) {
-            if baiduMode == 4 { wireStamp = 3 }
-            else {
-                switch id {
-                case 65538, 65611: wireStamp = 2
-                case 65617: wireStamp = 1
-                case 65589: wireStamp = 0
-                default: wireStamp = 3
-                }
+        if channel == 1 {
+            switch id {
+            case 65538, 65611: wireStamp = 2
+            case 65617: wireStamp = 1
+            case 65589: wireStamp = 0
+            default: wireStamp = 3
             }
         }
         do {

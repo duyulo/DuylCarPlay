@@ -4,7 +4,7 @@
 
 DuylCarPlay 是 Duyl 自用的 iPhone 直连 CarPlay App：不加盒子、不加中继设备，iPhone 本身同时扮演无线 CarPlay 车机和百度 CarLife 手机端，把 CarPlay 画面经 USB 有线送进只支持有线百度 CarLife 的原厂车机。
 
-目标车机：第十一代思域（Alpine 车机 `01.000.330`），仅有线百度 CarLife，数据口为前排左侧 USB。当前版本 **1.7.2（build 62）**，Bundle ID `com.duyl.carplay`。
+目标车机：第十一代思域（Alpine 车机 `01.000.330`），仅有线百度 CarLife，数据口为前排左侧 USB。当前版本 **1.8.3（build 66）**，Bundle ID `com.duyl.carplay`。
 
 > 本项目是个人自用实验项目，不是通用 CarPlay 盒子方案，不保证其他车型/车机可用。底座为 [xmz28/CarWithin](https://github.com/xmz28/CarWithin)（AGPL-3.0-only），有线 CarLife 会话层对照百度 CarLife、OpenXPlay、Crelay 三个已实车验证的实现移植/校准。
 
@@ -30,7 +30,7 @@ DuylCarPlay 拿到 CarPlay 视频/触控
 ## 当前状态
 
 - **内帧头 type 字段已通**：CarLife 内帧头第二字段是 type 不是时间戳——应答帧（MATCH 等）写 `type=2`，主动帧写 `type=3`（例外：metadata `0`、FEATURE_CONFIG `1`、AUTHEN_RESULT `2`）。此前一直写 `0`，车机只重复发版本帧（98305）不推进握手；改对后握手推进。这是本项目卡了最久的一个点，细节见 [DUYLCARPLAY.md](DUYLCARPLAY.md)。
-- **三会话层**：App 内置百度 CarLife / OpenXPlay / Crelay 三套会话层实现，可手动切换对照（设置里「会话层」，切换自动关自动矩阵，重启生效），也可开自动矩阵逐组自动试、命中即停。默认自动矩阵开、调试模式开，矩阵前三组即三会话层，其后为百度对照组与旧 91 组矩阵，共 99 组。
+- **三会话层 + 自动切换**：App 内置百度 CarLife / OpenXPlay / Crelay 三套会话层实现。设置里「会话层」默认**自动**：连不上自动切下一层（百度→OpenXPlay→Crelay，上次成功层优先），也可手动固定一层（重启生效）。诊断自动矩阵与 type 模式已于 1.8.3 删除，type 写法固定为三家一致的正确值。
 - 1.7.1 起补 98307/98343 兜底（FG+MODULE 每轮握手发一次）；1.7.2 补 statistic 链与 DATA_SUBSCRIBE（0x18043）应答。
 - 每版发布前先跑模拟车机完整握手自验证 + IPA 核对（包名/版本/身份三件套），全 PASS 才上实车。模拟通过不等于实车通过，实车结论以车机日志为准。
 
@@ -41,11 +41,11 @@ DuylCarPlay 拿到 CarPlay 视频/触控
 3. **插 USB**：数据线插思域前排**左侧** USB 口（数据口；右侧口只充电）。
 4. **选输出**：App 设置「当前输出」选 **CarLife 有线（USB）**（菜单第一项，默认即此项）。
 5. **启动**：点「启动 CarPlay」，车机上打开百度 CarLife。握手推进后车机显示 CarPlay 画面，可触控。
-6. **看日志**：调试模式默认开，主页有矩阵进度条；出问题导出诊断日志，日志里有每组组合参数、车机命令 id 与命中标记。
+6. **看日志**：出问题导出诊断日志，日志里有会话层尝试/切换记录与车机命令 id。连接成功时主页有绿色横幅提示。
 
 常见卡点：
 
-- 车机只重复版本帧、不出画：多半是会话层/type 问题，确认自动矩阵在跑或手动切会话层对照；别改 Wi-Fi，数据不在 Wi-Fi 上。
+- 车机只重复版本帧、不出画：自动会话层会逐层切换；三层均未连通时看日志里每层的失败判定。别改 Wi-Fi，数据不在 Wi-Fi 上。
 - 插线无反应：确认插的是左侧数据口、线能传数据；换口/换线先于改设置。
 - CarPlay 起不来：确认 iPhone 已加入 Wi-Fi 且预设一致；无线 CarPlay 会话不成立时有线端没有画面可送。
 

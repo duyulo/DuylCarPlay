@@ -193,19 +193,183 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
-    // 1.6.2 auto-matrix progress (home): label + bar + detail, hidden until matrix runs.
-    private let matrixProgressStack = UIStackView()
-    private let matrixProgressTitle = UILabel()
-    private let matrixProgressBar = UIProgressView(progressViewStyle: .bar)
-    private let matrixProgressDetail = UILabel()
-    // 1.6.2 self-stop guard: while the auto-matrix is running (started, not
-    // hit/finished/hold-restart), non-manual stop() calls are refused and
-    // logged instead of killing the matrix mid-run (1.5.8 stopped itself at
-    // combo #31 with no preceding log line). Manual stop stays available:
-    // the start/stop button (toggleReceiver) and an explicit restart.
-    private var matrixGuardActive = false
-    private var matrixAutoRestartScheduled = false
-    private var matrixGuardTimer: Timer?
+    // 1.8.3 自动会话层：stored 3=自动。连不上自动切下一层
+    // （百度→OpenXPlay→Crelay，上次成功层优先），全程 App 内停启；
+    // 独立标志 allowAutoLayerRestart 做 App 内停启，手动选具体层
+    // 时绝不自动切换。失败判定：已收到车机 98305 后 12 秒未收到
+    // 98313 且未发出首帧，或 98305 重复达 4 次仍未推进；未收到
+    // 98305（没插线/车机未开 CarLife）不判失败、不切换。
+    private var autoLayerActive = false
+    private var autoLayerOrder: [Int] = []
+    private var autoLayerAttemptIndex = 0
+    private var autoLayerCurrent: Int?
+    private var autoLayerSaw98305 = false
+    private var autoLayerRepeat98305 = 0
+    private var autoLayerSaw98313 = false
+    private var autoLayerSucceeded = false
+    private var autoLayerDeadline: DispatchWorkItem?
+    private var autoLayerSwitchRestartPending = false
+    private var autoLayerRestartScheduled = false
+
+    private func sessionLayerName(_ layer: Int) -> String {
+        layer == 1 ? "OpenXPlay" : layer == 2 ? "Crelay" : CWL("百度CarLife")
+    }
+    /// UI 顺序 自动/百度/OpenXPlay/Crelay ↔ 存储值 3/0/1/2。
+    private func sessionLayerUIIndex(forStored stored: Int) -> Int {
+        stored == 3 ? 0 : min(2, max(0, stored)) + 1
+    }
+    private func storedSessionLayer(forUIIndex index: Int) -> Int {
+        index == 0 ? 3 : min(2, max(0, index - 1))
+    }
+    /// Underlying factors for one concrete layer (0/1/2); does not touch
+    /// the stored duylSessionLayer selection (auto stays 3 while trying).
+    private func applyConcreteSessionLayerFactors(_ layer: Int) {
+        let d = UserDefaults.standard
+        let ox = layer == 1, crelay = layer == 2
+        // 当前实际试的层（自动模式存储值保持 3，靠此键区分）；
+        // 内帧 type 写法由它决定：百度层走百度批序，其余层走
+        // type 表+旧批序（见 CarLifeSession.sendBatch）。
+        d.set(layer, forKey: "duylSessionLayerCurrent")
+        d.set(ox, forKey: "duylLayerOXOrder")
+        d.set(ox, forKey: "duylLayerOXIdent")
+        d.set(ox, forKey: "duylLayerOXMainLoop")
+        d.set(ox, forKey: "duylLayerOXTrigger")
+        d.set(crelay, forKey: "duylLayerSplitWrite")
+        d.set(crelay, forKey: "duylLayerWaitStream")
+        d.set(crelay, forKey: "duylLayerRunLoopCommon")
+    }
+    private func autoLayerStatusText() -> String {
+        CWL("自动会话层：正在试 {1}（{2}/3）",
+            [sessionLayerName(autoLayerCurrent ?? 0), String(autoLayerAttemptIndex + 1)])
+    }
+    private func cancelAutoLayerState() {
+        autoLayerDeadline?.cancel(); autoLayerDeadline = nil
+        autoLayerActive = false
+        autoLayerSwitchRestartPending = false
+        autoLayerRestartScheduled = false
+    }
+    /// Called at every receiver start. Fresh start builds the try order
+    /// (last-good layer first, then 百度→OpenXPlay→Crelay without
+    /// repeats); an auto-switch restart keeps order/index. Manual layer
+    /// Manual concrete layer: auto layer stays out entirely.
+    private func beginAutoLayerAttemptIfNeeded() {
+        let d = UserDefaults.standard
+        guard modeControl.selectedSegmentIndex == 1, outputMode == .carLifeWired,
+              d.integer(forKey: "duylSessionLayer") == 3 else {
+            autoLayerActive = false
+            autoLayerSwitchRestartPending = false
+            return
+        }
+        if autoLayerSwitchRestartPending, !autoLayerOrder.isEmpty {
+            autoLayerSwitchRestartPending = false
+        } else {
+            var order = [0, 1, 2]
+            if let lastGood = d.object(forKey: "duylSessionLayerLastGood") as? Int,
+               (0...2).contains(lastGood) {
+                order = [lastGood] + order.filter { $0 != lastGood }
+            }
+            autoLayerOrder = order
+            autoLayerAttemptIndex = 0
+            log(CWL("自动会话层：本轮顺序 {1}",
+                    [order.map { sessionLayerName($0) }.joined(separator: " → ")]))
+        }
+        autoLayerActive = true
+        autoLayerCurrent = autoLayerOrder[autoLayerAttemptIndex]
+        autoLayerSaw98305 = false; autoLayerRepeat98305 = 0
+        autoLayerSaw98313 = false; autoLayerSucceeded = false
+        autoLayerDeadline?.cancel(); autoLayerDeadline = nil
+        applyConcreteSessionLayerFactors(autoLayerCurrent ?? 0)
+        statusLabel.text = autoLayerStatusText()
+        updateCarLifeStatus(autoLayerStatusText())
+        log(autoLayerStatusText())
+    }
+    /// 98305/98313 signals from CarLifeSession (main thread). No 98305
+    /// yet = cable/head unit not ready: keep waiting, never switch.
+    private func handleCarLifeHandshakeEvent(_ messageID: Int) {
+        guard autoLayerActive, running, !autoLayerSucceeded else { return }
+        if messageID == 98313 {
+            autoLayerSaw98313 = true
+            autoLayerDeadline?.cancel(); autoLayerDeadline = nil
+            log(CWL("自动会话层：{1} 已收到 98313 推流请求，握手推进，不再判失败",
+                    [sessionLayerName(autoLayerCurrent ?? 0)]))
+            return
+        }
+        guard messageID == 98305, !autoLayerSaw98313 else { return }
+        if !autoLayerSaw98305 {
+            autoLayerSaw98305 = true
+            statusLabel.text = autoLayerStatusText()
+            updateCarLifeStatus(autoLayerStatusText())
+            log(CWL("自动会话层：{1} 已收到车机 98305，12 秒内未推流判失败",
+                    [sessionLayerName(autoLayerCurrent ?? 0)]))
+            let attempt = autoLayerAttemptIndex
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.autoLayerActive, self.running,
+                      self.autoLayerAttemptIndex == attempt,
+                      self.autoLayerSaw98305, !self.autoLayerSaw98313,
+                      !self.autoLayerSucceeded else { return }
+                self.failAutoLayerAttempt(reason: CWL("收到 98305 后 12 秒未收到 98313 且未发出首帧"))
+            }
+            autoLayerDeadline = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
+        } else {
+            autoLayerRepeat98305 += 1
+            log(CWL("自动会话层：{1} 车机重复发 98305 第 {2} 次",
+                    [sessionLayerName(autoLayerCurrent ?? 0), String(autoLayerRepeat98305)]))
+            if autoLayerRepeat98305 >= 4 {
+                failAutoLayerAttempt(reason: CWL("收到 98305 后车机重复发 98305 达 4 次仍未推进"))
+            }
+        }
+    }
+    private func failAutoLayerAttempt(reason: String) {
+        guard autoLayerActive, !autoLayerSucceeded, !autoLayerRestartScheduled else { return }
+        autoLayerDeadline?.cancel(); autoLayerDeadline = nil
+        let failed = autoLayerCurrent ?? 0
+        log(CWL("自动会话层：{1} 判定失败（{2}）", [sessionLayerName(failed), reason]))
+        guard autoLayerAttemptIndex + 1 < autoLayerOrder.count else {
+            autoLayerActive = false
+            statusLabel.text = CWL("三会话层均未连通")
+            updateCarLifeStatus(CWL("三会话层均未连通，可手动重新启动再试一轮"))
+            log(CWL("自动会话层：三层均未连通，停在 {1}，不循环；手动重新启动可再试一轮",
+                    [sessionLayerName(failed)]))
+            return
+        }
+        autoLayerAttemptIndex += 1
+        let next = autoLayerOrder[autoLayerAttemptIndex]
+        autoLayerCurrent = next
+        applyConcreteSessionLayerFactors(next)
+        log(CWL("自动会话层：切换到 {1}（{2}/3），App 内自动停启",
+                [sessionLayerName(next), String(autoLayerAttemptIndex + 1)]))
+        autoLayerSwitchRestartPending = true
+        autoLayerRestartScheduled = true
+        stop(reason: "自动会话层切换到" + sessionLayerName(next), allowAutoLayerRestart: true)
+        statusLabel.text = autoLayerStatusText()
+        updateCarLifeStatus(autoLayerStatusText())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.autoLayerRestartScheduled = false
+            guard !self.running, self.autoLayerSwitchRestartPending else { return }
+            self.log(CWL("自动会话层：自动重新启动，试 {1}", [self.sessionLayerName(next)]))
+            self.startReceiverAfterWiFiCheck()
+        }
+    }
+    /// First frame sent to the head unit (existing 连接成功 trigger):
+    /// remember the winning layer so auto mode tries it first next time.
+    private func noteCarLifeFirstFrameForSessionLayer() {
+        let d = UserDefaults.standard
+        guard outputMode == .carLifeWired else { return }
+        let stored = d.integer(forKey: "duylSessionLayer")
+        let layer = stored == 3 ? autoLayerCurrent
+                                 : ((0...2).contains(stored) ? stored : nil)
+        guard let layer else { return }
+        autoLayerSucceeded = true
+        autoLayerDeadline?.cancel(); autoLayerDeadline = nil
+        d.set(layer, forKey: "duylSessionLayerLastGood")
+        log(CWL("会话层成功：{1} 首帧已发往车机，已记为上次成功层", [sessionLayerName(layer)]))
+        if autoLayerActive {
+            autoLayerActive = false
+            log(CWL("自动会话层：{1} 连通成功，停止自动切换", [sessionLayerName(layer)]))
+        }
+    }
     private let startupHint = UILabel()
     private var startupHintTask: DispatchWorkItem?
     private var startupHintGeneration = UUID()
@@ -257,115 +421,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 车机协议：0 自动 / 1 MyLife 4.x（认证）/ 2 MyLife 3.x（不认证），参考 OpenXPlay 设置
     private let carLifeProtocolControl = ChoiceMenu(items: [CWL("自动"), CWL("MyLife 4.x"), CWL("MyLife 3.x（不认证）")])
     private let carLifeCustomVersionField = UITextField()
-    /// 1.8.0 精简诊断：只保留会话层 / type 模式 / 自动矩阵三个入口。
-    /// 会话层：0 百度CarLife（默认）/ 1 OpenXPlay / 2 Crelay。
-    private let sessionLayerControl = ChoiceMenu(items: [CWL("百度CarLife"), CWL("OpenXPlay"), CWL("Crelay")])
-    /// type 模式（duylDiagBaiduMode）：0 关闭(stamp=0) / 1 百度完整（默认）/
-    /// 2 百度无模块 / 3 百度仅MATCH / 4 全type3 / 5 type表+旧批序 / 6 旧基准。
-    private let diagTypeModeControl = ChoiceMenu(items: [CWL("关闭(stamp=0)"), CWL("百度完整(默认)"), CWL("百度无模块"), CWL("百度仅MATCH"), CWL("全type3"), CWL("type表+旧批序"), CWL("旧基准")])
-    private let diagAutoMatrixSwitch = UISwitch()
+    /// 会话层存储值：3 自动（默认，连不了自动切下一层）/ 0 百度CarLife /
+    /// 1 OpenXPlay / 2 Crelay；UI 顺序把「自动」放第一。
+    private let sessionLayerControl = ChoiceMenu(items: [CWL("自动"), CWL("百度CarLife"), CWL("OpenXPlay"), CWL("Crelay")])
     private let carLifeAddressField = UITextField()
     private let carLifeStatus = StatusLabel()
     private func updateCarLifeStatus(_ message: String) {
         carLifeStatus.text = message
         carLifeCardStatus.text = message
-    }
-    /// Home auto-matrix progress: current/total, bar, percent, ETA; hit highlighted.
-    private func updateMatrixProgress(_ p: MatrixProgress) {
-        matrixProgressStack.isHidden = false
-        if p.hit || p.finished || p.holdRestart {
-            disarmMatrixGuard(reason: p.hit ? "矩阵命中" : p.finished ? "矩阵跑完" : "实验组需重启")
-        } else {
-            armMatrixGuard()
-        }
-        let green = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
-        if p.hit {
-            matrixProgressTitle.text = CWL("★★★ 自动矩阵命中组合 #{1} ★★★", [String(p.current)])
-            matrixProgressTitle.textColor = green
-            matrixProgressBar.progressTintColor = green
-            matrixProgressBar.setProgress(1, animated: true)
-            matrixProgressStack.backgroundColor = green.withAlphaComponent(0.22)
-            matrixProgressDetail.text = CWL("车机已发新命令，握手推进中（第 {1}/{2} 组）", [String(p.current + 1), String(p.total)])
-        } else if p.finished {
-            matrixProgressTitle.text = CWL("自动矩阵 {1} 组全部跑完，未命中", [String(p.total)])
-            matrixProgressTitle.textColor = .systemOrange
-            matrixProgressBar.progressTintColor = .systemOrange
-            matrixProgressBar.setProgress(1, animated: true)
-            matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            matrixProgressDetail.text = p.skipped >= 0
-                ? CWL("组合 #{1} 无首包跳过（未测），导出日志发给臣判读", [String(p.skipped)])
-                : CWL("导出日志发给臣判读")
-        } else if p.holdRestart {
-            matrixProgressTitle.text = CWL("自动矩阵组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
-            matrixProgressTitle.textColor = .systemOrange
-            matrixProgressBar.progressTintColor = .systemOrange
-            matrixProgressBar.setProgress(p.fraction, animated: true)
-            matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            matrixProgressDetail.text = p.skipped >= 0
-                ? CWL("组合 #{1} 无首包跳过（未测）：App 内自动停启，自动从组合 #{2} 继续，请勿退出",
-                      [String(p.skipped), String(p.current)])
-                : CWL("实验组需重启会话：App 内自动停启，自动从本组继续，请勿退出")
-            scheduleMatrixAutoRestart(combo: p.current)
-        } else {
-            matrixProgressTitle.text = CWL("自动矩阵测试中 组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
-            matrixProgressTitle.textColor = .white
-            matrixProgressBar.progressTintColor = green
-            matrixProgressBar.setProgress(p.fraction, animated: true)
-            matrixProgressStack.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-            let eta = p.etaSeconds >= 60 ? CWL("约 {1} 分 {2} 秒", [String(p.etaSeconds / 60), String(p.etaSeconds % 60)])
-                                         : CWL("约 {1} 秒", [String(p.etaSeconds)])
-            matrixProgressDetail.text = CWL("第 {1}/{2} 组，预计剩余 {3}，请勿拔线", [String(p.current + 1), String(p.total), eta])
-        }
-    }
-    /// 1.6.7: matrix session-factor combos restart in-app. Previously
-    /// the user had to stop/start manually (and in practice quit and
-    /// reopen the app when it stuck). Now: stop, wait for EA release,
-    /// start again; resume index already persisted by the session.
-    private func scheduleMatrixAutoRestart(combo: Int) {
-        guard running, !matrixAutoRestartScheduled else { return }
-        matrixAutoRestartScheduled = true
-        log(CWL("自动矩阵实验组 #{1}：App 内自动停启续跑（无需退出重开）", [String(combo)]))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            self.stop(reason: "自动矩阵实验组自动停启", allowMatrixRestart: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self else { return }
-                self.matrixAutoRestartScheduled = false
-                guard !self.running else { return }
-                self.log(CWL("自动矩阵实验组：自动重新启动，续跑组合 #{1}", [String(combo)]))
-                self.startReceiverAfterWiFiCheck()
-            }
-        }
-    }
-    /// Matrix keep-alive: idle timer off, silent-audio keep-alive held, and a
-    /// 5 s watchdog that re-asserts both (a route change / session reset can
-    /// silently drop either; BackgroundKeepAlive has its own 2 s watchdog,
-    /// this one covers the switch being off and the idle timer).
-    private func armMatrixGuard() {
-        guard running else { return }
-        if !matrixGuardActive {
-            matrixGuardActive = true
-            log(CWL("自动矩阵保活已开启：非手动停止将被拦截并记录来源"))
-        }
-        UIApplication.shared.isIdleTimerDisabled = true
-        if !keepAlive.isRunning { keepAlive.start() }
-        guard matrixGuardTimer == nil else { return }
-        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self, self.matrixGuardActive, self.running else { return }
-            UIApplication.shared.isIdleTimerDisabled = true
-            if !self.keepAlive.isRunning {
-                self.log(CWL("自动矩阵保活：后台保持已掉线，正在恢复"))
-                self.keepAlive.start()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        matrixGuardTimer = timer
-    }
-    private func disarmMatrixGuard(reason: String) {
-        guard matrixGuardActive || matrixGuardTimer != nil else { return }
-        matrixGuardActive = false
-        matrixGuardTimer?.invalidate(); matrixGuardTimer = nil
-        log(CWL("自动矩阵保活已解除（{1}）", [reason]))
     }
     struct DisplayPlan: Equatable {
         var width: Int; var height: Int; var fps: Int; var codec: VideoCodec; var iconWidthMM: Int
@@ -553,43 +616,46 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // 1.8.0 默认可连接：自动矩阵关、调试关、百度会话层默认、
-        // Wi-Fi 预设默认（WiFiPresetStore 种子 DuylCar-DVR）。
-        // 一次性迁移清掉旧版残留的诊断开关（手动开关已删，只保留
-        // 会话层/自动矩阵/type 模式），避免旧实验值影响默认连接；
-        // 之后用户在设置里改的值不再被覆盖。
-        UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": false,
-                                                  "debugModeEnabled": false,
-                                                  "duylDiagBaiduMode": 1,
-                                                  "duylSessionLayer": 0])
+        // 1.8.0 默认可连接：调试关、Wi-Fi 预设默认（WiFiPresetStore
+        // 种子 DuylCar-DVR）；1.8.3 会话层默认自动。一次性迁移清掉
+        // 旧版残留诊断值，避免旧实验值影响默认连接；之后用户在
+        // 设置里改的值不再被覆盖。
+        UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
+                                                  "duylSessionLayer": 3])
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV180DefaultsReset")
-            d.set(false, forKey: "duylDiagAutoMatrix")
-            d.set(0, forKey: "duylDiagMatrixResumeIndex")
             let layer = min(2, max(0, d.integer(forKey: "duylSessionLayer")))
             d.set(layer, forKey: "duylSessionLayer")
-            d.set(layer == 0 ? 1 : 5, forKey: "duylDiagBaiduMode")
-            // Session-layer underlying factors (mirrors applySessionLayer).
-            d.set(layer == 1, forKey: "duylDiagOXOrder")
-            d.set(layer == 1, forKey: "duylDiagOXIdent")
-            d.set(layer == 1, forKey: "duylDiagOXMainLoop")
-            d.set(layer == 1, forKey: "duylDiagOXTrigger")
-            d.set(layer == 2, forKey: "duylDiagSplitWrite")
-            d.set(layer == 2, forKey: "duylDiagWaitStream")
-            d.set(layer == 2, forKey: "duylDiagRunLoopCommon")
-            for key in ["duylDiagStampEcho", "duylDiagMDInfoFull", "duylDiagOrderVariant",
-                        "duylDiagMatchDouble", "duylDiagMatchOnly", "duylDiagNoOuter",
-                        "duylDiagOuterLenPlus8", "duylDiagInner12", "duylDiagPacedSend",
-                        "duylDiagIdempotentMatch", "duylDiagBluetoothIdentity", "duylDiagEATiming",
-                        "duylDiagPublishMode", "duylDiagPreHandshake", "duylDiagModuleTiming",
-                        "duylDiagMDVersion", "duylDiagEarlyExtras", "duylDiagBTPeripheral",
-                        "duylDiagModulePeriodic", "duylDiagReopenEA", "duylDiagPreAfterOpen",
-                        "duylDiagOXPlugin", "duylDiagVideoBootstrap", "duylDiagHeartbeatMode",
-                        "duylDiagRebuildSession", "duylDiagDualOuter"] {
+            LocalDiagnosticLog.isDebugModeEnabled = false
+        }
+        // 1.8.3 自动会话层：一次性默认切到自动（3），之后用户手动
+        // 选择持久保存，不再覆盖。底层因素先按上次成功层（无则百度）摆好。
+        if !UserDefaults.standard.bool(forKey: "duylV183AutoLayerDefault") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV183AutoLayerDefault")
+            d.set(3, forKey: "duylSessionLayer")
+            let lastGood = d.object(forKey: "duylSessionLayerLastGood") as? Int
+            let first = lastGood.flatMap { (0...2).contains($0) ? $0 : nil } ?? 0
+            applyConcreteSessionLayerFactors(first)
+        }
+        // 1.8.3 删除自动矩阵与 type 模式：一次性清掉全部旧诊断键
+        // （含矩阵续跑/有效值/已应用标记与 type 模式键），再按当前
+        // 会话层选择重摆底层因素，残留值不再影响连接。
+        if !UserDefaults.standard.bool(forKey: "duylV183MatrixTypeRemoved") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV183MatrixTypeRemoved")
+            for key in d.dictionaryRepresentation().keys where key.hasPrefix("duylDiag") {
                 d.removeObject(forKey: key)
             }
-            LocalDiagnosticLog.isDebugModeEnabled = false
+            let stored = d.integer(forKey: "duylSessionLayer")
+            if stored == 3 {
+                let lastGood = d.object(forKey: "duylSessionLayerLastGood") as? Int
+                applyConcreteSessionLayerFactors(
+                    lastGood.flatMap { (0...2).contains($0) ? $0 : nil } ?? 0)
+            } else {
+                applyConcreteSessionLayerFactors(min(2, max(0, stored)))
+            }
         }
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
@@ -710,22 +776,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPresetRow.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         wifiPresetRow.layer.cornerRadius = 22; wifiPresetRow.layer.cornerCurve = .continuous
         wifiPresetRow.addAction(UIAction { [weak self] _ in self?.revealSettings(wifi: true) }, for: .touchUpInside)
-        matrixProgressTitle.font = .systemFont(ofSize: 17, weight: .semibold); matrixProgressTitle.textColor = .white
-        matrixProgressTitle.numberOfLines = 0
-        matrixProgressBar.progressTintColor = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 1)
-        matrixProgressBar.trackTintColor = UIColor.white.withAlphaComponent(0.15)
-        matrixProgressBar.layer.cornerRadius = 3; matrixProgressBar.clipsToBounds = true
-        matrixProgressBar.heightAnchor.constraint(equalToConstant: 8).isActive = true
-        matrixProgressDetail.font = .preferredFont(forTextStyle: .footnote)
-        matrixProgressDetail.textColor = .secondaryLabel; matrixProgressDetail.numberOfLines = 0
-        matrixProgressStack.axis = .vertical; matrixProgressStack.spacing = 8
-        matrixProgressStack.isLayoutMarginsRelativeArrangement = true
-        matrixProgressStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
-        matrixProgressStack.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-        matrixProgressStack.layer.cornerRadius = 16; matrixProgressStack.layer.cornerCurve = .continuous
-        [matrixProgressTitle, matrixProgressBar, matrixProgressDetail].forEach { matrixProgressStack.addArrangedSubview($0) }
-        matrixProgressStack.isHidden = true
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, matrixProgressStack, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -887,13 +938,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode == .carLife || self.outputMode == .carLifeWired else { return }
             self.updateCarLifeStatus(message)
         }
-        receiver.onMatrixProgress = { [weak self] progress in
+        // 1.8.3 自动会话层判定信号：98305 到达/重复、98313 推流请求。
+        receiver.onCarLifeHandshakeEvent = { [weak self] messageID in
             guard let self else { return }
-            self.updateMatrixProgress(progress)
+            self.handleCarLifeHandshakeEvent(messageID)
         }
         // 1.8.0 连接成功提示：首帧已发往车机（车机请求画面后）时触发一次。
         receiver.onCarLifeConnected = { [weak self] in
             guard let self, self.running else { return }
+            self.noteCarLifeFirstFrameForSessionLayer()
             self.showConnectedBanner()
         }
         pictureInPicture.onLog = { [weak self] in self?.log($0) }
@@ -946,7 +999,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if self.modeControl.selectedSegmentIndex == 2 {
                 self.statusLabel.text = CWL("正在连接 iPad…")
             } else {
-                self.statusLabel.text = CWL("正在连接 CarPlay…")
+                self.statusLabel.text = self.autoLayerActive ? self.autoLayerStatusText()
+                                                              : CWL("正在连接 CarPlay…")
                 self.scheduleStartupHint()
             }
         }
@@ -1624,6 +1678,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func startReceiverAfterWiFiCheck() {
+        beginAutoLayerAttemptIfNeeded()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
             log("本机 CarPlay 启动计时：开始")
@@ -1697,41 +1752,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.sameDevice.didReceiveVideo()
                 self.updateProjectionActivity("video")
             }
-            // EA open timing (matrix session factor): 0 after pairing
-            // (default), 1 before pairing, 2 after first video frame.
-            let eaTiming = UserDefaults.standard.integer(forKey: "duylDiagEATiming")
-            let dflt = UserDefaults.standard
-            dflt.set(dflt.bool(forKey: "duylDiagBluetoothIdentity") ? 1 : 0, forKey: "duylDiagAppliedBT")
-            dflt.set(eaTiming, forKey: "duylDiagAppliedEA")
-            dflt.set(dflt.integer(forKey: "duylDiagPublishMode"), forKey: "duylDiagAppliedPublish")
-            dflt.set(dflt.bool(forKey: "duylDiagRunLoopCommon") ? 1 : 0, forKey: "duylDiagAppliedRunLoop")
-            dflt.set(dflt.integer(forKey: "duylDiagPreHandshake"), forKey: "duylDiagAppliedPreHandshake")
-            dflt.set(false, forKey: "duylDiagBTPeripheral") // permanently disabled (crash)
-            dflt.set(0, forKey: "duylDiagAppliedBTPeripheral")
-            dflt.set(dflt.bool(forKey: "duylDiagPreAfterOpen") ? 1 : 0, forKey: "duylDiagAppliedPreAfterOpen")
-            dflt.set(dflt.bool(forKey: "duylDiagReopenEA") ? 1 : 0, forKey: "duylDiagAppliedReopenEA")
-            dflt.set(dflt.bool(forKey: "duylDiagOXIdent") ? 1 : 0, forKey: "duylDiagAppliedOXIdent")
-            dflt.set(dflt.bool(forKey: "duylDiagOXMainLoop") ? 1 : 0, forKey: "duylDiagAppliedOXMainLoop")
-            dflt.set(false, forKey: "duylDiagOXPlugin") // permanently disabled (crash)
-            dflt.set(0, forKey: "duylDiagAppliedOXPlugin")
-            receiver.deferWiredStart = config.carLifeWiredEnabled && eaTiming != 1
+            // 有线 EA 打开时机：等 iAP2 配对完成（0x1D02）再打开
+            // 车机会话（Crelay 配对门），2 秒未配对先打开兜底。
+            receiver.deferWiredStart = config.carLifeWiredEnabled
             sameDevice.onIdentified = { [weak self] in
                 guard let self, self.running, self.localStartupID == startupID else { return }
-                if eaTiming == 0 {
-                    self.receiver.openWiredSession(reason: CWL("iAP2 配对完成，现在打开车机会话"))
-                }
-            }
-            if eaTiming == 2 {
-                let priorReady = receiver.onProjectionVideoReady
-                receiver.onProjectionVideoReady = { [weak self] in
-                    priorReady?()
-                    guard let self, self.running, self.localStartupID == startupID else { return }
-                    self.receiver.openWiredSession(reason: CWL("实验组：CarPlay 推流后打开车机会话"))
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                    guard let self, self.running, self.localStartupID == startupID else { return }
-                    self.receiver.openWiredSession(reason: CWL("实验组：推流后打开超时 15 秒兜底打开车机会话"))
-                }
+                self.receiver.openWiredSession(reason: CWL("iAP2 配对完成，现在打开车机会话"))
             }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
@@ -1740,7 +1766,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 var live = config; live.port = port
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
-                if config.carLifeWiredEnabled, eaTiming == 0 {
+                if config.carLifeWiredEnabled {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                         guard let self, self.running, self.localStartupID == startupID else { return }
                         self.receiver.openWiredSession(reason: CWL("iAP2 未在 2 秒内完成配对，先打开车机会话"))
@@ -1748,6 +1774,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 }
             }
             receiver.start(configuration: config, identity: identity)
+            if autoLayerActive {
+                statusLabel.text = autoLayerStatusText()
+                updateCarLifeStatus(autoLayerStatusText())
+            }
             watchStartupAddress(address)
             return
         }
@@ -1848,19 +1878,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func stop(reason: String = "未标注来源", manual: Bool = false,
                       preservingBackgroundAudio: Bool = false,
-                      preservingProjectionActivity: Bool = false, allowMatrixRestart: Bool = false) {
-        // 1.6.2: record every stop source. 1.5.8 stopped at matrix combo
-        // #31 with no preceding log line, so the trigger was unidentifiable;
-        // from now on the log always names it. While the matrix guard is
-        // armed, a non-manual stop is refused (session + matrix keep
-        // running) unless it is an explicit restart / instrument recovery.
-        if matrixGuardActive, running, !manual, !preservingProjectionActivity, !allowMatrixRestart {
-            log(CWL("自动矩阵保活：已拦截非手动停止（来源={1}），矩阵继续运行", [reason]))
-            armMatrixGuard()
-            return
-        }
+                      preservingProjectionActivity: Bool = false,
+                      allowAutoLayerRestart: Bool = false) {
+        // 记录每次停止来源（1.5.8 曾无日志自停，来源无从判读）。
         log(CWL("停止 CarPlay 接收：来源={1}", [reason]))
-        disarmMatrixGuard(reason: "停止：" + reason)
+        if !allowAutoLayerRestart { cancelAutoLayerState() }
         if !preservingProjectionActivity { endProjectionActivity() }
         localStartupID = nil
         receiver.onProjectionVideoReady = nil
@@ -2058,8 +2080,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // willResignActive may have failed to start it (e.g. the session was busy); try once more
         // before deciding the session cannot survive in the background.
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
-        if matrixGuardActive { armMatrixGuard() }
-        if canRunInBackground || matrixGuardActive {
+        if canRunInBackground {
             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
@@ -2111,30 +2132,12 @@ extension ReceiverViewController {
             UserDefaults.standard.set(self.carLifeProtocolControl.selectedSegmentIndex, forKey: "duylCarLifeProtocolMode")
         }, for: .valueChanged)
         carLifeCustomVersionField.text = defaults.string(forKey: "duylCarLifeCustomVersion") ?? "4.0.0"
-        diagAutoMatrixSwitch.isOn = defaults.bool(forKey: "duylDiagAutoMatrix")
-        diagAutoMatrixSwitch.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            UserDefaults.standard.set(self.diagAutoMatrixSwitch.isOn, forKey: "duylDiagAutoMatrix")
-            if self.diagAutoMatrixSwitch.isOn {
-                self.log(CWL("自动矩阵已开：手动会话层预设本轮不生效"))
-            }
-        }, for: .valueChanged)
-        // 1.8.0: only session-layer / type-mode / auto-matrix stay exposed;
-        // the underlying experiment keys are still written by presets/matrix.
-        diagTypeModeControl.selectedSegmentIndex = min(6, max(0, defaults.integer(forKey: "duylDiagBaiduMode")))
-        diagTypeModeControl.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            let mode = self.diagTypeModeControl.selectedSegmentIndex
-            UserDefaults.standard.set(mode, forKey: "duylDiagBaiduMode")
-            UserDefaults.standard.set(false, forKey: "duylDiagAutoMatrix")
-            self.diagAutoMatrixSwitch.isOn = false
-            self.log(CWL("type 模式已切到 {1}（自动矩阵已关）", [String(describing: mode)]))
-        }, for: .valueChanged)
-        // 1.7.1 manual session-layer preset (see applySessionLayer).
-        sessionLayerControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylSessionLayer")))
+        // 1.7.1 manual session-layer preset (see applySessionLayer);
+        // 1.8.3 UI order 自动/百度/OpenXPlay/Crelay ↔ stored 3/0/1/2.
+        sessionLayerControl.selectedSegmentIndex = sessionLayerUIIndex(forStored: defaults.integer(forKey: "duylSessionLayer"))
         sessionLayerControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.applySessionLayer(self.sessionLayerControl.selectedSegmentIndex)
+            self.applySessionLayer(self.storedSessionLayer(forUIIndex: self.sessionLayerControl.selectedSegmentIndex))
         }, for: .valueChanged)
         carLifeCustomVersionField.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -2886,35 +2889,30 @@ extension ReceiverViewController {
 
     private func applySessionLayer(_ layer: Int) {
         let d = UserDefaults.standard
-        // 1.7.2 matrix/manual mutual exclusion: choosing a session
-        // layer manually turns the auto matrix off so combo #0
-        // cannot overwrite the manual preset (v171-log.md).
-        d.set(false, forKey: "duylDiagAutoMatrix")
-        diagAutoMatrixSwitch.isOn = false
+        cancelAutoLayerState()
         d.set(layer, forKey: "duylSessionLayer")
-        let ox = layer == 1, crelay = layer == 2
-        d.set(layer == 0 ? 1 : 5, forKey: "duylDiagBaiduMode")
-        d.set(ox, forKey: "duylDiagOXOrder")
-        d.set(ox, forKey: "duylDiagOXIdent")
-        d.set(ox, forKey: "duylDiagOXMainLoop")
-        d.set(ox, forKey: "duylDiagOXTrigger")
-        d.set(crelay, forKey: "duylDiagSplitWrite")
-        d.set(crelay, forKey: "duylDiagWaitStream")
-        d.set(crelay, forKey: "duylDiagRunLoopCommon")
-        diagTypeModeControl.selectedSegmentIndex = layer == 0 ? 1 : 5
-        log(CWL("会话层已切换：{1}（关自动矩阵后手动测，识别/调度重启生效）",
-                [layer == 1 ? "OpenXPlay" : layer == 2 ? "Crelay" : CWL("百度CarLife")]))
+        if layer == 3 {
+            // 自动：底层因素先按上次成功层（无则百度）摆好，启动后
+            // 连不了由自动会话层状态机逐层切换（存储值保持 3）。
+            let lastGood = d.object(forKey: "duylSessionLayerLastGood") as? Int
+            let first = lastGood.flatMap { (0...2).contains($0) ? $0 : nil } ?? 0
+            applyConcreteSessionLayerFactors(first)
+            log(CWL("会话层已切换：自动（连不了自动切下一层，从 {1} 开始，重启生效）",
+                    [sessionLayerName(first)]))
+        } else {
+            applyConcreteSessionLayerFactors(layer)
+            log(CWL("会话层已切换：{1}（识别/调度重启生效）",
+                    [sessionLayerName(layer)]))
+        }
     }
 
     private func carLifeOutputSections() -> [SettingsSection] {
         if outputMode == .carLifeWired {
             return [
-                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连行车记录仪 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。默认百度会话层、type 百度完整、自动矩阵关，可直接连接；下面三项只在连不上时才需要改。"), [
+                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连行车记录仪 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。默认自动会话层：连不了自动切下一层（百度→OpenXPlay→Crelay，上次成功层优先），可直接连接。"), [
                     .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
                     .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
-                    .control(CWL("会话层（手动切换自动关矩阵，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),
-                    .control(CWL("type 模式（内帧第二字段）"), icon: ("stethoscope", .systemOrange), diagTypeModeControl),
-                    .control(CWL("诊断：自动矩阵（全因素轮换，默认关）"), icon: ("stethoscope", .systemOrange), diagAutoMatrixSwitch),
+                    .control(CWL("会话层（自动=连不了自动切换，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),
                     .note(carLifeStatus)
                 ])
             ]

@@ -41,7 +41,8 @@ final class NativeReceiver {
     var onCarLifeState: ((String) -> Void)?
     /// Main thread: first CarPlay frame sent to the head unit.
     var onCarLifeConnected: (() -> Void)?
-    var onMatrixProgress: ((MatrixProgress) -> Void)?
+    /// Main thread: 98305/98313 handshake signals for auto session layer.
+    var onCarLifeHandshakeEvent: ((Int) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
     // NetService must be published/stopped on a thread with a run loop (main).
@@ -61,8 +62,8 @@ final class NativeReceiver {
             if configuration.carLifeWiredEnabled {
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
                 self.wiredCarLife.onState = { [weak self] in self?.onCarLifeState?($0) }
-                self.wiredCarLife.onMatrixProgress = { [weak self] in self?.onMatrixProgress?($0) }
                 self.wiredCarLife.onConnected = { [weak self] in self?.onCarLifeConnected?() }
+                self.wiredCarLife.onHandshakeEvent = { [weak self] in self?.onCarLifeHandshakeEvent?($0) }
                 self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
                 self.wiredCarLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
@@ -76,8 +77,8 @@ final class NativeReceiver {
             if configuration.carLifeEnabled {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
                 self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
-                self.carLife.onMatrixProgress = { [weak self] in self?.onMatrixProgress?($0) }
                 self.carLife.onConnected = { [weak self] in self?.onCarLifeConnected?() }
+                self.carLife.onHandshakeEvent = { [weak self] in self?.onCarLifeHandshakeEvent?($0) }
                 self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.carLife.onControl = { [weak self] in self?.press($0) }
                 self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }

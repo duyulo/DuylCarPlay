@@ -4,7 +4,7 @@
 
 DuylCarPlay is Duyl's personal iPhone-direct CarPlay app: no dongle, no relay box. The iPhone itself acts as both the wireless-CarPlay head unit and the Baidu CarLife phone side, sending the CarPlay picture over wired USB into a factory head unit that only supports wired Baidu CarLife.
 
-Target head unit: 11th-generation Honda Civic (Alpine head unit `01.000.330`), wired Baidu CarLife only, data port = left front USB. Current version **1.7.2 (build 62)**, bundle ID `com.duyl.carplay`.
+Target head unit: 11th-generation Honda Civic (Alpine head unit `01.000.330`), wired Baidu CarLife only, data port = left front USB. Current version **1.8.3 (build 66)**, bundle ID `com.duyl.carplay`.
 
 > Personal experimental project, not a general-purpose CarPlay adapter; other cars/head units are not supported. Based on [xmz28/CarWithin](https://github.com/xmz28/CarWithin) (AGPL-3.0-only); the wired CarLife session layer is ported/calibrated against three implementations proven in the real car: Baidu CarLife, OpenXPlay, and Crelay.
 
@@ -33,7 +33,7 @@ Key points:
 ## Current state
 
 - **Inner-header type field solved**: the second field of the CarLife inner header is a type, not a timestamp — reply frames (MATCH etc.) use `type=2`, proactive frames `type=3` (exceptions: metadata `0`, FEATURE_CONFIG `1`, AUTHEN_RESULT `2`). It was previously always `0`, so the head unit only repeated its version frame (98305) and never advanced the handshake; with the correct types the handshake proceeds. See [DUYLCARPLAY.md](DUYLCARPLAY.md).
-- **Three session layers**: Baidu CarLife / OpenXPlay / Crelay session-layer implementations are built in. Switch manually for comparison (Settings → session layer; switching turns the auto-matrix off, takes effect after restart), or let the auto-matrix walk the combinations and stop on a hit. Auto-matrix and debug mode default on; the first three matrix entries are the three session layers, followed by Baidu control entries and the legacy 91-combination matrix (99 total).
+- **Three session layers with auto-switching**: Baidu CarLife / OpenXPlay / Crelay session-layer implementations are built in. The session-layer setting defaults to **Auto**: if a layer cannot connect it switches to the next (Baidu → OpenXPlay → Crelay, last-good layer first); a fixed layer can also be chosen manually (takes effect after restart). The diagnostic auto-matrix and type-mode switch were removed in 1.8.3; the type field is fixed to the confirmed-correct values.
 - 1.7.1 added the 98307/98343 fallback (FG+MODULE once per handshake round); 1.7.2 added the statistic chain and the DATA_SUBSCRIBE (0x18043) reply.
 - Every release is self-verified first with a simulated head-unit full handshake plus IPA checks (bundle ID / version / identity set); only then does it go to the real car. A simulation pass is not a real-car pass — the head-unit log decides.
 
@@ -44,11 +44,11 @@ Key points:
 3. **Plug in USB**: use the **left** front USB port of the Civic (the data port; the right one is charge-only).
 4. **Pick the output**: Settings → current output → **CarLife wired (USB)** (first menu item, the default).
 5. **Start**: tap "Start CarPlay", then open Baidu CarLife on the head unit. Once the handshake advances, the head unit shows CarPlay with touch.
-6. **Logs**: debug mode is on by default and the home screen shows matrix progress; export the diagnostic log when something stalls — it records each combination's parameters, head-unit command IDs, and the hit marker.
+6. **Logs**: export the diagnostic log when something stalls — it records session-layer attempts/switches and head-unit command IDs. A green banner on the home screen confirms a successful connection.
 
 Common stalls:
 
-- Head unit repeats the version frame, no picture: session-layer/type issue — check the auto-matrix is running or switch session layers manually. Don't touch Wi-Fi; the data is not on Wi-Fi.
+- Head unit repeats the version frame, no picture: the auto session layer walks the layers; if all three fail, check each layer's failure verdict in the log. Don't touch Wi-Fi; the data is not on Wi-Fi.
 - Nothing on plug-in: confirm the left data port and a data-capable cable before changing settings.
 - CarPlay won't start: confirm the iPhone joined Wi-Fi and the preset matches; without the wireless CarPlay session there is no picture to send.
 

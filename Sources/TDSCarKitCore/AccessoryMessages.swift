@@ -84,32 +84,7 @@ public enum AccessoryMessages {
             IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 4, value: Data())]))
         return IAP2Message(id: 0x1d01, parameters: fields)
     }
-    /// EXPERIMENTAL (1.6.1, unconfirmed values): OpenXPlay identifies as a
-    /// Bluetooth accessory via identification(bluetoothMac:ssid:language:)
-    /// (binary evidence 2026-12-14; parameter values unconfirmed). Variant:
-    /// language zh-Hans, Bluetooth component first carrying the MAC, SSID
-    /// appended as WiFi component name. Downgrade path (0x1D03) unchanged.
-    public static func identificationBluetooth(name: String, deviceID: String, ssid: String,
-                                               language: String = "zh-Hans",
-                                               extension level: IdentificationExtension = .basic) throws -> IAP2Message {
-        let mac = deviceID.split(separator: ":").compactMap { UInt8($0, radix: 16) }
-        guard mac.count == 6 else { throw ProtocolError.malformed("accessory device ID") }
-        func messageList(_ ids: [UInt16]) -> Data {
-            ids.reduce(into: Data()) { $0.append(UInt8($1 >> 8)); $0.append(UInt8($1 & 0xff)) }
-        }
-        var fields = [string(0, name), string(1, "CP-Receiver-1"), string(2, "OEM"), string(3, "SN000001"),
-            string(4, "1.0.0"), string(5, "1.0.0"),
-            IAP2Parameter(id: 6, value: messageList(level.sentMessages)),
-            IAP2Parameter(id: 7, value: messageList(level.receivedMessages)),
-            IAP2Parameter(id: 8, value: Data([0])), IAP2Parameter(id: 9, value: Data([0, 0])),
-            string(12, language), string(13, language)]
-        fields.append(try group(17, [IAP2Parameter(id: 0, value: Data([0, 1])), string(1, "Bluetooth"),
-            IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 3, value: Data(mac))]))
-        fields.append(try group(24, [IAP2Parameter(id: 0, value: Data([0, 2])), string(1, ssid.isEmpty ? "WiFiCarPlay" : ssid),
-            IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 4, value: Data())]))
-        return IAP2Message(id: 0x1d01, parameters: fields)
-    }
-    /// EXPERIMENTAL (1.6.4 B): OpenXPlay identification table replica
+    /// OpenXPlay 会话层识别整表复刻 (1.6.4 B)
     /// (unknown2.md: param6 15 ids, param7 13 ids, no params 8/9/16,
     /// param10 org.openxplay.receiver group, param30 route-guidance
     /// group, param17 Bluetooth sub4 fixed MAC 02:4F:58:50:00:01,
