@@ -165,6 +165,9 @@ final class SameDeviceProbe {
         case 0x1d00: try sendIdentification(configuration)
         case 0x1d02:
             identified = true
+            // 1.6.6: identification passed, clear the OXPlugin
+            // crash-loop breaker marker (see DirectAccessoryTransport).
+            UserDefaults.standard.set(false, forKey: "duylDiagOXPluginArmed")
             onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
             if identificationLevel == .basic {
                 onLog?(CWL("本轮识别没声明 0x5000/0x5001/0x5200/0x52xx，跳过多媒体与路线引导订阅"))

@@ -55,6 +55,15 @@ final class WiredCarLifeOutput: NSObject {
     // open (re-fetching the accessory) and watchdog a silent EA session.
     private var eaOpenRetryCount = 0
     private var noFirstPacketCount = 0
+    // 1.6.6: 2026-12-15 log, stop/start then EASession creation failed
+    // 10x in a row. Root cause: closeEA only tore streams down when
+    // oxMainLoopOn was CURRENTLY on; combo #2 ran OX main-loop, matrix
+    // then wrote the switch off for #3, so #2's streams stayed scheduled
+    // on the main RunLoop, the old EASession never released the
+    // protocol, and every new EASession() returned nil. Teardown is now
+    // unconditional, and open() waits out a release grace period.
+    private var lastEACloseAt: Date?
+    private var eaReleaseWaitScheduled = false
     private var oxMainLoopOn: Bool { UserDefaults.standard.bool(forKey: "duylDiagOXMainLoop") }
 
     var onLog: ((String) -> Void)?
@@ -138,6 +147,29 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     private func open(_ acc: EAAccessory) {
+        // 1.6.6 release wait: iOS refuses a second EASession for the
+        // same protocol while the previous one is still releasing.
+        // If we closed <1.5 s ago, defer instead of burning a failure.
+        if eaSession == nil, let closed = lastEACloseAt {
+            let wait = 1.5 - Date().timeIntervalSince(closed)
+            if wait > 0 {
+                if !eaReleaseWaitScheduled {
+                    eaReleaseWaitScheduled = true
+                    log("CarLife 有线：等待旧 EA 会话释放，\(String(format: "%.1f", wait)) 秒后打开")
+                    let cid = acc.connectionID
+                    queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                        guard let self else { return }
+                        self.eaReleaseWaitScheduled = false
+                        guard self.running, self.eaSession == nil else { return }
+                        if let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                            $0.connectionID == cid && $0.protocolStrings.contains(Self.protocolName)
+                        }) { self.open(fresh) }
+                        else { self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）")) }
+                    }
+                }
+                return
+            }
+        }
         guard let ea = EASession(accessory: acc, forProtocol: Self.protocolName) else {
             // 1.6.5: never stall here (matrix resume is driven by the HU
             // 98305, which cannot arrive without an EA session). Retry
@@ -317,11 +349,21 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     private func closeEA(reason: String) {
-        if oxMainLoopOn, let ea = eaSession {
-            ea.inputStream?.remove(from: .main, forMode: .common)
-            ea.outputStream?.remove(from: .main, forMode: .common)
-            ea.inputStream?.delegate = nil; ea.outputStream?.delegate = nil
-            ea.inputStream?.close(); ea.outputStream?.close()
+        // 1.6.6: unconditional teardown (see lastEACloseAt). Reference
+        // order (OpenXPlay/Crelay teardown): unschedule both streams,
+        // nil delegates, close output then input, then release the
+        // session. Never gate this on the current scheduling mode --
+        // the mode that scheduled them may already have been switched
+        // off by the matrix for the next combo.
+        if let ea = eaSession {
+            for stream in [ea.outputStream, ea.inputStream] {
+                stream?.remove(from: .main, forMode: .common)
+                stream?.remove(from: .main, forMode: .default)
+                stream?.delegate = nil
+                stream?.close()
+            }
+            lastEACloseAt = Date()
+            log("CarLife 有线：EA 会话已释放（双流摘除+关闭，原因：\(reason)）")
         }
         oxMainScheduled = false
         // Bump generation so the old stream thread exits even if a reopen
