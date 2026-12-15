@@ -687,6 +687,10 @@ final class CarLifeSession {
     // 1.7.1 (after-hit.md): 98307/98343 fallback FG+MODULE once per
     // handshake round; heartbeat start logged once (per-frame exempt).
     private var huInfoFallbackSent = false
+    // 1.7.2 (v171-log.md): statistic chain + DATA_SUBSCRIBE answer,
+    // once per handshake round (anti-amplification).
+    private var statisticChainSent = false
+    private var dataSubscribeAnswered = false
     private var heartbeatLogged = false
     private var lastHeartbeatAt: DispatchTime?
     private var rebuildRepeatCount = 0
@@ -834,6 +838,7 @@ final class CarLifeSession {
                     // of ignoring it into a dead loop.
                     deviceSent = false
                     huInfoFallbackSent = false
+                    statisticChainSent = false; dataSubscribeAnswered = false
                     streaming = false; waitingForKeyframe = true
                     lastHeartbeatAt = nil
                     let d = UserDefaults.standard
@@ -945,22 +950,14 @@ final class CarLifeSession {
                 break
             }
             sendManualHandshake(stamp: message.stamp)
-        case 98343, 98307:
-            // 1.7.1 (after-hit.md #3/#4): log payload hex (was unlogged,
-            // content unjudgeable), move legacy established forward to
-            // HU_INFO/statistics arrival, and fall back to resending
-            // FOREGROUND+MODULE once (not the MD_INFO batch).
+        case 98307:
+            // 1.7.1 (after-hit.md #3/#4): log payload hex, move legacy
+            // established forward, FG+MODULE fallback once.
             log?(CWL("收 {1} len={2} payload={3}", [String(message.id), String(message.payload.count),
                      message.payload.map { String(format: "%02x", $0) }.joined()]))
-            if !authenticated, profile == .legacy { established(reason: CWL("车机HU_INFO/统计到达")) }
+            if !authenticated, profile == .legacy { established(reason: CWL("车机HU_INFO到达")) }
             if UserDefaults.standard.bool(forKey: "duylDiagMatchOnly") {
                 log?(CWL("E2 MATCH单帧实验中，忽略 {1} 不发 MD_INFO", [String(message.id)]))
-            } else if oxTriggerOn {
-                // 1.6.4 E: hu_info triggers OpenXPlay resume batch
-                // (MD_INFO + FOREGROUND + module schedule), not MD alone.
-                deviceSent = false; sendDevice(); send(1, 65563)
-                if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
-                log?(CWL("实验E：hu_info 触发 resume 批（MD+FG+module）"))
             } else {
                 sendDevice()
                 if !huInfoFallbackSent {
@@ -968,20 +965,41 @@ final class CarLifeSession {
                     send(1, 65563)
                     if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
                     else { sendModuleStatus(force: true) }
-                    log?(CWL("98307/98343 兜底重发 FOREGROUND+MODULE 一次"))
+                    log?(CWL("98307 兜底重发 FOREGROUND+MODULE 一次"))
                 }
             }
-        case 98316, 98344, 98345:
-            // 1.6.4 E: statistics-class inbound (unhandled before);
-            // OpenXPlay answers 65611 + feature-config and resumes.
-            if oxTriggerOn {
+        case 98343, 98344, 98316, 98345:
+            // 1.7.2 statistic chain default (v171-log.md): Baidu
+            // onHandleStatisticMessage packs MD_AUTHEN_RESULT
+            // 65611 (type2, result=1) then HU_CONFIG_REQUEST
+            // 65617 (type1, empty); CAR_DATA_SUBSCRIBE 65585
+            // (type3, empty) follows. Once per round; the old
+            // experiment-E resume batch re-sent MD+FG every round
+            // and amplified HU_INFO/statistics repeats x12.
+            log?(CWL("收统计 {1} len={2} payload={3}", [String(message.id), String(message.payload.count),
+                     message.payload.map { String(format: "%02x", $0) }.joined()]))
+            if !authenticated, profile == .legacy { established(reason: CWL("车机统计到达")) }
+            if !statisticChainSent {
+                statisticChainSent = true
                 send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-                send(1, 65617) // feature-config empty payload (A-route)
-                deviceSent = false; sendDevice(); send(1, 65563)
-                if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
-                log?(CWL("实验E：statistics id={1} 应答 65611+65617空载荷+resume批", [String(message.id)]))
+                send(1, 65617)
+                send(1, 65585)
+                log?(CWL("统计链默认：65611+65617空载荷+65585空载荷（本轮一次）"))
             } else {
-                log?(CWL("statistics类命令 id={1}（实验E关，未应答）", [String(message.id)]))
+                log?(CWL("统计链本轮已发，忽略重复 {1} 不放大", [String(message.id)]))
+            }
+        case 98371:
+            // 1.7.2 DATA_SUBSCRIBE (0x18043) answer 65604
+            // (0x10044), empty payload. Evidence: Baidu
+            // packSimpleDataMessage writes type3 empty; Crelay
+            // id-class map 0x10044->3; OpenXPlay type table gives
+            // 0 (conflict noted in v172-notes.md, type3 chosen).
+            log?(CWL("收 DATA_SUBSCRIBE 98371 len={1} payload={2}", [String(message.payload.count),
+                     message.payload.map { String(format: "%02x", $0) }.joined()]))
+            if !dataSubscribeAnswered {
+                dataSubscribeAnswered = true
+                send(1, 65604)
+                log?(CWL("DATA_SUBSCRIBE 应答 65604 空载荷 type3（本轮一次）"))
             }
         case 98376:
             try require(deviceSent, "unexpected_phase")

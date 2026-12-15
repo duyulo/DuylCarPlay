@@ -3714,6 +3714,11 @@ extension ReceiverViewController {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
+        // 1.7.2: matrix on is manual-preset exclusion counterpart.
+        diagAutoMatrixSwitch.addAction(UIAction { [weak self] _ in
+            guard let self, self.diagAutoMatrixSwitch.isOn else { return }
+            self.log(CWL("自动矩阵已开：手动会话层预设本轮不生效"))
+        }, for: .valueChanged)
         diagOXPluginSwitch.isOn = false
         diagOXPluginSwitch.isEnabled = false
         diagBTPeripheralSwitch.isEnabled = false // 1.6.8 disabled, crash // 1.6.7 permanently disabled (crash)
@@ -5788,6 +5793,11 @@ extension ReceiverViewController {
     /// batch/queue factors. Ident/main-loop apply at next start.
     private func applySessionLayer(_ layer: Int) {
         let d = UserDefaults.standard
+        // 1.7.2 matrix/manual mutual exclusion: choosing a session
+        // layer manually turns the auto matrix off so combo #0
+        // cannot overwrite the manual preset (v171-log.md).
+        d.set(false, forKey: "duylDiagAutoMatrix")
+        diagAutoMatrixSwitch.isOn = false
         d.set(layer, forKey: "duylSessionLayer")
         let ox = layer == 1, crelay = layer == 2
         d.set(layer == 0 ? 1 : 5, forKey: "duylDiagBaiduMode")
@@ -5815,7 +5825,7 @@ extension ReceiverViewController {
                 SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。"), [
                     .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
                     .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
-                    .control(CWL("会话层（关自动矩阵后手动切换，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),
+                    .control(CWL("会话层（手动切换自动关矩阵，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),
                     .control(CWL("诊断：stamp回显"), icon: ("stethoscope", .systemOrange), diagStampEchoSwitch),
                     .control(CWL("诊断：MD_INFO补字段"), icon: ("stethoscope", .systemOrange), diagMDInfoFullSwitch),
                     .control(CWL("诊断：整包顺序"), icon: ("stethoscope", .systemOrange), diagOrderControl),
