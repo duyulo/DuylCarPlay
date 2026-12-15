@@ -79,6 +79,7 @@ final class WiredCarLifeOutput: NSObject {
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onConnected: (() -> Void)?
     var onMatrixProgress: ((MatrixProgress) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
@@ -256,6 +257,7 @@ final class WiredCarLifeOutput: NSObject {
         session.log = { [weak self] in self?.log("CarLife 有线 \($0)") }
         session.onState = { [weak self] in self?.state($0) }
         session.onMatrixProgress = { [weak self] p in DispatchQueue.main.async { self?.onMatrixProgress?(p) } }
+        session.onConnected = { [weak self] in DispatchQueue.main.async { self?.onConnected?() } }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }

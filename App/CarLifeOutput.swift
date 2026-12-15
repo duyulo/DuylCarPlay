@@ -49,6 +49,9 @@ final class CarLifeOutput {
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    /// 1.8.0: first video frame actually sent to the head unit
+    /// (after it requested the picture); UI shows 连接成功 once.
+    var onConnected: (() -> Void)?
     var onMatrixProgress: ((MatrixProgress) -> Void)?
     /// Every finger the head unit holds, normalized 0…1; an empty list releases them.
     var onTouches: (([TouchPoint]) -> Void)?
@@ -147,6 +150,7 @@ final class CarLifeOutput {
         session.log = { [weak self] in self?.log("CarLife \($0)") }
         session.onState = { [weak self] in self?.state($0) }
         session.onMatrixProgress = { [weak self] p in DispatchQueue.main.async { self?.onMatrixProgress?(p) } }
+        session.onConnected = { [weak self] in DispatchQueue.main.async { self?.onConnected?() } }
         session.onTouches = { [weak self] in self?.onTouches?($0) }
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
@@ -647,6 +651,7 @@ final class CarLifeSession {
 
     var log: ((String) -> Void)?
     var onState: ((String) -> Void)?
+    var onConnected: (() -> Void)?
     var onMatrixProgress: ((MatrixProgress) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
@@ -1552,7 +1557,11 @@ final class CarLifeSession {
         }
         guard send(2, 131073, annexB(units)) else { return }
         framesSent += 1
-        if framesSent == 1 { onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)])) }
+        if framesSent == 1 {
+            onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)]))
+            log?(CWL("连接成功：首帧已发往车机，车机应显示 CarPlay 画面"))
+            onConnected?()
+        }
     }
 
     private func sendHeartbeat() {

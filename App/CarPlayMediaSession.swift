@@ -45,7 +45,6 @@ final class CarPlayMediaSession {
     private(set) var videoSourceID: UUID?
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
-    var onBrowserAudio: ((Int, AVAudioPCMBuffer, UInt64) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
     /// Consumers opt in; existing output transports keep their current stop policies.
@@ -79,11 +78,6 @@ final class CarPlayMediaSession {
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
-                    if let onBrowserAudio, !requestsMicrophone, !["telephony", "speechrecognition"].contains(audioType) {
-                        let streamType = type.intValue
-                        output.onBrowserAudio = { buffer, stamp in onBrowserAudio(streamType, buffer, stamp) }
-                    }
                     audio[type.intValue] = output
                     hadAudio = true
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,

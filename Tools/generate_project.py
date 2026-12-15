@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate an Xcode project with the local EasyConn core package for the native iPad/Catalyst app."""
+"""Generate the DuylCarPlay Xcode project (CarPlay receiver + CarLife output) for iPhone/iPad/Catalyst."""
 import pathlib, hashlib, json, os, plistlib, subprocess
 root = pathlib.Path(__file__).resolve().parents[1]
 project = root / 'TDSCarKit.xcodeproj'; project.mkdir(exist_ok=True)
@@ -8,9 +8,13 @@ project = root / 'TDSCarKit.xcodeproj'; project.mkdir(exist_ok=True)
 local_settings = {}
 existing = project / 'project.pbxproj'
 if existing.exists():
-    converted = subprocess.run(['plutil', '-convert', 'xml1', '-o', '-', str(existing)],
-                               check=True, capture_output=True)
-    previous = plistlib.loads(converted.stdout)['objects']
+    try:
+        converted = subprocess.run(['plutil', '-convert', 'xml1', '-o', '-', str(existing)],
+                                   check=True, capture_output=True)
+        previous = plistlib.loads(converted.stdout)['objects']
+    except Exception:
+        # No plutil (e.g. Linux CI/sim): regenerate with default settings.
+        previous = {}
     for item in previous.values():
         if item.get('isa') == 'PBXNativeTarget' and item.get('name') == 'TDSCarKit':
             configs = previous[item['buildConfigurationList']]['buildConfigurations']
@@ -20,10 +24,80 @@ def uid(name): return hashlib.sha1(name.encode()).hexdigest()[:24].upper()
 def q(value): return json.dumps(str(value))
 objects = []
 def add(key, value): objects.append(f'{uid(key)} = {{ {value} }};'); return uid(key)
-sources = sorted([*root.glob('App/*.swift'), *root.glob('App/*.m'), *root.glob('App/*.c'), *(root / 'Sources/TDSCarKitCore').rglob('*.swift'), *root.glob('Sources/CTDSCarKitCrypto/*.c')])
+# Explicit source list (1.8.0 cleanup): only project files compile, even if
+# stale files from the pre-cleanup tree still exist in the repository.
+SOURCE_PATHS = [
+    'App/AccessoryIdentityStore.swift',
+    'App/AirPlayCredentials.swift',
+    'App/AppDelegate.swift',
+    'App/BLEBootstrap.swift',
+    'App/BackgroundKeepAlive.swift',
+    'App/CarLifeOutput.swift',
+    'App/CarPlayAudio.swift',
+    'App/CarPlayControlBrowser.swift',
+    'App/CarPlayControls.swift',
+    'App/CarPlayInfo.swift',
+    'App/CarPlayMediaSession.swift',
+    'App/CarPlayPictureInPicture.swift',
+    'App/DebugLogViewerController.swift',
+    'App/DirectAccessoryTransport.m',
+    'App/DisplayViewArea.swift',
+    'App/H264Surface.swift',
+    'App/LocalDiagnosticLog.swift',
+    'App/MediaSockets.swift',
+    'App/NativeReceiver.swift',
+    'App/ProjectionActivity.swift',
+    'App/ReceiverConfiguration.swift',
+    'App/ReceiverViewController.swift',
+    'App/SameDeviceProbe.swift',
+    'App/SettingsUI.swift',
+    'App/TDSCarKitVolumeControl.m',
+    'App/WiFiPresetCheck.swift',
+    'App/WiFiPresetStore.swift',
+    'App/WiredCarLifeOutput.swift',
+    'Sources/CTDSCarKitCrypto/DLSecp256k1.c',
+    'Sources/CTDSCarKitCrypto/TDSCarKitCrypto.c',
+    'Sources/TDSCarKitCore/AccessoryIdentity.swift',
+    'Sources/TDSCarKitCore/AccessoryMessages.swift',
+    'Sources/TDSCarKitCore/AnnexB.swift',
+    'Sources/TDSCarKitCore/AudioStream.swift',
+    'Sources/TDSCarKitCore/BLEFrame.swift',
+    'Sources/TDSCarKitCore/Binary.swift',
+    'Sources/TDSCarKitCore/DiagnosticLogStore.swift',
+    'Sources/TDSCarKitCore/IAP2.swift',
+    'Sources/TDSCarKitCore/Localization.swift',
+    'Sources/TDSCarKitCore/MFiSAP.swift',
+    'Sources/TDSCarKitCore/OPACK.swift',
+    'Sources/TDSCarKitCore/PairSetup.swift',
+    'Sources/TDSCarKitCore/Pairing.swift',
+    'Sources/TDSCarKitCore/RTSP.swift',
+    'Sources/TDSCarKitCore/ScreenStream.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Addition.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/BigInt.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/BigUInt.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Bitwise Ops.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Codable.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Comparable.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Data Conversion.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Division.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Exponentiation.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Floating Point Conversion.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/GCD.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Hashable.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Integer Conversion.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Multiplication.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Prime Test.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Random.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Shifts.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Square Root.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Strideable.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/String Conversion.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Subtraction.swift',
+    'Sources/TDSCarKitCore/Vendor/BigInt/Words and Bits.swift',
+    'Sources/TDSCarKitCore/VideoCodec.swift',
+]
+sources = [root / name for name in SOURCE_PATHS]
 refs = []; builds = []
-carlink_config = add('ref:App/CarLinkDirect.xcconfig', 'isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App/CarLinkDirect.xcconfig; sourceTree = "<group>";')
-refs.append(carlink_config)
 for path in sources:
     relative = str(path.relative_to(root))
     filetype = {'.c':'sourcecode.c.c', '.m':'sourcecode.c.objc', '.swift':'sourcecode.swift'}[path.suffix]
@@ -46,21 +120,6 @@ for language in ['en', 'zh-Hans']:
 privacy_group = add('privacy-localizations', f'isa = PBXVariantGroup; children = ({",".join(privacy_children)},); name = InfoPlist.strings; sourceTree = "<group>";')
 refs.append(privacy_group)
 resource_builds.append(add('privacy-build', f'isa = PBXBuildFile; fileRef = {privacy_group};'))
-for license_path in ['App/KCP-LICENSE.txt', 'App/ANTBMS-LICENSE.txt', 'App/YANYANG-BMS-LICENSE.txt', 'App/MOTO-HUB-LICENSE.txt', 'App/maibms-MIT.txt', 'App/DL-BMS-LICENSE.txt', 'LICENSES/KoveMirror-MIT.txt']:
-    license_ref = add('ref:'+license_path, f'isa = PBXFileReference; lastKnownFileType = text; path = {q(license_path)}; sourceTree = "<group>";')
-    refs.append(license_ref)
-    resource_builds.append(add('build:'+license_path, f'isa = PBXBuildFile; fileRef = {license_ref};'))
-receiver_path = 'App/Localization/Receiver.en.html'
-receiver_ref = add('ref:'+receiver_path, f'isa = PBXFileReference; lastKnownFileType = text.html; path = {q(receiver_path)}; sourceTree = "<group>";')
-refs.append(receiver_ref)
-resource_builds.append(add('build:'+receiver_path, f'isa = PBXBuildFile; fileRef = {receiver_ref};'))
-# Shared supporter snapshot and offline payment codes.
-for path in sorted(root.glob('App/Support/*')):
-    relative = str(path.relative_to(root))
-    filetype = 'text.json' if path.suffix == '.json' else 'image.png'
-    ref = add('ref:'+relative, f'isa = PBXFileReference; lastKnownFileType = {filetype}; path = {q(relative)}; sourceTree = "<group>";')
-    refs.append(ref)
-    resource_builds.append(add('build:'+relative, f'isa = PBXBuildFile; fileRef = {ref};'))
 # Bundle any staged MFi identity files at the app bundle root so the app can load them directly.
 for path in sorted(root.glob('App/BundledIdentity/*')):
     relative = str(path.relative_to(root))
@@ -90,10 +149,7 @@ products = add('products', f'isa = PBXGroup; name = Products; children = ({produ
 add('group', f'isa = PBXGroup; children = ({",".join(refs + [products])},); sourceTree = "<group>";')
 add('sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({",".join(builds)},); runOnlyForDeploymentPostprocessing = 0;')
 add('resources', f'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({",".join(resource_builds)},); runOnlyForDeploymentPostprocessing = 0;')
-package_ref = add('easyconn-package', 'isa = XCLocalSwiftPackageReference; relativePath = Vendor/OpenCfMotoKit;')
-package_product = add('easyconn-product', f'isa = XCSwiftPackageProductDependency; package = {package_ref}; productName = OpenCfMotoCore;')
-package_build = add('easyconn-build', f'isa = PBXBuildFile; productRef = {package_product};')
-add('frameworks', f'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ({package_build},); runOnlyForDeploymentPostprocessing = 0;')
+add('frameworks', 'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
 common = {
 'PRODUCT_NAME':'DuylCarPlay', 'PRODUCT_BUNDLE_IDENTIFIER':'com.duyl.carplay', 'SWIFT_VERSION':'5.0',
 'IPHONEOS_DEPLOYMENT_TARGET':'16.0', 'MACOSX_DEPLOYMENT_TARGET':'13.3', 'TARGETED_DEVICE_FAMILY':'1,2',
@@ -120,10 +176,8 @@ for scope in ['project','target']:
             conditions = 'DEBUG ' if name == 'Debug' else ''
             settings.update({
                 'SWIFT_OPTIMIZATION_LEVEL': '-O', 'DEBUG_INFORMATION_FORMAT': 'dwarf',
-                'SWIFT_ACTIVE_COMPILATION_CONDITIONS': conditions + '$(CARLINK_DIRECT_SWIFT_FLAGS)',
-                'OTHER_LDFLAGS': '$(inherited) $(CARLINK_DIRECT_LINK_FLAGS)',
+                'SWIFT_ACTIVE_COMPILATION_CONDITIONS': conditions.strip(),
             })
-            base_configuration = f' baseConfigurationReference = {carlink_config};'
         configs.append(add(scope+name, 'isa = XCBuildConfiguration; name = '+name+';'+base_configuration+' buildSettings = {'+' '.join(f'{k} = {q(v)};' for k,v in settings.items())+'};'))
     add(scope+'configs', f'isa = XCConfigurationList; buildConfigurations = ({",".join(configs)},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 with (root / 'App/Info.plist').open('rb') as version_file:
@@ -146,8 +200,8 @@ for name in ['Debug', 'Release']:
     widget_configs.append(add('widget'+name, f'isa = XCBuildConfiguration; name = {name}; buildSettings = {{' + ' '.join(f'{k} = {q(v)};' for k,v in settings.items()) + '};'))
 add('widget-configs', f'isa = XCConfigurationList; buildConfigurations = ({",".join(widget_configs)},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 add('widget-target', f'isa = PBXNativeTarget; name = ProjectionWidget; productName = ProjectionWidget; productReference = {widget_product}; productType = "com.apple.product-type.app-extension"; buildConfigurationList = {uid("widget-configs")}; buildPhases = ({uid("widget-sources")},{uid("widget-resources")},); buildRules = (); dependencies = ();')
-add('target',f'isa = PBXNativeTarget; name = TDSCarKit; productName = TDSCarKit; packageProductDependencies = ({package_product},); productReference = {product}; productType = "com.apple.product-type.application"; buildConfigurationList = {uid("targetconfigs")}; buildPhases = ({uid("sources")},{uid("frameworks")},{uid("resources")},{uid("embed-extensions")},); buildRules = (); dependencies = ({uid("widget-dependency")},);')
-add('project',f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; }}; buildConfigurationList = {uid("projectconfigs")}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", en, Base); mainGroup = {uid("group")}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; packageReferences = ({package_ref},); targets = ({uid("target")},{uid("widget-target")},);')
+add('target',f'isa = PBXNativeTarget; name = TDSCarKit; productName = TDSCarKit; productReference = {product}; productType = "com.apple.product-type.application"; buildConfigurationList = {uid("targetconfigs")}; buildPhases = ({uid("sources")},{uid("frameworks")},{uid("resources")},{uid("embed-extensions")},); buildRules = (); dependencies = ({uid("widget-dependency")},);')
+add('project',f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; }}; buildConfigurationList = {uid("projectconfigs")}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; knownRegions = ("zh-Hans", en, Base); mainGroup = {uid("group")}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = ({uid("target")},{uid("widget-target")},);')
 (project/'project.pbxproj').write_text('// !$*UTF8*$!\n{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {\n'+'\n'.join(objects)+f'\n}}; rootObject = {uid("project")}; }}\n')
 schemes=project/'xcshareddata/xcschemes';schemes.mkdir(parents=True,exist_ok=True)
 reference=f'<BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="{uid("target")}" BuildableName="TDSCarKit.app" BlueprintName="TDSCarKit" ReferencedContainer="container:TDSCarKit.xcodeproj"/>'

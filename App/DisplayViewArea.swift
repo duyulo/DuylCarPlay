@@ -1,8 +1,8 @@
 import Foundation
 
 /// Part of the output frame where CarPlay draws its interface, given as margins in output pixels.
-/// The rest of the frame stays black. Useful when an instrument shows only part of the stream,
-/// e.g. a custom dashboard layout that crops the middle of a wider frame.
+/// The rest of the frame stays black. Useful when a head unit shows only part of the stream,
+/// e.g. a head unit that crops the middle of a wider frame.
 struct DisplayViewArea: Equatable {
     var left = 0
     var right = 0
@@ -10,7 +10,7 @@ struct DisplayViewArea: Equatable {
     var bottom = 0
 
     static let full = DisplayViewArea()
-    /// CarPlay needs at least 320 points on each side (see the Tailing output); keep that much.
+    /// CarPlay needs at least 320 points on each side; keep that much.
     static let minimumSide = 320
 
     var isFull: Bool { self == .full }
@@ -34,21 +34,11 @@ struct DisplayViewArea: Equatable {
         return Rect(x: x, y: y, width: w, height: h)
     }
 
-    // Persisted output ID for the 800X Hard instrument, whose own bar covers the bottom 30 pixels.
-    private static let kove800XHardOutputID = 46
-    private static let cfmoto800NKAdvancedOutputID = 67
-
     private static func key(_ output: Int, instrument: String?) -> String {
         "carPlayViewArea.\(output)" + (instrument.map { "." + $0 } ?? "")
     }
 
-    private static func defaultArea(output: Int) -> DisplayViewArea {
-        switch output {
-        case kove800XHardOutputID: return DisplayViewArea(bottom: 30)
-        case cfmoto800NKAdvancedOutputID: return DisplayViewArea(top: 22)
-        default: return .full
-        }
-    }
+    private static func defaultArea(output: Int) -> DisplayViewArea { .full }
 
     static func load(output: Int, instrument: String? = nil, defaults: UserDefaults = .standard) -> DisplayViewArea {
         guard let values = defaults.array(forKey: key(output, instrument: instrument)) as? [Int], values.count == 4 else { return defaultArea(output: output) }

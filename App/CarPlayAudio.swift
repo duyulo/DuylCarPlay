@@ -73,7 +73,7 @@ final class CarPlayAudio {
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
-    private var browserClock: (rtp: UInt32, host: UInt64)?
+: (rtp: UInt32, host: UInt64)?
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
@@ -81,8 +81,7 @@ final class CarPlayAudio {
     private static var hasSpeakerOverride = false
     #endif
     var onLog: ((String) -> Void)?
-    var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
-    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
+    var     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output
@@ -99,16 +98,11 @@ final class CarPlayAudio {
         guard active else { return }
         do {
             let packet = try cipher.receive(wire)
-            let arrival = DispatchTime.now().uptimeNanoseconds / 1000
             // Decode every accepted compressed packet to preserve the codec's overlap state.
             packets += 1
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }
-            if let onBrowserAudio {
-                onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
-                return
-            }
             let frames = Int(buffer.frameLength)
             guard queuedFrames + frames <= format.sampleRate * 2 else { overflowPackets += 1; return }
             if !playing {
@@ -207,18 +201,6 @@ final class CarPlayAudio {
             rejected += 1
             if rejected <= 3 { onLog?(CWL("音频数据包被拒绝：{1}", [String(describing: error.localizedDescription)])) }
         }
-    }
-    private func browserTimestamp(_ rtp: UInt32, arrival: UInt64) -> UInt64 {
-        if let anchor = browserClock {
-            let samples = Int64(Int32(bitPattern: rtp &- anchor.rtp))
-            let position = Int64(anchor.host) + samples * 1_000_000 / Int64(format.sampleRate)
-            // Keep source timing through packet bursts, and re-anchor after a genuine clock reset.
-            if samples >= 0, position >= 0, abs(position - Int64(arrival)) < 500_000 {
-                return UInt64(position)
-            }
-        }
-        browserClock = (rtp, arrival)
-        return arrival
     }
 
     private func updateFeedback() {
