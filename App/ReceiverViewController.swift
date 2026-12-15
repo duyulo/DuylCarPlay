@@ -1078,9 +1078,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // 1.6.7: diagnostic auto-matrix defaults ON (user request);
-        // register only, so an explicit manual off still persists.
-        UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": true])
+        // 1.6.8: diagnostic auto-matrix AND debug mode default ON
+        // (user request). 1.6.7 only registered the matrix; debug mode
+        // (debugModeEnabled) was never defaulted, so it stayed off.
+        // Register both, and persist debug=on when never set, so the
+        // settings switch and log retention agree from first launch.
+        UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": true,
+                                                  "debugModeEnabled": true])
+        if UserDefaults.standard.object(forKey: "debugModeEnabled") == nil {
+            LocalDiagnosticLog.isDebugModeEnabled = true
+        }
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
         overrideUserInterfaceStyle = .dark
@@ -2888,7 +2895,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             dflt.set(dflt.integer(forKey: "duylDiagPublishMode"), forKey: "duylDiagAppliedPublish")
             dflt.set(dflt.bool(forKey: "duylDiagRunLoopCommon") ? 1 : 0, forKey: "duylDiagAppliedRunLoop")
             dflt.set(dflt.integer(forKey: "duylDiagPreHandshake"), forKey: "duylDiagAppliedPreHandshake")
-            dflt.set(dflt.bool(forKey: "duylDiagBTPeripheral") ? 1 : 0, forKey: "duylDiagAppliedBTPeripheral")
+            dflt.set(false, forKey: "duylDiagBTPeripheral") // 1.6.8 permanently disabled (crash)
+            dflt.set(0, forKey: "duylDiagAppliedBTPeripheral")
             dflt.set(dflt.bool(forKey: "duylDiagPreAfterOpen") ? 1 : 0, forKey: "duylDiagAppliedPreAfterOpen")
             dflt.set(dflt.bool(forKey: "duylDiagReopenEA") ? 1 : 0, forKey: "duylDiagAppliedReopenEA")
             dflt.set(dflt.bool(forKey: "duylDiagOXIdent") ? 1 : 0, forKey: "duylDiagAppliedOXIdent")
@@ -3689,7 +3697,8 @@ extension ReceiverViewController {
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
         diagOXPluginSwitch.isOn = false
-        diagOXPluginSwitch.isEnabled = false // 1.6.7 permanently disabled (crash)
+        diagOXPluginSwitch.isEnabled = false
+        diagBTPeripheralSwitch.isEnabled = false // 1.6.8 disabled, crash // 1.6.7 permanently disabled (crash)
         diagOrderControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylDiagOrderVariant")))
         diagOrderControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -5775,7 +5784,7 @@ extension ReceiverViewController {
                     .control(CWL("诊断：模块状态时机"), icon: ("stethoscope", .systemOrange), diagModuleTimingControl),
                     .control(CWL("诊断：MD_INFO版本字段"), icon: ("stethoscope", .systemOrange), diagMDVersionControl),
                     .control(CWL("诊断：早期附加帧"), icon: ("stethoscope", .systemOrange), diagEarlyExtrasControl),
-                    .control(CWL("实验：bluetooth-peripheral后台模式（重启生效）"), icon: ("stethoscope", .systemOrange), diagBTPeripheralSwitch),
+                    .control(CWL("实验：bluetooth-peripheral后台模式（已禁用，闪退）"), icon: ("stethoscope", .systemOrange), diagBTPeripheralSwitch),
                     .control(CWL("诊断：模块状态1秒周期重发"), icon: ("stethoscope", .systemOrange), diagModulePeriodicSwitch),
                     .control(CWL("诊断：首收98305后重开EA会话"), icon: ("stethoscope", .systemOrange), diagReopenEASwitch),
                     .control(CWL("实验：预发改流open后发送（重启生效）"), icon: ("stethoscope", .systemOrange), diagPreAfterOpenSwitch),

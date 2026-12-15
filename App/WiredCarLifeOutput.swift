@@ -81,11 +81,15 @@ final class WiredCarLifeOutput: NSObject {
             self.eaOpenRetryCount = 0; self.noFirstPacketCount = 0
             UserDefaults.standard.removeObject(forKey: "duylDiagReopenEADoneManual")
             UserDefaults.standard.removeObject(forKey: "duylDiagRebuildDoneManual")
-            if UserDefaults.standard.bool(forKey: "duylDiagBTPeripheral") {
-                self.btPeripheralManager = CBPeripheralManager(delegate: self, queue: nil,
-                    options: [CBPeripheralManagerOptionRestoreIdentifierKey: "DuylCarPlayBTPeripheral"])
-                self.log("CarLife 有线：实验 bluetooth-peripheral 后台模式已启用（外设管理器已创建）")
-            }
+            // 1.6.8: bluetooth-peripheral experiment permanently disabled.
+            // 2026-12-15 log: combo #10 auto-restart wrote the switch on,
+            // CBPeripheralManager was created at wired start, and the
+            // process crashed during iAP2 identification (after idps_tx,
+            // before/at downgrade resend) on every start — same crash
+            // signature as experiment D. Never create the manager again;
+            // combo #10 runs as baseline. Info.plist bg declaration stays.
+            UserDefaults.standard.set(false, forKey: "duylDiagBTPeripheral")
+            self.btPeripheralManager = nil
             self.sawStreamFrame = false
             self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
             self.identity = try? AccessoryIdentityStore.loadFromBundle()

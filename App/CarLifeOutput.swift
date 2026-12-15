@@ -1250,19 +1250,18 @@ final class CarLifeSession {
             || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish")
             || runLoopCommon != dflt.integer(forKey: "duylDiagAppliedRunLoop")
             || preHandshake != dflt.integer(forKey: "duylDiagAppliedPreHandshake")
-            || btPeripheral != dflt.integer(forKey: "duylDiagAppliedBTPeripheral")
             || preAfterOpen != dflt.integer(forKey: "duylDiagAppliedPreAfterOpen")
             || reopenEA != dflt.integer(forKey: "duylDiagAppliedReopenEA")
             || oxIdent != dflt.integer(forKey: "duylDiagAppliedOXIdent")
             || oxMainLoop != dflt.integer(forKey: "duylDiagAppliedOXMainLoop") {
-            // 1.6.7: oxPlugin is permanently disabled (crash), not a
+            // 1.6.8: btPeripheral + oxPlugin permanently disabled (crash), not
             // session factor; combo #3 runs as baseline, no restart.
             dflt.set(btId == 1, forKey: "duylDiagBluetoothIdentity")
             dflt.set(eaTiming, forKey: "duylDiagEATiming")
             dflt.set(publishMode, forKey: "duylDiagPublishMode")
             dflt.set(runLoopCommon == 1, forKey: "duylDiagRunLoopCommon")
             dflt.set(preHandshake, forKey: "duylDiagPreHandshake")
-            dflt.set(btPeripheral == 1, forKey: "duylDiagBTPeripheral")
+            dflt.set(false, forKey: "duylDiagBTPeripheral") // 1.6.8 permanently disabled (crash)
             dflt.set(preAfterOpen == 1, forKey: "duylDiagPreAfterOpen")
             dflt.set(reopenEA == 1, forKey: "duylDiagReopenEA")
             dflt.set(oxIdent == 1, forKey: "duylDiagOXIdent")
