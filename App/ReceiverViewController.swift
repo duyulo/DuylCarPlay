@@ -492,6 +492,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     // combo #31 with no preceding log line). Manual stop stays available:
     // the start/stop button (toggleReceiver) and an explicit restart.
     private var matrixGuardActive = false
+    private var matrixAutoRestartScheduled = false
     private var matrixGuardTimer: Timer?
     private let startupHint = UILabel()
     private var startupHintTask: DispatchWorkItem?
@@ -759,7 +760,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             matrixProgressBar.progressTintColor = .systemOrange
             matrixProgressBar.setProgress(p.fraction, animated: true)
             matrixProgressStack.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.18)
-            matrixProgressDetail.text = CWL("实验组需重启会话：停止后重新启动，自动从本组继续")
+            matrixProgressDetail.text = CWL("实验组需重启会话：App 内自动停启，自动从本组继续，请勿退出")
+            scheduleMatrixAutoRestart(combo: p.current)
         } else {
             matrixProgressTitle.text = CWL("自动矩阵测试中 组合 #{1}/{2}（{3}%）", [String(p.current), String(p.total - 1), String(p.percent)])
             matrixProgressTitle.textColor = .white
@@ -769,6 +771,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let eta = p.etaSeconds >= 60 ? CWL("约 {1} 分 {2} 秒", [String(p.etaSeconds / 60), String(p.etaSeconds % 60)])
                                          : CWL("约 {1} 秒", [String(p.etaSeconds)])
             matrixProgressDetail.text = CWL("第 {1}/{2} 组，预计剩余 {3}，请勿拔线", [String(p.current + 1), String(p.total), eta])
+        }
+    }
+    /// 1.6.7: matrix session-factor combos restart in-app. Previously
+    /// the user had to stop/start manually (and in practice quit and
+    /// reopen the app when it stuck). Now: stop, wait for EA release,
+    /// start again; resume index already persisted by the session.
+    private func scheduleMatrixAutoRestart(combo: Int) {
+        guard running, !matrixAutoRestartScheduled else { return }
+        matrixAutoRestartScheduled = true
+        log(CWL("自动矩阵实验组 #{1}：App 内自动停启续跑（无需退出重开）", [String(combo)]))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.stop(reason: "自动矩阵实验组自动停启", allowInstrumentAutoRestart: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self else { return }
+                self.matrixAutoRestartScheduled = false
+                guard !self.running else { return }
+                self.log(CWL("自动矩阵实验组：自动重新启动，续跑组合 #{1}", [String(combo)]))
+                self.startReceiverAfterWiFiCheck()
+            }
         }
     }
     /// Matrix keep-alive: idle timer off, silent-audio keep-alive held, and a
@@ -1056,6 +1078,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // 1.6.7: diagnostic auto-matrix defaults ON (user request);
+        // register only, so an explicit manual off still persists.
+        UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": true])
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
         overrideUserInterfaceStyle = .dark
@@ -2868,7 +2893,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             dflt.set(dflt.bool(forKey: "duylDiagReopenEA") ? 1 : 0, forKey: "duylDiagAppliedReopenEA")
             dflt.set(dflt.bool(forKey: "duylDiagOXIdent") ? 1 : 0, forKey: "duylDiagAppliedOXIdent")
             dflt.set(dflt.bool(forKey: "duylDiagOXMainLoop") ? 1 : 0, forKey: "duylDiagAppliedOXMainLoop")
-            dflt.set(dflt.bool(forKey: "duylDiagOXPlugin") ? 1 : 0, forKey: "duylDiagAppliedOXPlugin")
+            dflt.set(false, forKey: "duylDiagOXPlugin") // 1.6.7 permanently disabled
+            dflt.set(0, forKey: "duylDiagAppliedOXPlugin")
             log(CWL("实验组会话因素：蓝牙身份={1} EA时机={2} publish={3}",
                     [dflt.bool(forKey: "duylDiagBluetoothIdentity") ? "开" : "关",
                      ["配对后", "配对前", "推流后"][min(2, max(0, eaTiming))],
@@ -3662,6 +3688,8 @@ extension ReceiverViewController {
             sw.isOn = defaults.bool(forKey: key)
             sw.addAction(UIAction { [weak sw] _ in UserDefaults.standard.set(sw?.isOn ?? false, forKey: key) }, for: .valueChanged)
         }
+        diagOXPluginSwitch.isOn = false
+        diagOXPluginSwitch.isEnabled = false // 1.6.7 permanently disabled (crash)
         diagOrderControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylDiagOrderVariant")))
         diagOrderControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -5731,7 +5759,7 @@ extension ReceiverViewController {
                     .control(CWL("诊断：整包顺序"), icon: ("stethoscope", .systemOrange), diagOrderControl),
                     .control(CWL("诊断：MATCH双字段"), icon: ("stethoscope", .systemOrange), diagMatchDoubleSwitch),
                     .control(CWL("诊断：MATCH单帧"), icon: ("stethoscope", .systemOrange), diagMatchOnlySwitch),
-                    .control(CWL("诊断：自动矩阵（全因素轮换）"), icon: ("stethoscope", .systemOrange), diagAutoMatrixSwitch),
+                    .control(CWL("诊断：自动矩阵（全因素轮换，默认开）"), icon: ("stethoscope", .systemOrange), diagAutoMatrixSwitch),
                     .control(CWL("诊断：裸内帧无外头"), icon: ("stethoscope", .systemOrange), diagNoOuterSwitch),
                     .control(CWL("诊断：外头长度含自身"), icon: ("stethoscope", .systemOrange), diagOuterLenPlus8Switch),
                     .control(CWL("诊断：内头统一12字节"), icon: ("stethoscope", .systemOrange), diagInner12Switch),
@@ -5754,7 +5782,7 @@ extension ReceiverViewController {
                     .control(CWL("实验A：OpenXPlay原序批（无SCREEN_ON+八模块）"), icon: ("stethoscope", .systemOrange), diagOXOrderSwitch),
                     .control(CWL("实验B：OpenXPlay识别整表复刻（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXIdentSwitch),
                     .control(CWL("实验C：main RunLoop每轮一写调度（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXMainLoopSwitch),
-                    .control(CWL("实验D：端点插件整序（重启生效）"), icon: ("stethoscope", .systemOrange), diagOXPluginSwitch),
+                    .control(CWL("实验D：端点插件整序（已禁用，闪退）"), icon: ("stethoscope", .systemOrange), diagOXPluginSwitch),
                     .control(CWL("实验E：statistics/resume+tick兜底"), icon: ("stethoscope", .systemOrange), diagOXTriggerSwitch),
                     .control(CWL("实验F：video bootstrap占位帧前置"), icon: ("stethoscope", .systemOrange), diagVideoBootstrapSwitch),
                     .control(CWL("实验G：心跳节奏"), icon: ("stethoscope", .systemOrange), diagHeartbeatControl),

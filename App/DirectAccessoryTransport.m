@@ -1,7 +1,6 @@
 #import "DirectAccessoryTransport.h"
 #import <TargetConditionals.h>
 #import <objc/message.h>
-#import <string.h>
 
 @interface DirectAccessoryTransport ()
 @property(nonatomic, strong) id client;
@@ -20,28 +19,6 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
     SEL selector = NSSelectorFromString(name);
     return [object respondsToSelector:selector] &&
            [object methodSignatureForSelector:selector].numberOfArguments == arguments + 2;
-}
-// 1.6.6 crash fix: arity alone is not enough for guessed private
-// signatures — passing an NSInteger where the framework expects an
-// object (or vice versa) corrupts/crashes inside CoreAccessories,
-// surfacing later on the identification send (2026-12-15 log: crash
-// right after idps_tx, before "发送 iAP2 消息 0x1D01", only after
-// matrix combo #3 wrote duylDiagOXPlugin=1). Check the argument type
-// encoding before calling; skip + log on mismatch, never guess.
-static const char *ArgType(id object, NSString *name, NSUInteger index) {
-    SEL selector = NSSelectorFromString(name);
-    if (![object respondsToSelector:selector]) return NULL;
-    NSMethodSignature *sig = [object methodSignatureForSelector:selector];
-    if (index + 2 >= sig.numberOfArguments) return NULL;
-    return [sig getArgumentTypeAtIndex:index + 2];
-}
-static BOOL ArgIsObject(id object, NSString *name, NSUInteger index) {
-    const char *t = ArgType(object, name, index);
-    return t && t[0] == '@';
-}
-static BOOL ArgIsInteger(id object, NSString *name, NSUInteger index) {
-    const char *t = ArgType(object, name, index);
-    return t && strchr("qQiIsScCB", t[0]) != NULL;
 }
 - (BOOL)startWithIdentifier:(NSString *)identifier transportType:(NSUInteger)transportType error:(NSError **)error {
     [self stop];
@@ -106,63 +83,21 @@ static BOOL ArgIsInteger(id object, NSString *name, NSUInteger index) {
             ((void (*)(id, SEL, id))objc_msgSend)(self.client,
                 NSSelectorFromString(@"publishConnectionWithUUID:"), self.connection);
         }
-        // 1.6.4 D experiment: OpenXPlay endpoint-plugin sequence tail —
-        // setActiveConnectionUUIDs -> setAuthenticationStatus (unknown2).
-        // Signatures unconfirmed: probe arity, call defensively, log each.
-        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"duylDiagOXPlugin"]) {
-            // Crash-loop breaker: marker is set before the guessed calls
-            // and cleared by the probe once identification passes
-            // (0x1D02). If a previous run died with it still set, skip
-            // the plugin sequence once instead of crashing every start
-            // (matrix resume index stays on combo #3).
-            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-            if ([defaults boolForKey:@"duylDiagOXPluginArmed"]) {
-                [defaults setBool:NO forKey:@"duylDiagOXPluginArmed"];
-                NSLog(@"[DuylCarPlay] OXPlugin skipped: previous run did not reach identification (crash-loop breaker)");
-            } else {
-            [defaults setBool:YES forKey:@"duylDiagOXPluginArmed"];
-            if (HasMethod(self.client, @"setActiveConnectionUUIDs:", 1) &&
-                ArgIsObject(self.client, @"setActiveConnectionUUIDs:", 0)) {
-                NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:self.connection];
-                if (uuid) {
-                    @try {
-                        ((void (*)(id, SEL, id))objc_msgSend)(self.client,
-                            NSSelectorFromString(@"setActiveConnectionUUIDs:"), @[uuid]);
-                        NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs called");
-                    } @catch (NSException *e) {
-                        NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs exception %@", e.name);
-                    }
-                } else {
-                    NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs skipped: connection is not a UUID string");
-                }
-            } else {
-                NSLog(@"[DuylCarPlay] OXPlugin setActiveConnectionUUIDs unavailable or arg type mismatch (%s)",
-                      ArgType(self.client, @"setActiveConnectionUUIDs:", 0) ?: "none");
-            }
-            if (HasMethod(self.client, @"setAuthenticationStatus:", 1) &&
-                ArgIsInteger(self.client, @"setAuthenticationStatus:", 0)) {
-                @try {
-                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.client,
-                        NSSelectorFromString(@"setAuthenticationStatus:"), 1);
-                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus(1) called");
-                } @catch (NSException *e) {
-                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus exception %@", e.name);
-                }
-            } else if (HasMethod(self.client, @"setAuthenticationStatus:forConnectionWithUUID:", 2) &&
-                       ArgIsInteger(self.client, @"setAuthenticationStatus:forConnectionWithUUID:", 0) &&
-                       ArgIsObject(self.client, @"setAuthenticationStatus:forConnectionWithUUID:", 1)) {
-                @try {
-                    ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(self.client,
-                        NSSelectorFromString(@"setAuthenticationStatus:forConnectionWithUUID:"), 1, self.connection);
-                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus:forConnectionWithUUID: called");
-                } @catch (NSException *e) {
-                    NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus:forConnection exception %@", e.name);
-                }
-            } else {
-                NSLog(@"[DuylCarPlay] OXPlugin setAuthenticationStatus unavailable or arg type mismatch (%s)",
-                      ArgType(self.client, @"setAuthenticationStatus:", 0) ?: "none");
-            }
-            }
+        // 1.6.7: experiment D endpoint-plugin private calls are
+        // permanently disabled. Even with argument-type checks and a
+        // crash-loop breaker, starts with duylDiagOXPlugin=1 still
+        // crashed around the identification send (2026-12-15 log:
+        // after downgrade resend of 0x1D01, process restarted; the
+        // breaker only skipped once then re-armed). Never call
+        // setActiveConnectionUUIDs:/setAuthenticationStatus: again;
+        // force the persisted switch off so matrix combo #3 is a
+        // no-op duplicate of baseline and cannot re-arm the crash.
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if ([defaults boolForKey:@"duylDiagOXPlugin"] ||
+            [defaults boolForKey:@"duylDiagOXPluginArmed"]) {
+            [defaults setBool:NO forKey:@"duylDiagOXPlugin"];
+            [defaults setBool:NO forKey:@"duylDiagOXPluginArmed"];
+            NSLog(@"[DuylCarPlay] OXPlugin permanently disabled in 1.6.7; switch forced off");
         }
         return YES;
     } @catch (NSException *exception) {

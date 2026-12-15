@@ -165,7 +165,7 @@ final class SameDeviceProbe {
         case 0x1d00: try sendIdentification(configuration)
         case 0x1d02:
             identified = true
-            // 1.6.6: identification passed, clear the OXPlugin
+            // 1.6.7: OXPlugin disabled; clear legacy armed marker
             // crash-loop breaker marker (see DirectAccessoryTransport).
             UserDefaults.standard.set(false, forKey: "duylDiagOXPluginArmed")
             onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
