@@ -73,7 +73,7 @@ final class CarPlayAudio {
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
-: (rtp: UInt32, host: UInt64)?
+    private var browserClock: (rtp: UInt32, host: UInt64)?
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
@@ -81,7 +81,7 @@ final class CarPlayAudio {
     private static var hasSpeakerOverride = false
     #endif
     var onLog: ((String) -> Void)?
-    var     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
+    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output

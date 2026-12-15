@@ -412,8 +412,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var identity: AccessoryIdentity?
     private var running = false
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
- = projectURL.appendingPathComponent("releases")
-    private static let     private var lines: [String] = []
+    private static let releasesURL = projectURL.appendingPathComponent("releases")
+    private var lines: [String] = []
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

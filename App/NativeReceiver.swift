@@ -42,8 +42,7 @@ final class NativeReceiver {
     /// Main thread: first CarPlay frame sent to the head unit.
     var onCarLifeConnected: (() -> Void)?
     var onMatrixProgress: ((MatrixProgress) -> Void)?
-.
-    /// Main thread:     /// Main thread: the CarPlay car button was tapped (requestUI).
+    /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
     // NetService must be published/stopped on a thread with a run loop (main).
     private var discoveryService: NetService?
