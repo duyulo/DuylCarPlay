@@ -1089,7 +1089,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // Register both, and persist debug=on when never set, so the
         // settings switch and log retention agree from first launch.
         UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": true,
-                                                  "debugModeEnabled": true])
+                                                  "debugModeEnabled": true,
+                                                  "duylDiagBaiduMode": 1])
+        // 1.7.0: matrix gained 6 Baidu front combos; reset resume
+        // index once so the front groups run first.
+        if !UserDefaults.standard.bool(forKey: "duylDiagMatrixV170Reset") {
+            UserDefaults.standard.set(0, forKey: "duylDiagMatrixResumeIndex")
+            UserDefaults.standard.set(true, forKey: "duylDiagMatrixV170Reset")
+        }
         if UserDefaults.standard.object(forKey: "debugModeEnabled") == nil {
             LocalDiagnosticLog.isDebugModeEnabled = true
         }

@@ -677,6 +677,13 @@ final class CarLifeSession {
     private var effectiveVideoBootstrap: Bool?
     private var effectiveHeartbeatMode: Int?
     private var effectiveRebuildSession: Bool?
+    // 1.7.0 Baidu transplant (baidu-carlife-ipa.md): inner-header 2nd
+    // field is type, not stamp. Modes: 1 full (MATCH type2 -> MD type3,
+    // no FG/SCREEN, MODULE +500ms type3, single-buffer write),
+    // 2 same without MODULE, 3 MATCH type2 only, 4 all type3,
+    // 5 type2/3 with old batch order, 6 old stamp=0 baseline.
+    private var effectiveBaiduMode: Int?
+    private var baiduMode: Int { effectiveBaiduMode ?? UserDefaults.standard.integer(forKey: "duylDiagBaiduMode") }
     private var rebuildRepeatCount = 0
     private var videoBootstrapOn: Bool { effectiveVideoBootstrap ?? UserDefaults.standard.bool(forKey: "duylDiagVideoBootstrap") }
     private var heartbeatMode: Int { effectiveHeartbeatMode ?? UserDefaults.standard.integer(forKey: "duylDiagHeartbeatMode") }
@@ -1059,7 +1066,7 @@ final class CarLifeSession {
         let matchDouble = d.bool(forKey: "duylDiagMatchDouble")
         let matchOnly = d.bool(forKey: "duylDiagMatchOnly")
         let paced = d.bool(forKey: "duylDiagPacedSend")
-        if matchOnly {
+        if matchOnly || baiduMode == 3 {
             send(1, 65538, CarLifeProtoWriter().number(1, 1).data, stamp: stampEcho ? huStamp : 0)
             log?(CWL("E2 MATCH单帧已发，等待60秒观察车机是否停发98305（不发整包）"))
             onState?(CWL("CarLife：E2 MATCH单帧实验中"))
@@ -1077,6 +1084,20 @@ final class CarLifeSession {
     /// FOREGROUND/SCREEN_ON/MD_INFO 100 ms apart; MODULE_STATUS +500 ms
     /// after the last frame. Non-paced keeps the immediate batch.
     private func sendBatch(match: Data, stamp st: Int, order: Int, paced: Bool) {
+        // 1.7.0 Baidu order: MATCH (type2) -> MD_INFO (type3) only,
+        // no FOREGROUND/SCREEN_ON front batch. Mode 1/4 keep MODULE
+        // +500ms as control; mode 2 omits it. Mode 5 falls through to
+        // the old batch below (type still applied in send()).
+        if baiduMode == 1 || baiduMode == 2 || baiduMode == 4 {
+            send(1, 65538, match, stamp: st)
+            sendDevice(stamp: st)
+            if baiduMode != 2 {
+                let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true) }
+                if let scheduleAfter { scheduleAfter(0.5, finishBaidu) } else { finishBaidu() }
+            }
+            log?(CWL("百度移植模式 {1}：MATCH→MD_INFO，无FG/SCREEN{2}，单缓冲写", [String(baiduMode), baiduMode == 2 ? "无MODULE" : "，MODULE+500ms"]))
+            return
+        }
         // 1.6.4 A: OpenXPlay original batch MATCH -> MD_INFO -> FOREGROUND,
         // no SCREEN_ON (65560 absent from its binary), MODULE_STATUS
         // +500 ms with 8-module dynamic payload (incl. module 5).
@@ -1129,7 +1150,23 @@ final class CarLifeSession {
     /// outerLenPlus8, inner12, silence15, eventSplit, btIdentity, eaTiming, publishMode) — 1.6.1 session groups first.
     /// HU repeat advances combo (idempotent combos re-answer first;
     /// silence combo holds repeats for 15 s before advancing).
-    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)] = [
+    static let matrixCombos: [(Bool, Bool, Bool, Int, Bool, Bool, Int, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)] = [
+    // 1.7.0 three session layers, one package rotation (user order):
+    // #0 Baidu CarLife full (type2/3 + Baidu order + single-buffer),
+    // #1 OpenXPlay session (ident full table + main-loop scheduling
+    //    + original batch order + statistics/trigger resume),
+    // #2 Crelay session (ident tiers/pairing gate default + split
+    //    write granularity + wait-stream confirm + RunLoop Common),
+    // #3-7 Baidu controls (no MODULE / MATCH only / all type3 /
+    //    type2/3 old order / stamp=0 baseline). Then old 91. Total 99.
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,1,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6),
     // 1.6.3 front groups (btPeripheral, modulePeriodic1s, reopenEA,
     // preAfterOpen): A BT-peripheral bg, B module 1s, C reopen EA,
     // D pre-send after stream open (preHandshake=1), A+B, C+B.
@@ -1137,119 +1174,119 @@ final class CarLifeSession {
     // oxMainLoop, oxPlugin, oxTrigger): A original batch, B ident
     // table replica, C main-RunLoop one-write, D endpoint plugin
     // sequence, E statistics/resume+tick. B/C/D session-level.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0),
     // 1.6.4 F/G/H after front five (videoBootstrap, heartbeatMode
     // 0=1s/1=5s/2=off, rebuildSession): F placeholder pre-MATCH,
     // G heartbeat 5s, G heartbeat off, H rebuild after 3 repeats.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0),
     // 1.6.4 I dual-outer-frame (github-similar VW Tharu): inner
     // header and payload each in own outer frame (dualOuter).
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0),
     // 1.6.2 matrix-external factors first (runLoopCommon, preHandshake
     // 0none/1FG+SCREEN/2MODULE/3MATCH, moduleTiming 0+500ms/1before
     // MATCH/2immediate/3omit, mdVersion 0custom/1=2.0.0/2omit,
     // earlyExtras 0none/1feature-config/2heartbeat/3both).
     // runLoop/preHandshake are session-level (restart-resume like 1.6.1).
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,1,3,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,1,1,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
     // 1.6.1 EXPERIMENT session-level groups first (btIdentity, eaTiming
     // 0pairing-after/1before/2after-stream, publish 0both/1endpoint/2none).
     // Mismatch with applied session holds matrix and resumes after restart.
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
     // 1.6.0: A single MATCH + 15 s absolute silence, B hasSpace-event
     // split-write, then 1.5.9 order unchanged (#2-52). Total 53.
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,true,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,true,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
     // extra fields: splitWrite, noOuter, outerLenPlus8, inner12
-    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,true,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,true,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,true,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,true,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
     // legacy combos (pre-1.5.8 order preserved)
-    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
-    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,false,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,false,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,false,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,false,false,0,true,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,true,1,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,true,2,false,false,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,true,1,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,true,2,false,true,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,true,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,1,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,true,false,2,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,true,true,0,false,true,0,false,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,false,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,false,false,0,false,false,0,true,true,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,false,0,false,false,0,true,false,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (false,true,true,0,false,false,0,false,true,false,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
+    (true,false,false,0,false,false,0,false,false,true,false,false,false,false,false,false,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0),
     ]
 
     private func sendMatrixCombo(stamp huStamp: Int) {
         let c = Self.matrixCombos[matrixIndex]
-        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode, runLoopCommon, preHandshake, moduleTiming, mdVersion, earlyExtras, btPeripheral, modulePeriodic, reopenEA, preAfterOpen, oxOrder, oxIdent, oxMainLoop, oxPlugin, oxTrigger, videoBootstrap, heartbeatMode, rebuildSession, dualOuter) = c
+        let (matchDouble, stampEcho, mdFull, order, matchOnly, merge, protoMode, waitStream, paced, idempotent, split, noOuter, outerPlus8, inner12, silence15, eventSplit, btId, eaTiming, publishMode, runLoopCommon, preHandshake, moduleTiming, mdVersion, earlyExtras, btPeripheral, modulePeriodic, reopenEA, preAfterOpen, oxOrder, oxIdent, oxMainLoop, oxPlugin, oxTrigger, videoBootstrap, heartbeatMode, rebuildSession, dualOuter, baiduMode) = c
         let dflt = UserDefaults.standard
         if btId != dflt.integer(forKey: "duylDiagAppliedBT") || eaTiming != dflt.integer(forKey: "duylDiagAppliedEA")
             || publishMode != dflt.integer(forKey: "duylDiagAppliedPublish")
@@ -1297,6 +1334,8 @@ final class CarLifeSession {
         effectiveVideoBootstrap = videoBootstrap == 1
         effectiveHeartbeatMode = heartbeatMode
         effectiveRebuildSession = rebuildSession == 1
+        effectiveBaiduMode = baiduMode
+        UserDefaults.standard.set((1...5).contains(baiduMode), forKey: "duylDiagEffectiveSingleBuffer")
         rebuildRepeatCount = 0
         UserDefaults.standard.set(merge, forKey: "duylDiagEffectiveMergeWrite")
         // 1.5.8: frame-format/split factors via Effective keys so manual
@@ -1314,7 +1353,7 @@ final class CarLifeSession {
                   mdFull ? "开" : "关", String(order), matchOnly ? "开" : "关",
                   merge ? "开" : "关", protoMode == 1 ? "4.x" : protoMode == 2 ? "3.x" : "自动",
                   waitStream ? "开" : "关", paced ? "开" : "关", idempotent ? "开" : "关"]) +
-                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关") RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras) 蓝牙外设后台=\(btPeripheral) 模块周期1秒=\(modulePeriodic) 重开EA=\(reopenEA) 预发流open后=\(preAfterOpen) OX原序=\(oxOrder) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin) OX触发兜底=\(oxTrigger) 视频占位前置=\(videoBootstrap) 心跳节奏=\(heartbeatMode) 整会话重建=\(rebuildSession) 双外帧=\(dualOuter)")
+                 " 分写=\(split ? "开" : "关") 裸内帧=\(noOuter ? "开" : "关") 长度含自身=\(outerPlus8 ? "开" : "关") 内头12B=\(inner12 ? "开" : "关") 长静默15秒=\(silence15 ? "开" : "关") 事件分写=\(eventSplit ? "开" : "关") RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 模块时机=\(moduleTiming) MD版本字段=\(mdVersion) 早期附加=\(earlyExtras) 蓝牙外设后台=\(btPeripheral) 模块周期1秒=\(modulePeriodic) 重开EA=\(reopenEA) 预发流open后=\(preAfterOpen) OX原序=\(oxOrder) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin) OX触发兜底=\(oxTrigger) 视频占位前置=\(videoBootstrap) 心跳节奏=\(heartbeatMode) 整会话重建=\(rebuildSession) 双外帧=\(dualOuter) 百度模式=\(baiduMode) 会话层=\(matrixIndex == 0 ? "百度CarLife" : matrixIndex == 1 ? "OpenXPlay" : matrixIndex == 2 ? "Crelay" : matrixIndex <= 7 ? "百度对照" : "旧矩阵")")
         emitMatrixProgress()
         if waitStream, !streamReady {
             pendingWaits = 0
@@ -1503,8 +1542,16 @@ final class CarLifeSession {
     @discardableResult
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), stamp: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
+        // 1.7.0: ch1 inner-header 2nd field = type (Baidu wire):
+        // MATCH 65538 -> 2, other phone-initiated control frames -> 3
+        // (mode 4: all 3). Media channels untouched. Mode 0/6 keep
+        // the caller's stamp (old baseline / stamp-echo diagnostics).
+        var wireStamp = stamp
+        if channel == 1, (1...5).contains(baiduMode) {
+            wireStamp = baiduMode == 4 ? 3 : (id == 65538 ? 2 : 3)
+        }
         do {
-            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: stamp), encrypt: true)
+            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: wireStamp), encrypt: true)
             if id != 131073 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()

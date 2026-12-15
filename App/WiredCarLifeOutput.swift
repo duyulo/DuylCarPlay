@@ -615,6 +615,29 @@ final class WiredCarLifeOutput: NSObject {
             return
         }
         eventSplitAwaitingSpace = false
+        // 1.7.0 Baidu single-buffer write: one NSMutableData-style
+        // buffer; on hasSpaceAvailable write the whole buffer in a
+        // loop, deleting written bytes (partial remainder stays as
+        // the single buffer head). Unlike 1.5.4 merge-write this
+        // also applies to a single queued frame and keeps draining
+        // while hasSpaceAvailable, never per-frame writes.
+        let dflt = UserDefaults.standard
+        let singleBuffer = dflt.bool(forKey: "duylDiagAutoMatrix")
+            ? dflt.bool(forKey: "duylDiagEffectiveSingleBuffer")
+            : (1...5).contains(dflt.integer(forKey: "duylDiagBaiduMode"))
+        if singleBuffer, !outbound.isEmpty {
+            var buffer = outbound.reduce(into: Data()) { $0.append($1) }
+            outbound = [buffer]
+            while !buffer.isEmpty, output.hasSpaceAvailable {
+                let written = buffer.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: buffer.count) }
+                log("CarLife 有线：百度单缓冲write 返回 \(written)/\(buffer.count) 字节 hasSpace=\(output.hasSpaceAvailable)")
+                if written <= 0 { break }
+                outboundBytes -= written
+                buffer = Data(buffer.dropFirst(written))
+                outbound = buffer.isEmpty ? [] : [buffer]
+            }
+            return
+        }
         // 1.5.4 matrix merge-write: combine queued whole EA frames into one write().
         if UserDefaults.standard.bool(forKey: "duylDiagEffectiveMergeWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveEventSplitWrite"), !UserDefaults.standard.bool(forKey: "duylDiagEffectiveDualOuter"), outbound.count > 1 {
             let merged = outbound.reduce(into: Data()) { $0.append($1) }
