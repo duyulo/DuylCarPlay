@@ -1862,8 +1862,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log(CWL("停止 CarPlay 接收：来源={1}", [reason]))
         disarmMatrixGuard(reason: "停止：" + reason)
         if !preservingProjectionActivity { endProjectionActivity() }
-        if !keepVehicleNavigation {
-        }
         localStartupID = nil
         receiver.onProjectionVideoReady = nil
         networkStartupTask?.cancel()
