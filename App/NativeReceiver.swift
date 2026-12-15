@@ -59,6 +59,9 @@ final class NativeReceiver {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
+            // 触摸坐标归一化基准（touches() 的 guard 依赖它）；
+            // 1.8.0 清理误删此赋值，displaySize 恒 nil，触屏全丢。
+            self.displaySize = (configuration.width, configuration.height)
             if configuration.carLifeWiredEnabled {
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
                 self.wiredCarLife.onState = { [weak self] in self?.onCarLifeState?($0) }

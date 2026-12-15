@@ -938,6 +938,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode == .carLife || self.outputMode == .carLifeWired else { return }
             self.updateCarLifeStatus(message)
         }
+        receiver.onCarUIRequested = { [weak self] in
+            guard let self else { return }
+            self.log(CWL("在 CarPlay 中点按了 CarWithin 车辆按钮"))
+        }
         // 1.8.3 自动会话层判定信号：98305 到达/重复、98313 推流请求。
         receiver.onCarLifeHandshakeEvent = { [weak self] messageID in
             guard let self else { return }
@@ -2342,7 +2346,7 @@ extension ReceiverViewController {
                 SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › DuylCarPlay」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
                     .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
                     .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
-                ]),
+                ] + projectionActivitySettingsRow()),
                 SettingsSection(CWL("支持"), [
                     .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
