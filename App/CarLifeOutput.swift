@@ -1269,8 +1269,9 @@ final class CarLifeSession {
             dflt.set(oxPlugin == 1, forKey: "duylDiagOXPlugin")
             dflt.set(matrixIndex, forKey: "duylDiagMatrixResumeIndex")
             matrixHoldSession = true
-            log?(CWL("实验组组合 #{1} 会话因素（蓝牙身份={2} EA时机={3} publish={4} RunLoopCommon={5} 握手前预发={6}）与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
-                     [String(matrixIndex), String(btId), String(eaTiming), String(publishMode), String(runLoopCommon), String(preHandshake)]))
+            log?(CWL("实验组组合 #{1} 会话因素与当前会话不一致：已写入开关，请停止后重新启动，矩阵自动从本组继续",
+                     [String(matrixIndex)]) +
+                 " 蓝牙身份=\(btId) EA时机=\(eaTiming) publish=\(publishMode) RunLoopCommon=\(runLoopCommon) 握手前预发=\(preHandshake) 蓝牙外设后台=\(btPeripheral) 预发流open后=\(preAfterOpen) 重开EA=\(reopenEA) OX识别整表=\(oxIdent) OX主循环调度=\(oxMainLoop) OX端点插件=\(oxPlugin)")
             onState?(CWL("CarLife：实验组需重启会话（组合 #{1}）", [String(matrixIndex)]))
             emitMatrixProgress(holdRestart: true)
             return

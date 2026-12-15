@@ -49,6 +49,12 @@ final class WiredCarLifeOutput: NSObject {
     // 1.6.4 C: OpenXPlay EA scheduling — streams on main RunLoop+Common,
     // one write per main-loop turn (<=64KiB), self-rescheduling.
     private var oxMainScheduled = false
+    // 1.6.5: matrix resume must not stall. 2026-12-15 log: after a
+    // session-factor restart EASession creation failed twice and nothing
+    // retried, so no 98305 ever arrived to drive the resume. Retry the
+    // open (re-fetching the accessory) and watchdog a silent EA session.
+    private var eaOpenRetryCount = 0
+    private var noFirstPacketCount = 0
     private var oxMainLoopOn: Bool { UserDefaults.standard.bool(forKey: "duylDiagOXMainLoop") }
 
     var onLog: ((String) -> Void)?
@@ -63,6 +69,7 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.stopOnQueue()
             self.running = true
+            self.eaOpenRetryCount = 0; self.noFirstPacketCount = 0
             UserDefaults.standard.removeObject(forKey: "duylDiagReopenEADoneManual")
             UserDefaults.standard.removeObject(forKey: "duylDiagRebuildDoneManual")
             if UserDefaults.standard.bool(forKey: "duylDiagBTPeripheral") {
@@ -132,10 +139,35 @@ final class WiredCarLifeOutput: NSObject {
 
     private func open(_ acc: EAAccessory) {
         guard let ea = EASession(accessory: acc, forProtocol: Self.protocolName) else {
-            log("CarLife 有线：EASession 创建失败（协议未声明或配件拒绝）")
-            state(CWL("CarLife 有线：USB 会话创建失败，看运行日志"))
+            // 1.6.5: never stall here (matrix resume is driven by the HU
+            // 98305, which cannot arrive without an EA session). Retry
+            // every 2 s with a freshly fetched accessory object, up to
+            // 30 attempts (~60 s), while running and still connected.
+            eaOpenRetryCount += 1
+            log("CarLife 有线：EASession 创建失败（第 \(eaOpenRetryCount) 次），2 秒后自动重试")
+            state(CWL("CarLife 有线：USB 会话创建失败，自动重试中"))
+            guard running, eaOpenRetryCount <= 30 else {
+                if running { state(CWL("CarLife 有线：USB 会话创建失败，看运行日志")) }
+                return
+            }
+            let cid = acc.connectionID
+            queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.running, self.eaSession == nil else { return }
+                if let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                    $0.connectionID == cid && $0.protocolStrings.contains(Self.protocolName)
+                }) {
+                    self.open(fresh)
+                } else if let any = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                    $0.protocolStrings.contains(Self.protocolName)
+                }) {
+                    self.open(any)
+                } else {
+                    self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+                }
+            }
             return
         }
+        eaOpenRetryCount = 0
         accessory = acc; eaSession = ea
         inbound = Data(); outbound = []; outboundBytes = 0; eventSplitAwaitingSpace = false; lastEventSplit = false
         firstBytesLogged = false; authAnswered = false
@@ -165,6 +197,7 @@ final class WiredCarLifeOutput: NSObject {
         }
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
+        scheduleFirstPacketWatchdog()
         if oxMainLoopOn {
             // Input scheduled before output, both main+Common (unknown2).
             if let input = ea.inputStream, let output = ea.outputStream {
@@ -194,6 +227,38 @@ final class WiredCarLifeOutput: NSObject {
         thread.name = "DuylCarPlay.ea"
         streamThread = thread
         thread.start()
+    }
+
+    /// 1.6.5: if the EA session opens but the HU stays silent (no first
+    /// packet in 10 s) during auto-matrix, close and reopen instead of
+    /// stalling the resume forever. Max 6 reopen cycles per start; the
+    /// resume index is untouched, so the same combo retries.
+    private func scheduleFirstPacketWatchdog() {
+        let gen = generation
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.running, self.generation == gen,
+                  self.eaSession != nil, !self.firstBytesLogged,
+                  UserDefaults.standard.bool(forKey: "duylDiagAutoMatrix") else { return }
+            guard let acc = self.accessory else { return }
+            self.noFirstPacketCount += 1
+            guard self.noFirstPacketCount <= 6 else {
+                self.log("CarLife 有线：EA 打开后无首包已重开 6 次仍无数据，停止自动重开（检查车机是否已进百度 CarLife）")
+                self.state(CWL("CarLife 有线：等待车机握手（无首包，看运行日志）"))
+                return
+            }
+            self.log("CarLife 有线：EA 打开 10 秒无首包，自动重开 EA 会话（第 \(self.noFirstPacketCount) 次），矩阵续跑索引保留")
+            self.closeEA(reason: CWL("无首包自动重开"))
+            self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.running, self.eaSession == nil else { return }
+                if let fresh = EAAccessoryManager.shared().connectedAccessories.first(where: {
+                    $0.connectionID == acc.connectionID && $0.protocolStrings.contains(Self.protocolName)
+                }) {
+                    self.open(fresh)
+                } else {
+                    self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
+                }
+            }
+        }
     }
 
     /// 1.6.3 C: close and reopen the EA session on first 98305; the new
@@ -270,6 +335,7 @@ final class WiredCarLifeOutput: NSObject {
 
     private func stopOnQueue() {
         generation = UUID(); running = false
+        eaOpenRetryCount = 0; noFirstPacketCount = 0
         btPeripheralManager = nil
         timer?.cancel(); timer = nil
         NotificationCenter.default.removeObserver(self)
@@ -407,7 +473,7 @@ final class WiredCarLifeOutput: NSObject {
             if count <= 0 { return }
             inbound.append(contentsOf: buffer.prefix(count))
             if !firstBytesLogged {
-                firstBytesLogged = true; reopenAttempts = 0
+                firstBytesLogged = true; reopenAttempts = 0; noFirstPacketCount = 0
                 log("CarLife 有线：收到车机首包 \(count) 字节，前64字节=" +
                     inbound.prefix(64).map { String(format: "%02x", $0) }.joined())
             }
