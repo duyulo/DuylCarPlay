@@ -622,9 +622,15 @@ final class WiredCarLifeOutput: NSObject {
         // also applies to a single queued frame and keeps draining
         // while hasSpaceAvailable, never per-frame writes.
         let dflt = UserDefaults.standard
-        let singleBuffer = dflt.bool(forKey: "duylDiagAutoMatrix")
+        // 1.7.1: manual Crelay preset sets baiduMode=5 (type table)
+        // plus split-write; single-buffer must not merge the split
+        // pieces back together.
+        let splitOn = dflt.bool(forKey: "duylDiagAutoMatrix")
+            ? dflt.bool(forKey: "duylDiagEffectiveSplitWrite")
+            : dflt.bool(forKey: "duylDiagSplitWrite")
+        let singleBuffer = !splitOn && (dflt.bool(forKey: "duylDiagAutoMatrix")
             ? dflt.bool(forKey: "duylDiagEffectiveSingleBuffer")
-            : (1...5).contains(dflt.integer(forKey: "duylDiagBaiduMode"))
+            : (1...5).contains(dflt.integer(forKey: "duylDiagBaiduMode")))
         if singleBuffer, !outbound.isEmpty {
             var buffer = outbound.reduce(into: Data()) { $0.append($1) }
             outbound = [buffer]

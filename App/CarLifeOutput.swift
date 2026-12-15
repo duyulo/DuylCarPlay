@@ -684,6 +684,11 @@ final class CarLifeSession {
     // 5 type2/3 with old batch order, 6 old stamp=0 baseline.
     private var effectiveBaiduMode: Int?
     private var baiduMode: Int { effectiveBaiduMode ?? UserDefaults.standard.integer(forKey: "duylDiagBaiduMode") }
+    // 1.7.1 (after-hit.md): 98307/98343 fallback FG+MODULE once per
+    // handshake round; heartbeat start logged once (per-frame exempt).
+    private var huInfoFallbackSent = false
+    private var heartbeatLogged = false
+    private var lastHeartbeatAt: DispatchTime?
     private var rebuildRepeatCount = 0
     private var videoBootstrapOn: Bool { effectiveVideoBootstrap ?? UserDefaults.standard.bool(forKey: "duylDiagVideoBootstrap") }
     private var heartbeatMode: Int { effectiveHeartbeatMode ?? UserDefaults.standard.integer(forKey: "duylDiagHeartbeatMode") }
@@ -808,15 +813,8 @@ final class CarLifeSession {
                     break
                 }
                 let major = (try? proto())?.number(1) ?? 0
-                if UserDefaults.standard.bool(forKey: "duylDiagIdempotentMatch") {
-                    let d = UserDefaults.standard
-                    let m = d.bool(forKey: "duylDiagMatchDouble")
-                        ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
-                        : CarLifeProtoWriter().number(1, 1).data
-                    send(1, 65538, m, stamp: d.bool(forKey: "duylDiagStampEcho") ? message.stamp : 0)
-                    log?(CWL("车机重复发送协议版本 {1}，幂等重答 MATCH", [String(describing: major)]))
-                } else if UserDefaults.standard.bool(forKey: "duylDiagRebuildSession"),
-                          !UserDefaults.standard.bool(forKey: "duylDiagRebuildDoneManual") {
+                if UserDefaults.standard.bool(forKey: "duylDiagRebuildSession"),
+                   !UserDefaults.standard.bool(forKey: "duylDiagRebuildDoneManual"), !matrixHit {
                     rebuildRepeatCount += 1
                     if rebuildRepeatCount >= 3 {
                         rebuildRepeatCount = 0
@@ -826,6 +824,25 @@ final class CarLifeSession {
                     } else {
                         log?(CWL("诊断H：车机重发98305第{1}次未推进", [String(rebuildRepeatCount)]))
                     }
+                } else if (1...5).contains(baiduMode) || matrixHit
+                            || UserDefaults.standard.bool(forKey: "duylDiagIdempotentMatch") {
+                    // 1.7.1 (after-hit.md #5): HU timed out and re-sent
+                    // 98305; idempotently re-answer the full batch
+                    // MATCH+MD_INFO+FOREGROUND (OpenXPlay
+                    // idempotent_eap_version), resetting deviceSent,
+                    // heartbeat timing and the 98307 fallback, instead
+                    // of ignoring it into a dead loop.
+                    deviceSent = false
+                    huInfoFallbackSent = false
+                    streaming = false; waitingForKeyframe = true
+                    lastHeartbeatAt = nil
+                    let d = UserDefaults.standard
+                    let m = d.bool(forKey: "duylDiagMatchDouble")
+                        ? CarLifeProtoWriter().number(1, 1).number(2, 2).data
+                        : CarLifeProtoWriter().number(1, 1).data
+                    log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
+                    sendBatch(match: m, stamp: d.bool(forKey: "duylDiagStampEcho") ? message.stamp : 0,
+                              order: 0, paced: false)
                 } else {
                     log?(CWL("车机重复发送协议版本 {1}，忽略不重发 MATCH", [String(describing: major)]))
                 }
@@ -929,6 +946,13 @@ final class CarLifeSession {
             }
             sendManualHandshake(stamp: message.stamp)
         case 98343, 98307:
+            // 1.7.1 (after-hit.md #3/#4): log payload hex (was unlogged,
+            // content unjudgeable), move legacy established forward to
+            // HU_INFO/statistics arrival, and fall back to resending
+            // FOREGROUND+MODULE once (not the MD_INFO batch).
+            log?(CWL("收 {1} len={2} payload={3}", [String(message.id), String(message.payload.count),
+                     message.payload.map { String(format: "%02x", $0) }.joined()]))
+            if !authenticated, profile == .legacy { established(reason: CWL("车机HU_INFO/统计到达")) }
             if UserDefaults.standard.bool(forKey: "duylDiagMatchOnly") {
                 log?(CWL("E2 MATCH单帧实验中，忽略 {1} 不发 MD_INFO", [String(message.id)]))
             } else if oxTriggerOn {
@@ -937,7 +961,16 @@ final class CarLifeSession {
                 deviceSent = false; sendDevice(); send(1, 65563)
                 if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
                 log?(CWL("实验E：hu_info 触发 resume 批（MD+FG+module）"))
-            } else { sendDevice() }
+            } else {
+                sendDevice()
+                if !huInfoFallbackSent {
+                    huInfoFallbackSent = true
+                    send(1, 65563)
+                    if let scheduleAfter { scheduleAfter(0.5) { [weak self] in self?.sendModuleStatus(force: true) } }
+                    else { sendModuleStatus(force: true) }
+                    log?(CWL("98307/98343 兜底重发 FOREGROUND+MODULE 一次"))
+                }
+            }
         case 98316, 98344, 98345:
             // 1.6.4 E: statistics-class inbound (unhandled before);
             // OpenXPlay answers 65611 + feature-config and resumes.
@@ -1084,27 +1117,34 @@ final class CarLifeSession {
     /// FOREGROUND/SCREEN_ON/MD_INFO 100 ms apart; MODULE_STATUS +500 ms
     /// after the last frame. Non-paced keeps the immediate batch.
     private func sendBatch(match: Data, stamp st: Int, order: Int, paced: Bool) {
-        // 1.7.0 Baidu order: MATCH (type2) -> MD_INFO (type3) only,
-        // no FOREGROUND/SCREEN_ON front batch. Mode 1/4 keep MODULE
-        // +500ms as control; mode 2 omits it. Mode 5 falls through to
-        // the old batch below (type still applied in send()).
+        // 1.7.1 Baidu order (after-hit.md #1): MATCH (type2) ->
+        // MD_INFO (type3) -> FOREGROUND 65563 (type3, empty) at once;
+        // Baidu doAfterConnectedAndProtocolMatched packs FG right
+        // after phone info, and 1.7.0 omitting it stalled at 100%.
+        // Mode 1/4 keep MODULE +500ms; mode 2 omits MODULE. Mode 5
+        // falls through to the old batch below (type still applied).
         if baiduMode == 1 || baiduMode == 2 || baiduMode == 4 {
+            huInfoFallbackSent = false
             send(1, 65538, match, stamp: st)
             sendDevice(stamp: st)
+            send(1, 65563, stamp: st)
+            if !authenticated, profile == .legacy { established(reason: CWL("FOREGROUND已发")) }
             if baiduMode != 2 {
                 let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true) }
                 if let scheduleAfter { scheduleAfter(0.5, finishBaidu) } else { finishBaidu() }
             }
-            log?(CWL("百度移植模式 {1}：MATCH→MD_INFO，无FG/SCREEN{2}，单缓冲写", [String(baiduMode), baiduMode == 2 ? "无MODULE" : "，MODULE+500ms"]))
+            log?(CWL("百度移植模式 {1}：MATCH→MD_INFO→FOREGROUND{2}，单缓冲写", [String(baiduMode), baiduMode == 2 ? "无MODULE" : "，MODULE+500ms"]))
             return
         }
         // 1.6.4 A: OpenXPlay original batch MATCH -> MD_INFO -> FOREGROUND,
         // no SCREEN_ON (65560 absent from its binary), MODULE_STATUS
         // +500 ms with 8-module dynamic payload (incl. module 5).
         if oxOrderOn {
+            huInfoFallbackSent = false
             send(1, 65538, match, stamp: st)
             sendDevice(stamp: st)
             send(1, 65563, stamp: st)
+            if !authenticated, profile == .legacy { established(reason: CWL("FOREGROUND已发")) }
             let finishOX: () -> Void = { [weak self] in self?.sendModuleStatus(force: true, oxPayload: true) }
             if let scheduleAfter { scheduleAfter(0.5, finishOX) } else { finishOX() }
             log?(CWL("实验A：OpenXPlay原序批 MATCH→MD_INFO→FOREGROUND，无SCREEN_ON，模块+500ms八模块动态载荷"))
@@ -1497,6 +1537,15 @@ final class CarLifeSession {
         if framesSent == 1 { onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)])) }
     }
 
+    private func sendHeartbeat() {
+        lastHeartbeatAt = DispatchTime.now()
+        if !heartbeatLogged {
+            heartbeatLogged = true
+            log?(CWL("心跳 131074 已启动（解门控，收98305起每1秒）"))
+        }
+        send(channels[2] != nil ? 2 : 1, 131074)
+    }
+
     func tick() {
         guard active, profile != nil else { return }
         // 1.6.3 B: MODULE_STATUS resent every 1 s tick until authenticated.
@@ -1509,11 +1558,16 @@ final class CarLifeSession {
         // 1.6.4 G: heartbeat cadence 0=1s default, 1=5s, 2=off
         // (OpenXPlay heartbeat timeout 15000 ms; ours 1 s).
         let heartbeatInterval: UInt64 = heartbeatMode == 1 ? 5_000_000_000 : 1_000_000_000
+        // 1.7.1: heartbeat due on its own clock (tick is 1 s; 0.9x
+        // threshold lands one heartbeat per tick, not every other).
+        let heartbeatDue = heartbeatMode != 2
+            && (lastHeartbeatAt == nil
+                || now - lastHeartbeatAt!.uptimeNanoseconds >= heartbeatInterval * 9 / 10)
         if oxTriggerOn {
             // 1.6.4 E tick fallbacks: heartbeat not gated on authenticated;
             // legacy MD +2 s no video -> 65642; current 3 s no challenge
             // -> 65611. Each once per session.
-            if heartbeatMode != 2, now - lastSent.uptimeNanoseconds > heartbeatInterval { send(channels[2] != nil ? 2 : 1, 131074) }
+            if heartbeatDue { sendHeartbeat() }
             let age = versionAt.map { Double(now - $0.uptimeNanoseconds) / 1e9 } ?? 0
             if profile == .legacy, deviceSent, !streaming, age >= 2, !oxTick65642Sent {
                 oxTick65642Sent = true; send(1, 65642)
@@ -1523,7 +1577,14 @@ final class CarLifeSession {
                 oxTick65611Sent = true; send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
                 log?(CWL("实验E：current 3秒无挑战，tick兜底发65611"))
             }
-        } else if authenticated, heartbeatMode != 2, now - lastSent.uptimeNanoseconds > heartbeatInterval { send(channels[2] != nil ? 2 : 1, 131074) }
+        } else if heartbeatDue {
+            // 1.7.1 (after-hit.md #2): heartbeat ungated. Baidu
+            // packHearBeatMessage sends ch2 131074 body=0 (12B inner
+            // header, 2nd field 0) periodically from 98305, without
+            // waiting for video negotiation/authenticated; gating it
+            // deadlocked (HU never sent 98311, we never heartbeated).
+            sendHeartbeat()
+        }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
     }
@@ -1546,13 +1607,24 @@ final class CarLifeSession {
         // MATCH 65538 -> 2, other phone-initiated control frames -> 3
         // (mode 4: all 3). Media channels untouched. Mode 0/6 keep
         // the caller's stamp (old baseline / stamp-echo diagnostics).
+        // 1.7.1 (after-hit.md #6) type exceptions, confirmed in all
+        // three apps: FEATURE_CONFIG 65617 -> 1, AUTHEN_RESULT
+        // 65611 -> 2, metadata 65589 (0x10035) -> 0.
         var wireStamp = stamp
         if channel == 1, (1...5).contains(baiduMode) {
-            wireStamp = baiduMode == 4 ? 3 : (id == 65538 ? 2 : 3)
+            if baiduMode == 4 { wireStamp = 3 }
+            else {
+                switch id {
+                case 65538, 65611: wireStamp = 2
+                case 65617: wireStamp = 1
+                case 65589: wireStamp = 0
+                default: wireStamp = 3
+                }
+            }
         }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: wireStamp), encrypt: true)
-            if id != 131073 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
+            if id != 131073, id != 131074 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()
             return true

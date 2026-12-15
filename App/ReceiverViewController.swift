@@ -256,6 +256,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let diagHeartbeatControl = ChoiceMenu(items: [CWL("1秒默认"), CWL("5秒"), CWL("停发")])
     private let diagRebuildSessionSwitch = UISwitch()
     private let diagDualOuterSwitch = UISwitch()
+    /// 1.7.1 manual session-layer preset: 0 百度CarLife / 1 OpenXPlay /
+    /// 2 Crelay. One tap writes the underlying diagnostic switches
+    /// (mirrors matrix combos #0/#1/#2); ident/main-loop apply at
+    /// next start, and the auto-matrix must be off for manual use.
+    private let sessionLayerControl = ChoiceMenu(items: [CWL("百度CarLife"), CWL("OpenXPlay"), CWL("Crelay")])
     private let audioRouteMusicControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteNavControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
     private let audioRouteSiriControl = ChoiceMenu(items: [CWL("跟随总出口"), CWL("车机蓝牙"), CWL("iPhone 扬声器")])
@@ -1090,7 +1095,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // settings switch and log retention agree from first launch.
         UserDefaults.standard.register(defaults: ["duylDiagAutoMatrix": true,
                                                   "debugModeEnabled": true,
-                                                  "duylDiagBaiduMode": 1])
+                                                  "duylDiagBaiduMode": 1,
+                                                  "duylSessionLayer": 0])
         // 1.7.0: matrix gained 6 Baidu front combos; reset resume
         // index once so the front groups run first.
         if !UserDefaults.standard.bool(forKey: "duylDiagMatrixV170Reset") {
@@ -3711,6 +3717,12 @@ extension ReceiverViewController {
         diagOXPluginSwitch.isOn = false
         diagOXPluginSwitch.isEnabled = false
         diagBTPeripheralSwitch.isEnabled = false // 1.6.8 disabled, crash // 1.6.7 permanently disabled (crash)
+        // 1.7.1 manual session-layer preset (see applySessionLayer).
+        sessionLayerControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylSessionLayer")))
+        sessionLayerControl.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.applySessionLayer(self.sessionLayerControl.selectedSegmentIndex)
+        }, for: .valueChanged)
         diagOrderControl.selectedSegmentIndex = min(2, max(0, defaults.integer(forKey: "duylDiagOrderVariant")))
         diagOrderControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -5769,12 +5781,41 @@ extension ReceiverViewController {
         ]
     }
 
+    /// 1.7.1: apply a session-layer preset by writing the underlying
+    /// diagnostic switches (mirrors matrix #0/#1/#2). 百度=baiduMode 1
+    /// full set; OpenXPlay/Crelay use baiduMode 5 for the shared
+    /// type=2/3 table (all three apps write it) plus their own
+    /// batch/queue factors. Ident/main-loop apply at next start.
+    private func applySessionLayer(_ layer: Int) {
+        let d = UserDefaults.standard
+        d.set(layer, forKey: "duylSessionLayer")
+        let ox = layer == 1, crelay = layer == 2
+        d.set(layer == 0 ? 1 : 5, forKey: "duylDiagBaiduMode")
+        d.set(ox, forKey: "duylDiagOXOrder")
+        d.set(ox, forKey: "duylDiagOXIdent")
+        d.set(ox, forKey: "duylDiagOXMainLoop")
+        d.set(ox, forKey: "duylDiagOXTrigger")
+        d.set(crelay, forKey: "duylDiagSplitWrite")
+        d.set(crelay, forKey: "duylDiagWaitStream")
+        d.set(crelay, forKey: "duylDiagRunLoopCommon")
+        diagOXOrderSwitch.isOn = ox
+        diagOXIdentSwitch.isOn = ox
+        diagOXMainLoopSwitch.isOn = ox
+        diagOXTriggerSwitch.isOn = ox
+        diagSplitWriteSwitch.isOn = crelay
+        diagWaitStreamSwitch.isOn = crelay
+        diagRunLoopCommonSwitch.isOn = crelay
+        log(CWL("会话层已切换：{1}（关自动矩阵后手动测，识别/调度重启生效）",
+                [layer == 1 ? "OpenXPlay" : layer == 2 ? "Crelay" : CWL("百度CarLife")]))
+    }
+
     private func carLifeOutputSections() -> [SettingsSection] {
         if outputMode == .carLifeWired {
             return [
                 SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连任意 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。"), [
                     .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
                     .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
+                    .control(CWL("会话层（关自动矩阵后手动切换，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),
                     .control(CWL("诊断：stamp回显"), icon: ("stethoscope", .systemOrange), diagStampEchoSwitch),
                     .control(CWL("诊断：MD_INFO补字段"), icon: ("stethoscope", .systemOrange), diagMDInfoFullSwitch),
                     .control(CWL("诊断：整包顺序"), icon: ("stethoscope", .systemOrange), diagOrderControl),
