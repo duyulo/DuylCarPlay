@@ -635,6 +635,7 @@ final class NativeMicrophone {
     /// Start the current combo: car mic waits for ch5 PCM (no
     /// record session at all); phone mic goes through permission.
     private func startCombo(gen: Int) {
+        deferredAdvance = false
         comboStartedAt = ProcessInfo.processInfo.systemUptime
         packetsAtComboStart = sentPackets
         hitMarked = false
@@ -809,7 +810,12 @@ final class NativeMicrophone {
     /// Move to the next combo, or stop on the last one. Phone
     /// capture is torn down first; car combo never held a session.
     private func advanceCombo(reason: String) {
-        guard state != .stopped else { return }
+        // 1.10.10 crash fix: single car combo (1.10.9) made the
+        // watchdog re-fail every 100 ms forever (state stayed
+        // .capturing, elapsed never reset) flooding queues until
+        // jetsam. One advance per combo, ever.
+        guard state != .stopped, !deferredAdvance else { return }
+        markStep("组合推进（\(combo.label)）")
         if carMicIsOpen, combo.isCar, carFrames == 0 {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
@@ -832,6 +838,8 @@ final class NativeMicrophone {
             onLog?("麦克风组合「\(combo.label)」失败（\(reason)），\(rotating ? "全部组合已试完，下轮 SETUP 从头再试" : "手动选择不轮换")")
             DispatchQueue.main.async { self.onState?(false, "组合「\(self.combo.label)」失败：\(reason)") }
             if rotating { Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock() }
+            deferredAdvance = true
+            markStep("组合已试完，静音保活等待下轮 SETUP")
             // Stay alive on silence keepalive if enabled; else stop.
             if settings.silenceKeepalive { state = .capturing } else { stopOnQueue() }
             return
