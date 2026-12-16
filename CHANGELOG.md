@@ -24,6 +24,12 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.2（build 85）· 2026-12-16
+
+- 车机麦克风触发（OpenXPlay 路线）：百度常量确证 VR 模块（4）状态 0 空闲/1 运行（录音）/2 不支持，MIC 模块（6）状态 0 用车机麦/1 用手机麦/2 不支持/3 车机 AEC 麦左/4 AEC 右（apollo-DuerOS Constants）。我方 MODULE_STATUS 一直报 VR=0 空闲，车机不送 ch5 PCM（1.10.0 实车 3 秒无 ch5）。现车机麦组合开始时发 MODULE_STATUS 触发（VR=1 运行），结束/切组合/停止时发 VR=0 释放；OpenXPlay 有 activeModulesResend（重发活跃模块状态）字符串佐证。设置→声音→麦克风因素新增「车机麦触发」五变体（VR运行+MIC车机/AEC左/全部模块运行/AEC右/不触发旧），自动测试轮换时触发变体跨尝试自动轮换（游标持久化），一键自动测试车机组合同样发触发。电平命中判据不变。
+- 修复 1.10.1 构建失败：`guard let first = lastError ... else { throw first }` else 分支引用 guard 绑定变量不可见，改写为 if let 提前抛错形态；全仓扫同类模式无其他真命中（3 处为字符串内同名误报）。
+- 首次启动权限索要（用户令）：首次打开应用依次请求麦克风、定位（Wi-Fi SSID 读取）、本地网络（Bonjour 浏览触发）权限，持久标记只请求一次、不每次启动弹窗；拒绝后设置→关于→「打开系统设置（权限）」跳转开启。
+
 ## 1.10.1（build 84）· 2026-12-16
 
 - 麦克风会话激活 OSStatus 560557684（cannotInterruptOthers）修复（1.10.0 实车：车机麦 3 秒无 ch5、default+内置零包被拆、voiceChat+内置与 default+系统输入启动失败 560557684、回声消除档 CarAudio 自环判无效，五组合约 1 秒全败、喂回 0 包）：微信录音占用时我方 setCategory/setActive 被拒。激活策略改降级序列——启动先打当前类别/模式/选项、isOtherAudioPlaying、secondaryAudioShouldBeSilencedHint；已是 playAndRecord 不改类别只 setActive 并行激活；目标类别失败且为 cannotInterruptOthers 时依次降级保持现类别激活、加 duckOthers、延迟 300ms 重试至多 3 次，每步日志打明，全程不抛死组合（最终仍失败才判组合失败）。自动测试页同策略，占用时明示「其他应用占用（cannotInterruptOthers），先关微信录音再测」并中止测试。

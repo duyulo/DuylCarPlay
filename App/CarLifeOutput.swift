@@ -17,8 +17,8 @@ import Darwin
 /// music PCM s16le 48 kHz stereo on channel 3 (MEDIA_INIT 0x30001 /
 /// MEDIA_DATA 0x30006), prompt/alert PCM on channel 4 (NAV_TTS_INIT
 /// 0x40001 / NAV_TTS_DATA 0x40003 / NAV_TTS_END 0x40002). AAC_SUPPORT=0
-/// declares PCM (no AAC). Microphone uplink (ch5 VR / 0x24) is recorded
-/// only, not implemented.
+/// declares PCM (no AAC). Microphone uplink: ch5 VR PCM from the
+/// head unit, triggered by MODULE_STATUS VR=running (1.10.2).
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -51,6 +51,10 @@ final class CarLifeOutput {
     var onKeyframeRequest: ((String) -> Void)?
     /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
+    /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
+    func requestCarMicTrigger(variant: Int, active: Bool) {
+        queue.async { [weak self] in self?.session?.requestCarMicTrigger(variant: variant, active: active) }
+    }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
@@ -999,9 +1003,27 @@ final class CarLifeSession {
         deviceSent = true
     }
 
+    /// 1.10.2: car-mic trigger. Baidu constants (apollo-DuerOS):
+    /// VR module 4 status 0 idle / 1 running(recording) / 2 mic
+    /// not supported; MIC module 6 status 0 use vehicle mic /
+    /// 1 use mobile mic / 2 not supported / 3 vehicle AEC mic
+    /// left / 4 AEC right. We always reported VR=0 idle, so the
+    /// head unit never sent ch5 PCM (1.10.0 log: 3 s no ch5).
+    /// OpenXPlay resends active module states (activeModulesResend
+    /// strings). Variant: 0 VR运行+MIC车机 / 1 VR运行+MIC AEC左 /
+    /// 2 全部模块运行 / 3 VR运行+MIC AEC右 / 4 不触发(旧VR空闲).
+    func requestCarMicTrigger(variant: Int, active: Bool) {
+        let vr: Int64 = active && variant != 4 ? 1 : 0
+        let mic: Int64 = variant == 1 ? 3 : variant == 3 ? 4 : 0
+        sendModuleStatus(force: true, vrStatus: vr, micStatus: mic,
+                         allRunning: active && variant == 2)
+        log?("车机麦触发：变体\(variant) active=\(active) MODULE_STATUS VR=\(vr) MIC=\(mic)\(active && variant == 2 ? " 全部运行" : "")")
+    }
     /// MODULE_STATUS 0x10026: cnt=7, (moduleID,statusID) pairs per headswap
     /// CarLife 2.0 handshake doc (major>=2); 44-byte body.
-    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false) {
+    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false,
+                                  vrStatus: Int64 = 0, micStatus: Int64 = 0,
+                                  allRunning: Bool = false) {
         guard active, force || profile != nil else { return }
         // 1.6.4 A: OpenXPlay 8 modules [1,2,3,4,5,6,8,9], dynamic status
         // (module 1 = direction, 2/3 = booleans; exact values unconfirmed,
@@ -1016,7 +1038,10 @@ final class CarLifeSession {
         let modules: [Int64] = [1, 2, 3, 4, 5, 6, 8, 9]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = (module == 2 || module == 3) ? 1 : 0
+            let status: Int64 = allRunning ? 1
+                : module == 4 ? vrStatus
+                : module == 6 ? micStatus
+                : (module == 2 || module == 3) ? 1 : 0
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)

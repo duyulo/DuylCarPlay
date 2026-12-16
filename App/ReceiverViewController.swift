@@ -6,6 +6,7 @@ import MediaPlayer
 import SwiftUI
 import Combine
 import AVKit
+import AVFoundation
 import Network
 import NetworkExtension
 import CoreLocation
@@ -624,8 +625,37 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if clearPhase { refreshProjectionActivity() }
     }
 
+    /// 1.10.2: first-launch permission requests (user request):
+    /// microphone, then location (Wi-Fi SSID read), then local
+    /// network (Bonjour browse trigger). Once only, persisted
+    /// marker set before asking so a kill mid-flow never
+    /// re-prompts every launch; denied users re-enable via
+    /// 设置→关于→打开系统设置.
+    private func requestFirstLaunchPermissionsIfNeeded() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "duylFirstLaunchPermissionsV1102") else { return }
+        d.set(true, forKey: "duylFirstLaunchPermissionsV1102")
+        log(CWL("首次启动：依次请求麦克风、定位、本地网络权限（仅首次）"))
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.log(granted ? CWL("首次启动：麦克风权限已授权") : CWL("首次启动：麦克风权限被拒绝，可在系统设置开启"))
+                if self.locationManager.authorizationStatus == .notDetermined {
+                    self.locationManager.requestWhenInUseAuthorization()
+                }
+                // Local-network prompt has no direct API: a brief
+                // Bonjour browse triggers it (NSLocalNetworkUsage
+                // Description + NSBonjourServices already declared).
+                let browser = NWBrowser(for: .bonjour(type: "_airplay._tcp", domain: nil), using: .tcp)
+                browser.start(queue: .main)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { browser.cancel() }
+                self.log(CWL("首次启动：已触发定位与本地网络权限请求"))
+            }
+        }
+    }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        requestFirstLaunchPermissionsIfNeeded()
         if !running { modeChanged() }
         checkWiFiPresetConsistency(requestPermission: false, logResult: false)
         runPendingProjectionCommand()
@@ -2736,6 +2766,8 @@ extension ReceiverViewController {
                              savedChoice("duylMicCarRate", items: [CWL("自动（16k）"), "16 kHz", "24 kHz", "48 kHz"], values: [0, 16000, 24000, 48000]) { _ in }),
                     .control(CWL("车机麦声道"), icon: ("speaker.wave.3.fill", .systemOrange),
                              savedChoice("duylMicCarChannels", items: [CWL("自动（单声道）"), CWL("单声道"), CWL("双声道")], values: [0, 1, 2]) { _ in }),
+                    .control(CWL("车机麦触发"), icon: ("antenna.radiowaves.left.and.right", .systemOrange),
+                             savedChoice("duylMicCarTrigger", items: [CWL("VR运行+MIC车机"), CWL("VR运行+MIC AEC左"), CWL("全部模块运行"), CWL("VR运行+MIC AEC右"), CWL("不触发（旧）")]) { _ in }),
                     .control(CWL("上行编码"), icon: ("doc.zipper", .systemOrange),
                              savedChoice("duylMicEncoding", items: [CWL("按 iPhone 请求"), CWL("优先 Opus"), CWL("优先 PCM")]) { _ in })
                 ]),
@@ -3410,6 +3442,13 @@ extension ReceiverViewController {
         page(CWL("关于")) { [unowned self] in
             [
                 SettingsSection([.view(self.aboutIdentityCard())]),
+                SettingsSection(footer: CWL("麦克风/定位/本地网络权限首次启动时请求；拒绝后在此跳转系统设置开启。"), [
+                    .action(CWL("打开系统设置（权限）"), icon: ("gearshape.fill", .systemGray)) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                ]),
                 SettingsSection(footer: "Copyright © 2026 xmz28", self.aboutLinks())
             ]
         }

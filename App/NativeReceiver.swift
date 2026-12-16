@@ -60,7 +60,16 @@ final class NativeReceiver {
     var onProjectionVideoReady: (() -> Void)?
     var onFailure: (() -> Void)?
 
+    /// 1.10.2: route car-mic trigger to both CarLife outputs.
+    func requestCarMicTrigger(variant: Int, active: Bool) {
+        wiredCarLife.requestCarMicTrigger(variant: variant, active: active)
+        carLife.requestCarMicTrigger(variant: variant, active: active)
+    }
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true) {
+        NativeMicrophone.carMicTrigger = { [weak self] variant, active in
+            self?.requestCarMicTrigger(variant: variant, active: active)
+        }
+        MicAutoTester.carMicTrigger = NativeMicrophone.carMicTrigger
         let listening = onListening
         queue.async { [weak self] in
             guard let self else { return }
