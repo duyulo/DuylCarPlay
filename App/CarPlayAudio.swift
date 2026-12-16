@@ -168,7 +168,6 @@ final class CarPlayAudio {
                 if session.category != category || session.mode != .default || session.categoryOptions != options {
                     try session.setCategory(category, mode: .default, options: options)
                 }
-                markStep("激活音频会话（\(label)）")
         try session.setActive(true)
                 if audioRoute == 2 {
                     if session.category != .playAndRecord {
@@ -652,6 +651,7 @@ private final class NativeMicrophone {
         if let builtIn = available.first(where: { $0.portType == .builtInMic }) {
             try? session.setPreferredInput(builtIn)
         }
+        markStep("激活音频会话（\(label)）")
         try session.setActive(true)
         if Self.cycleLogDue() {
             onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))，可用输入=\(available.map { $0.portType.rawValue }.joined(separator: ","))")
