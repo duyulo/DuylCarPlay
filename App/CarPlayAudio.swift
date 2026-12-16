@@ -572,7 +572,13 @@ final class NativeMicrophone {
     private static var parkedComboID = -1
     private static var parkedExpiry: DispatchWorkItem?
     private static let tapSlots = DispatchSemaphore(value: 4)
-    private static var rotationCursor = 0
+    // 1.10.3: cursor by combo id, nil = start at combos[0]
+    // (last-good first). The old index cursor overrode the
+    // last-good ordering, so every round re-paid failed combos.
+    private static var rotationCursorID: Int?
+    /// Trigger variants confirmed no-ch5 this app session:
+    /// never wait on them again (800 ms probe only once).
+    private static var confirmedNoCh5Variants: Set<Int> = []
     /// 1.10.2: set by NativeReceiver; sends MODULE_STATUS
     /// VR-running trigger so the head unit streams ch5 mic PCM.
     static var carMicTrigger: ((Int, Bool) -> Void)?
@@ -637,7 +643,7 @@ final class NativeMicrophone {
         combos = ordered.combos; rotating = ordered.rotating
         deferredAdvance = false
         Self.rotationLock.lock()
-        comboIndex = rotating ? min(Self.rotationCursor, combos.count - 1) : 0
+        comboIndex = rotating ? (combos.firstIndex { $0.id == Self.rotationCursorID } ?? 0) : 0
         Self.rotationLock.unlock()
         markStep("SETUP 启动")
         onLog?("麦克风来源：\(settings.sourceLabel)，自动测试\(rotating ? "开" : "关")，组合顺序：\(combos.map(\.label).joined(separator: " → "))，本轮从「\(combo.label)」开始")
@@ -665,7 +671,7 @@ final class NativeMicrophone {
             carTriggerVariant = nextCarTriggerVariant()
             carTriggerActive = true
             Self.carMicTrigger?(carTriggerVariant, true)
-            onLog?("车机麦克风：已发 MODULE_STATUS 触发变体\(carTriggerVariant)「\(MicSettings.carTriggerLabels[carTriggerVariant])」（VR=运行），不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），3 秒无 ch5 数据判失败并轮换触发变体")
+            onLog?("车机麦克风：已发 MODULE_STATUS 触发变体\(carTriggerVariant)「\(MicSettings.carTriggerLabels[carTriggerVariant])」（VR=运行），不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），800ms 无 ch5 数据判失败切手机组合（触发保持后台监听，迟到 ch5 切回）")
             return
         }
         #if os(iOS)
@@ -774,7 +780,7 @@ final class NativeMicrophone {
     private func startWatchdog() {
         guard watchdog == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
-        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
         timer.setEventHandler { [weak self] in
             guard let self, self.state == .starting || self.state == .capturing else { return }
             let real = self.sentPackets - self.packetsAtComboStart
@@ -784,7 +790,7 @@ final class NativeMicrophone {
                 if (0...4).contains(self.combo.id) {
                     UserDefaults.standard.set(self.combo.id, forKey: "duylMicLastGood")
                 }
-                Self.rotationLock.lock(); Self.rotationCursor = 0; Self.rotationLock.unlock()
+                Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
                 self.onLog?("麦克风自动测试命中组合：「\(self.combo.label)」（真实包 \(real)，峰值电平 \(peak)/32768，已记为上次成功组合）")
                 let detail = "「\(self.combo.label)」已喂回 \(self.sentPackets) 包"
                 DispatchQueue.main.async { self.onState?(true, detail) }
@@ -792,9 +798,16 @@ final class NativeMicrophone {
             }
             guard self.rotating, !self.hitMarked, !self.deferredAdvance else { return }
             let elapsed = ProcessInfo.processInfo.systemUptime - self.comboStartedAt
-            if elapsed >= 3, real == 0 || peak < Self.hitPeakThreshold {
+            // 1.10.3: car probe is 800 ms, not 3 s (first voice
+            // of every round stalled the full 3 s, 1.10.2 log);
+            // a variant already confirmed no-ch5 this session
+            // fails immediately. Trigger stays on in background
+            // and late ch5 switches back (feedCarPCM).
+            let carProbe = Self.confirmedNoCh5Variants.contains(self.carTriggerVariant) ? 0.0 : 0.8
+            let limit = self.combo.isCar && real == 0 ? carProbe : 3.0
+            if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
-                    ? "3 秒无 ch5 数据（车机未送/未触发 VR）"
+                    ? "800ms 无 ch5 数据（车机未送/未触发 VR，触发保持后台监听）"
                     : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "3 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)）")
                 self.advanceCombo(reason: reason)
             }
@@ -806,9 +819,15 @@ final class NativeMicrophone {
     /// capture is torn down first; car combo never held a session.
     private func advanceCombo(reason: String) {
         guard state != .stopped else { return }
-        if carTriggerActive {
+        if carTriggerActive, combo.isCar, carFrames == 0 {
+            // 1.10.3: keep VR trigger on in background; late ch5
+            // switches back to car combo. Variant confirmed
+            // no-ch5 this session, never waited on again.
+            Self.confirmedNoCh5Variants.insert(carTriggerVariant)
+            advanceCarTriggerVariant()
+            onLog?("车机麦触发变体\(carTriggerVariant) 本会话确认无 ch5，后续不再等待；触发保持后台监听")
+        } else if carTriggerActive {
             Self.carMicTrigger?(carTriggerVariant, false)
-            if carFrames == 0 { advanceCarTriggerVariant() }
             carTriggerActive = false
         }
         onLog?("麦克风组合「\(combo.label)」结束判别：真实包 \(sentPackets - packetsAtComboStart)，峰值电平 \(comboPeak)/32768，tap buffer \(tapBuffers)（丢弃 \(tapDropped)），转换输出 \(converterOutFrames) 帧")
@@ -817,14 +836,14 @@ final class NativeMicrophone {
         guard rotating, comboIndex + 1 < combos.count else {
             onLog?("麦克风组合「\(combo.label)」失败（\(reason)），\(rotating ? "全部组合已试完，下轮 SETUP 从头再试" : "手动选择不轮换")")
             DispatchQueue.main.async { self.onState?(false, "组合「\(self.combo.label)」失败：\(reason)") }
-            if rotating { Self.rotationLock.lock(); Self.rotationCursor = 0; Self.rotationLock.unlock() }
+            if rotating { Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock() }
             // Stay alive on silence keepalive if enabled; else stop.
             if settings.silenceKeepalive { state = .capturing } else { stopOnQueue() }
             return
         }
         onLog?("麦克风组合「\(combo.label)」失败（\(reason)），自动切下一组合")
         comboIndex += 1
-        Self.rotationLock.lock(); Self.rotationCursor = comboIndex; Self.rotationLock.unlock()
+        Self.rotationLock.lock(); Self.rotationCursorID = combos[comboIndex].id; Self.rotationLock.unlock()
         state = .starting
         generation += 1
         startCombo(gen: generation)
@@ -843,11 +862,11 @@ final class NativeMicrophone {
         if rotating, comboIndex + 1 < combos.count {
             onLog?("麦克风组合「\(combo.label)」失败（\(reason)），不在本轮连跳，下次 SETUP 试下一组合")
             comboIndex += 1
-            Self.rotationLock.lock(); Self.rotationCursor = comboIndex; Self.rotationLock.unlock()
+            Self.rotationLock.lock(); Self.rotationCursorID = combos[comboIndex].id; Self.rotationLock.unlock()
             DispatchQueue.main.async { self.onState?(false, "组合「\(self.combo.label)」待下次 SETUP 测试") }
         } else if rotating {
             onLog?("麦克风组合「\(combo.label)」失败（\(reason)），全部组合已试完，下轮 SETUP 从头再试")
-            Self.rotationLock.lock(); Self.rotationCursor = 0; Self.rotationLock.unlock()
+            Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
             DispatchQueue.main.async { self.onState?(false, "全部组合已试完，下轮从头再试") }
         } else {
             onLog?("麦克风组合「\(combo.label)」失败（\(reason)），手动选择不轮换")
@@ -880,7 +899,7 @@ final class NativeMicrophone {
                     let value = sum / channels
                     mono.append(Int16(clamping: value))
                     self.carPeak = max(self.carPeak, abs(value))
-                    self.comboPeak = max(self.comboPeak, abs(value))
+                    if self.combo.isCar { self.comboPeak = max(self.comboPeak, abs(value)) }
                 }
             }
             let now = ProcessInfo.processInfo.systemUptime
@@ -888,6 +907,22 @@ final class NativeMicrophone {
                 self.carLoggedAt = now
                 self.onLog?("车机麦克风数据：ch\(channel) id=\(id) 累计 \(self.carFrames) 帧 \(self.carBytes) 字节，峰值电平 \(self.carPeak)/32768\(self.carPeak == 0 ? "（静音）" : "")，当前组合「\(self.combo.label)」")
                 self.carPeak = 0
+            }
+            // 1.10.3: late ch5 while a phone combo runs (trigger
+            // kept on in background) switches back to car combo.
+            if self.state == .capturing, !self.combo.isCar, self.carTriggerActive,
+               self.rotating, self.carPeak > 0,
+               let carIndex = self.combos.firstIndex(where: { $0.isCar }) {
+                self.onLog?("车机麦 ch5 迟到数据（峰值 \(self.carPeak)/32768），切回车机麦克风组合")
+                self.teardownEngine()
+                if self.activeCounted { Self.changeActiveCaptures(-1); self.activeCounted = false }
+                self.comboIndex = carIndex
+                self.comboStartedAt = ProcessInfo.processInfo.systemUptime
+                self.packetsAtComboStart = self.sentPackets
+                self.hitMarked = false
+                self.comboPeak = self.carPeak
+                self.tapBuffers = 0; self.tapDropped = 0; self.converterOutFrames = 0
+                Self.rotationLock.lock(); Self.rotationCursorID = self.combos[carIndex].id; Self.rotationLock.unlock()
             }
             guard self.state == .capturing, self.combo.isCar else { return }
             let inRate = self.settings.effectiveCarRate
@@ -1137,6 +1172,10 @@ final class NativeMicrophone {
     private func installTap() {
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         Self.tapSink = self
+        Self.installTap(on: engine)
+        installedTap = true
+    }
+    private static func installTap(on engine: AVAudioEngine) {
         let slots = Self.tapSlots
         // format nil = the input node's actual hardware format.
         // Passing the queried format is what produced 'fmt?' on
@@ -1160,7 +1199,48 @@ final class NativeMicrophone {
                 sink.handleTapBuffer(copy)
             }
         }
-        installedTap = true
+    }
+    /// 1.10.3: prewarm phone capture on CarPlay connect so the
+    /// first voice SETUP feeds real packets immediately instead
+    /// of paying session/engine setup (~300-700 ms) while the
+    /// iPhone tears the uplink down. Parked like a TEARDOWN
+    /// survivor; mixWithOthers so WeChat can interrupt it.
+    /// Failure is silent (log only), never blocks connection.
+    static func prewarmCapture(log: ((String) -> Void)?) {
+        #if os(iOS)
+        let settings = MicSettings.load()
+        guard settings.source != 1, parkedEngine == nil, !hasActiveCapture,
+              AVAudioSession.sharedInstance().recordPermission == .granted else { return }
+        let lastGood = UserDefaults.standard.object(forKey: "duylMicLastGood") as? Int
+        let combo = MicCombo.canonical.first { $0.id == lastGood && !$0.isCar && !$0.voiceProcessing }
+            ?? MicCombo.canonical[1]
+        do {
+            try activateCaptureSession(label: "预热\(combo.label)", voiceChat: combo.voiceChat,
+                                       mixWithOthers: true, defaultToSpeaker: false,
+                                       builtInInput: combo.builtInInput, log: log)
+            let engine = AVAudioEngine()
+            _ = engine.inputNode; _ = engine.mainMixerNode
+            let input = engine.inputNode.outputFormat(forBus: 0)
+            guard input.sampleRate > 0, input.channelCount > 0 else {
+                log?("麦克风预热跳过：输入格式无效 \(describe(input))"); return
+            }
+            installTap(on: engine)
+            engine.prepare()
+            try engine.start()
+            parkedEngine = engine; parkedComboID = combo.id
+            let work = DispatchWorkItem {
+                guard parkedEngine === engine else { return }
+                discardParked()
+                log?("麦克风预热引擎到期停止，释放会话")
+                scheduleSessionRestore(onLog: log)
+            }
+            parkedExpiry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: work)
+            log?("麦克风采集已预热待命（组合「\(combo.label)」，引擎运行中=\(engine.isRunning)），首条语音立即喂真实包")
+        } catch {
+            log?("麦克风预热失败（不影响连接）：\(error.localizedDescription)")
+        }
+        #endif
     }
     private func handleConfigurationChange() {
         guard state == .capturing else { return } // on uplinkQueue
@@ -1284,10 +1364,10 @@ final class NativeMicrophone {
         if rotating, !hitMarked, deferredAdvance {
             onLog?("麦克风上行被拆（本轮启动失败已推进游标），下次 SETUP 试下一组合或从头再试")
         } else if rotating, !hitMarked, comboIndex + 1 < combos.count {
-            Self.rotationLock.lock(); Self.rotationCursor = comboIndex + 1; Self.rotationLock.unlock()
+            Self.rotationLock.lock(); Self.rotationCursorID = combos[comboIndex + 1].id; Self.rotationLock.unlock()
             onLog?("麦克风上行被拆（组合「\(combo.label)」未命中：真实包 \(sentPackets - packetsAtComboStart)，峰值 \(comboPeak)/32768），下次 SETUP 试下一组合")
         } else if rotating, !hitMarked {
-            Self.rotationLock.lock(); Self.rotationCursor = 0; Self.rotationLock.unlock()
+            Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
             onLog?("麦克风上行被拆（全部组合已试完未命中），下轮 SETUP 从头再试")
         }
         if carTriggerActive {

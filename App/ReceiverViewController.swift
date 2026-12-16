@@ -407,6 +407,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         autoLayerDeadline?.cancel(); autoLayerDeadline = nil
         d.set(layer, forKey: "duylSessionLayerLastGood")
         log(CWL("会话层成功：{1} 首帧已发往车机，已记为上次成功层", [sessionLayerName(layer)]))
+        // 1.10.3: prewarm phone capture so first voice is instant.
+        NativeMicrophone.prewarmCapture(log: { [weak self] line in self?.log(line) })
         if autoLayerActive {
             autoLayerActive = false
             log(CWL("自动会话层：{1} 连通成功，停止自动切换", [sessionLayerName(layer)]))
