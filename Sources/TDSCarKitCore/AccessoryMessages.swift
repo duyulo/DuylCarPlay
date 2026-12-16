@@ -29,30 +29,14 @@ public enum AccessoryMessages {
     /// levels are not implemented: their group structure is unconfirmed.
     public enum IdentificationExtension: Int, CaseIterable {
         case basic = 0
-        case componentOnly = 1
-        case messageLists = 2
-        case messageListsAndComponent = 3
-        /// Crelay four tiers (declaresComponent/declaresMessageLists,
-        /// labels below). 1.9.4 starts at the richest tier and
-        /// downgrades one step per 0x1D03: dashboard updates never
-        /// arrived on 1.9.2/1.9.3 and the tail log could not show
-        /// whether identification fell back to basic (subscription
-        /// skipped) or the RouteGuidance component declaration
-        /// (parameter 30) was missing while the 0x5200 subscription
-        /// referenced an undeclared componentID. Trying richest
-        /// first with the downgrade chain covers both; basic still
-        /// connects exactly as before.
-        public var declaresComponent: Bool { self == .componentOnly || self == .messageListsAndComponent }
-        public var declaresMessageLists: Bool { self == .messageLists || self == .messageListsAndComponent }
+        case messageLists = 1
         public var nextLower: IdentificationExtension? {
             rawValue > 0 ? IdentificationExtension(rawValue: rawValue - 1) : nil
         }
         public var label: String {
             switch self {
             case .basic: return "仅 CarPlay 基础识别（0x4301/0x4300）"
-            case .componentOnly: return "基础识别 + 参数 30 组件声明（不动消息列表）"
             case .messageLists: return "基础识别 + 扩展消息列表（不带参数 30）"
-            case .messageListsAndComponent: return "基础识别 + 参数 30 + 扩展消息列表"
             }
         }
         /// Messages the accessory sends (parameter 6): 0x5000
@@ -66,15 +50,15 @@ public enum AccessoryMessages {
         /// with 0x1D03 (device evidence 2026-12-14, 1.4.6).
         public var sentMessages: [UInt16] {
             switch self {
-            case .basic, .componentOnly: return [0x4301]
-            case .messageLists, .messageListsAndComponent: return [0x4301, 0x5000, 0x5002, 0x5200, 0x5203]
+            case .basic: return [0x4301]
+            case .messageLists: return [0x4301, 0x5000, 0x5200]
             }
         }
         /// Messages the accessory receives (parameter 7).
         public var receivedMessages: [UInt16] {
             switch self {
-            case .basic, .componentOnly: return [0x4300]
-            case .messageLists, .messageListsAndComponent: return [0x4300, 0x5001, 0x5201, 0x5202]
+            case .basic: return [0x4300]
+            case .messageLists: return [0x4300, 0x5001, 0x5201, 0x5202]
             }
         }
     }
@@ -104,14 +88,6 @@ public enum AccessoryMessages {
             IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 3, value: Data(mac))]))
         fields.append(try group(24, [IAP2Parameter(id: 0, value: Data([0, 3])), string(1, "WiFiCarPlay"),
             IAP2Parameter(id: 2, value: Data()), IAP2Parameter(id: 4, value: Data())]))
-        if level.declaresComponent {
-            // Parameter 30 component declaration, OpenXPlay table
-            // shape: component identifier 1, name RouteGuidance.
-            // The 0x5200 subscription references componentID 1;
-            // before 1.9.4 it referenced 42, declared nowhere.
-            fields.append(try group(30, [IAP2Parameter(id: 0, value: Data([0, 1])),
-                string(1, "RouteGuidance"), IAP2Parameter(id: 2, value: Data())]))
-        }
         return IAP2Message(id: 0x1d01, parameters: fields)
     }
     /// OpenXPlay 会话层识别整表复刻 (1.6.4 B)

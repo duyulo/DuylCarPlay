@@ -134,12 +134,6 @@ final class WiredCarLifeOutput: NSObject {
         }
     }
 
-    func sendDashboardMedia(_ info: DashboardMediaInfo) {
-        queue.async { [weak self] in guard let self, self.running else { return }; self.session?.sendMediaInfo(info) }
-    }
-    func sendDashboardNavi(_ info: DashboardNaviInfo) {
-        queue.async { [weak self] in guard let self, self.running else { return }; self.session?.sendNaviInfo(info) }
-    }
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
 
     // MARK: Accessory lifecycle
