@@ -119,6 +119,14 @@ final class WiredCarLifeOutput: NSObject {
         }
     }
 
+    /// 1.8.9 wired audio PCM forward (music ch3 / prompt ch4).
+    func appendAudio(_ pcm: Data, prompt: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.session?.audio(pcm, prompt: prompt)
+        }
+    }
+
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
 
     // MARK: Accessory lifecycle
@@ -243,7 +251,7 @@ final class WiredCarLifeOutput: NSObject {
         self.session = session
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
-        for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
+        for channel in [1, 2, 3, 4, 6] { session.attach(EALink(channel: channel, owner: self)) } // +ch4 TTS (1.8.9 Baidu audio)
         emitUSBState(true, acc.name)
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
@@ -501,7 +509,7 @@ final class WiredCarLifeOutput: NSObject {
             let bytes = [UInt8](inbound.prefix(8))
             func be32(_ at: Int) -> Int { Int(UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8 | UInt32(bytes[at + 3])) }
             let channel = be32(0), innerLength = be32(4)
-            guard [1, 2, 3, 5, 6].contains(channel), innerLength >= 8, innerLength <= 0x800000 else { // Crelay take dispatch+cap
+            guard [1, 2, 3, 4, 5, 6].contains(channel), innerLength >= 8, innerLength <= 0x800000 else { // Crelay take dispatch+cap
                 // Not an EA-wrapped frame. A bare 33-byte MFiSAP request is the only
                 // other expected inbound shape; answer it once, raw, with the identity.
                 if !authAnswered, session?.authenticated != true, inbound.count == 33, inbound.first == 1,

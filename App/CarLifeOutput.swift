@@ -13,8 +13,12 @@ import Darwin
 ///
 /// Wire roles follow the OpenXPlay relay: CarWithin listens on seven TCP ports (one per CarLife
 /// channel), announces itself with a one-byte UDP datagram to port 7999, and the head unit
-/// connects in. Video is H.264 Annex-B on channel 2. CarLife carries no audio: sound stays on the
-/// iPhone and reaches the car over its Bluetooth link.
+/// connects in. Video is H.264 Annex-B on channel 2. Audio (1.8.9, Baidu spec):
+/// music PCM s16le 48 kHz stereo on channel 3 (MEDIA_INIT 0x30001 /
+/// MEDIA_DATA 0x30006), prompt/alert PCM on channel 4 (NAV_TTS_INIT
+/// 0x40001 / NAV_TTS_DATA 0x40003 / NAV_TTS_END 0x40002). AAC_SUPPORT=0
+/// declares PCM (no AAC). Microphone uplink (ch5 VR / 0x24) is recorded
+/// only, not implemented.
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -78,6 +82,12 @@ final class CarLifeOutput {
 
     func append(_ accessUnit: Data, codec: VideoCodec) {
         queue.async { [weak self] in self?.appendOnQueue(accessUnit, codec: codec) }
+    }
+
+    /// 1.8.9 wired audio: PCM s16le 48 kHz stereo from the CarPlay
+    /// session, forwarded to the head unit (music ch3 / prompt ch4).
+    func appendAudio(_ pcm: Data, prompt: Bool) {
+        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt) }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
@@ -668,6 +678,11 @@ final class CarLifeSession {
     private var statisticChainSent = false
     private var dataSubscribeAnswered = false
     private var heartbeatLogged = false
+    // 1.8.9 wired audio state: init sent per channel, prompt silence
+    // close (0.8 s), drop counter for backpressure logging.
+    private var musicInitSent = false, promptInitSent = false
+    private var lastPromptAt: DispatchTime?
+    private var audioFramesSent = 0, audioDropped = 0
     private var lastHeartbeatAt: DispatchTime?
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
@@ -723,6 +738,7 @@ final class CarLifeSession {
                 huInfoFallbackSent = false
                 statisticChainSent = false; dataSubscribeAnswered = false
                 streaming = false; waitingForKeyframe = true
+                musicInitSent = false; promptInitSent = false; lastPromptAt = nil
                 lastHeartbeatAt = nil
                 log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
                 sendBatch(match: CarLifeProtoWriter().number(1, 1).data)
@@ -895,6 +911,11 @@ final class CarLifeSession {
                       control?.title ?? CWL("未映射（仅记录）"),
                       String(describing: authenticated)]))
             if authenticated, let control { onControl?(control) }
+        case 0x24, 0x50002, 0x50003, 0x50004, 0x50006, 0x58001:
+            // Microphone uplink (Baidu VR channel / small-id 0x24):
+            // recorded only in 1.8.9, not fed back into CarPlay.
+            log?(CWL("车机麦克风上行 ch{1} id={2} len={3}（仅记录，未实现回传）",
+                     [String(message.channel), String(message.id), String(message.payload.count)]))
         default:
             // Wired EA head units also speak small-id commands (capability/module/
             // audio/heartbeat space) we do not implement yet; log payload hex so a
@@ -1057,6 +1078,50 @@ final class CarLifeSession {
         }
     }
 
+    /// 1.8.9: forward CarPlay PCM to the head unit, Baidu spec.
+    /// Music: ch3 MEDIA_INIT 0x30001 {1:sampleRate 48000, 2:channels 2,
+    /// 3:bits 16} once, then MEDIA_DATA 0x30006 raw s16le frames.
+    /// Prompt/alert: ch4 NAV_TTS_INIT 0x40001 same payload, NAV_TTS_DATA
+    /// 0x40003, NAV_TTS_END 0x40002 after 0.8 s silence (tick).
+    /// Even if the head unit declined audio we still send PCM 48k/16/2
+    /// (Baidu behaviour); backpressure drops instead of queueing stale
+    /// audio. Media channels keep stamp 0 like video.
+    func audio(_ pcm: Data, prompt: Bool) {
+        guard active, authenticated, !pcm.isEmpty else { return }
+        let channel = prompt ? 4 : 3
+        guard let link = channels[channel] else { return }
+        if link.pendingBytes > 256 * 1024 {
+            audioDropped += 1
+            if audioDropped == 1 || audioDropped % 100 == 0 {
+                log?(CWL("有线音频积压丢帧 ch{1} 累计 {2}（车机读速跟不上）",
+                         [String(channel), String(audioDropped)]))
+            }
+            return
+        }
+        let initPayload = CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data
+        if prompt {
+            if !promptInitSent {
+                guard send(4, 262145, initPayload) else { return }
+                promptInitSent = true
+                log?(CWL("有线音频：提示音通道初始化 NAV_TTS_INIT 48k/16bit/立体声"))
+            }
+            lastPromptAt = .now()
+            if send(4, 262147, pcm) { audioFramesSent += 1 }
+        } else {
+            if !musicInitSent {
+                guard send(3, 196609, initPayload) else { return }
+                musicInitSent = true
+                log?(CWL("有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
+            }
+            if send(3, 196614, pcm) {
+                audioFramesSent += 1
+                if audioFramesSent == 1 {
+                    log?(CWL("有线音频：首帧 PCM 已发往车机 ch3"))
+                }
+            }
+        }
+    }
+
     private func sendHeartbeat() {
         lastHeartbeatAt = DispatchTime.now()
         if !heartbeatLogged {
@@ -1096,6 +1161,14 @@ final class CarLifeSession {
             // waiting for video negotiation/authenticated; gating it
             // deadlocked (HU never sent 98311, we never heartbeated).
             sendHeartbeat()
+        }
+        // 1.8.9: prompt channel silence close (0.8 s) -> NAV_TTS_END,
+        // next prompt re-inits. Music channel stays initialized.
+        if promptInitSent, let last = lastPromptAt,
+           Double(now - last.uptimeNanoseconds) / 1e9 >= 0.8 {
+            promptInitSent = false; lastPromptAt = nil
+            send(4, 262146)
+            log?(CWL("有线音频：提示音静默 0.8 秒，NAV_TTS_END 关闭提示通道"))
         }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }

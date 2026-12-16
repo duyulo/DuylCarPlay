@@ -46,6 +46,8 @@ final class CarPlayMediaSession {
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
+    /// 1.8.9: decoded PCM tap (s16le 48k stereo, prompt flag).
+    var onAudioPCM: ((Data, Bool) -> Void)?
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
     /// Consumers opt in; existing output transports keep their current stop policies.
     var onVideoSourceState: ((UUID, Bool) -> Void)?
@@ -76,8 +78,10 @@ final class CarPlayMediaSession {
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     audio.removeValue(forKey: type.intValue)?.stop()
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
-                        connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
+                        connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
+                        audioType: audioType)
                     output.onLog = { [weak self] in self?.onLog?($0) }
+                    output.onPCM = { [weak self] pcm, prompt in self?.onAudioPCM?(pcm, prompt) }
                     audio[type.intValue] = output
                     hadAudio = true
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,

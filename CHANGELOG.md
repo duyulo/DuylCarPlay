@@ -24,6 +24,10 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.8.9（build 72）· 2026-12-16
+
+- 有线 CarLife 音频出声（用户实车：没声音必须选蓝牙；OpenXPlay/Crelay 同样无有线声，参考百度官方）：断点确证为三段全缺——CarLife 模式下 soundOutput 恒 .phone 使 audioEnabled=false，CarPlay 会话不声明音频资源、features 剥音频位，iPhone 自行走蓝牙；iOS 侧 PCM 无转发；CarLife 侧无音频帧。修复：声音出口 MyLife（有线）或自动+CarLife 输出时声明音频资源，CarPlay RTP 解码 PCM 转 s16le 48k 立体声（20ms 分块、线性重采样、单声道复制）转发车机，本机不播放；明确选车机蓝牙/iPhone 扬声器不被覆盖。百度规格：音乐 ch3 MEDIA_INIT 0x30001{48000,2,16}+MEDIA_DATA 0x30006，提示音 ch4 NAV_TTS_INIT 0x40001+NAV_TTS_DATA 0x40003+静默 0.8 秒 NAV_TTS_END 0x40002；AAC_SUPPORT=0 表示走 PCM；积压 >256KB 丢帧防陈旧音频；EA 通道表加 ch4。麦克风上行（ch5 VR/0x24）仅记录未实现，Siri/通话下行暂随音乐通道。音频资源恢复后媒体硬键是否被 iOS 接受，靠日志判别。
+
 ## 1.8.8（build 71）· 2026-12-16
 
 - 硬键注入无效修复（1.8.7 实车：15/16 到达并映射但 CarPlay 无反应，14 未映射，音量正常）：①键码表纠正为百度自有 KEYCODE_* 表（apollo-DuerOS ServiceTypes.kt），不是 Android 码——14=BACK→返回、15=SEEK_SUB→上一曲、16=SEEK_ADD→下一曲、1/30=HOME、2/3=接听/挂断、6/7=选择下/上、20=OK、21–24=方向、31=MEDIA_START→播放、32=MEDIA_STOP→暂停、33=VR_START→Siri，17/18 音量车机本地处理仅记录；此前按 Android 码映射多处错位。②iAP2 识别扩展档方向写反纠正：参数 6 发送表改 [4301,5000,5200]、参数 7 接收表改 [4300,5001,5201,5202]（此前写反，日志 0x1D03 拒绝字段 0006:50015201/0007:52005000 为证，每轮降档 basic、从未订阅 Now Playing）；识别通过后发送 0x5000/0x5200 订阅，0x5001/0x5201/0x5202 更新仅记录；降档兜底不变。③HID 按键按下/释放间隔 80ms（此前背靠背同批发送，可能被接收端合并吞掉；触摸因人工时序不受影响）。④注入全量日志：控制名、媒体会话有无、HID uuid、报告字节、发送/释放结果。媒体描述符与报告索引编码与 DiPlay/CatPlay 已证实现一致，未改；音频关闭时 iOS 是否忽略媒体键仍待实车判别（日志可证注入已发出）。

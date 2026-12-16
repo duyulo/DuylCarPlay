@@ -81,7 +81,22 @@ final class CarPlayAudio {
     private static var hasSpeakerOverride = false
     #endif
     var onLog: ((String) -> Void)?
-    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
+    /// 1.8.9: decoded PCM tap for wired CarLife audio. Receives
+    /// s16le 48 kHz stereo chunks (~20 ms) and whether this stream is
+    /// prompt/alert (CarLife TTS ch4) vs music (ch3).
+    var onPCM: ((Data, Bool) -> Void)?
+    let audioType: String
+    private var pcmAccumulator = Data()
+    private var wiredLogged = false
+    /// Wired route (MyLife 有线 / 自动+CarLife 输出): forward PCM to
+    /// the head unit and do not play locally (no Bluetooth needed,
+    /// no speaker echo). Bluetooth/speaker routes keep local playback.
+    private var wiredAudio: Bool {
+        let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+        return route == 3 || route == 0
+    }
+    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil, audioType: String = "") throws {
+        self.audioType = audioType
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output
@@ -103,6 +118,18 @@ final class CarPlayAudio {
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }
+            if wiredAudio, onPCM != nil {
+                // 1.8.9: forward decoded PCM to CarLife, skip local
+                // playback entirely (head unit is the speaker now).
+                if !wiredLogged {
+                    wiredLogged = true
+                    onLog?(CWL("有线音频：CarPlay 音频流 {1} 转发车机（{2} Hz/{3} 声道→48k/16bit/立体声），本机不播放",
+                               [audioType.isEmpty ? CWL("media") : audioType,
+                                String(describing: format.sampleRate), String(describing: format.channels)]))
+                }
+                forwardPCM(buffer)
+                return
+            }
             let frames = Int(buffer.frameLength)
             guard queuedFrames + frames <= format.sampleRate * 2 else { overflowPackets += 1; return }
             if !playing {
@@ -111,7 +138,7 @@ final class CarPlayAudio {
                 retryPlaybackAt = now + 0.5
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
-                // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，待协议接入，按自动走系统路由）
+                // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，PCM 转发车机）；自动+CarLife 输出同样走有线
                 let audioRoute = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || audioRoute == 2
                 var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
@@ -200,6 +227,34 @@ final class CarPlayAudio {
         } catch {
             rejected += 1
             if rejected <= 3 { onLog?(CWL("音频数据包被拒绝：{1}", [String(describing: error.localizedDescription)])) }
+        }
+    }
+
+    /// Convert decoded Float32 PCM to s16le 48 kHz stereo, chunked
+    /// to ~20 ms (960 frames). Linear resample when the CarPlay
+    /// stream is not already 48 kHz; mono is duplicated.
+    private func forwardPCM(_ buffer: AVAudioPCMBuffer) {
+        guard let planes = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+        let inFrames = Int(buffer.frameLength)
+        let inRate = format.sampleRate
+        let outFrames = max(1, inFrames * 48000 / max(1, inRate))
+        var chunk = Data(capacity: outFrames * 4)
+        for frame in 0..<outFrames {
+            let src = min(inFrames - 1, frame * inRate / 48000)
+            for channel in 0..<2 {
+                let plane = planes[min(channel, format.channels - 1)]
+                let value = plane[src].isFinite ? max(-1, min(1, plane[src])) : 0
+                let sample = UInt16(bitPattern: Int16(value * 32767))
+                chunk.append(UInt8(truncatingIfNeeded: sample))
+                chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
+            }
+        }
+        pcmAccumulator.append(chunk)
+        let prompt = ["alert", "navigation", "prompt"].contains(audioType)
+        while pcmAccumulator.count >= 3840 {
+            let piece = Data(pcmAccumulator.prefix(3840))
+            pcmAccumulator.removeFirst(3840)
+            onPCM?(piece, prompt)
         }
     }
 

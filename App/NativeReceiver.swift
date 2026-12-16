@@ -368,6 +368,16 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
+                // 1.8.9: wired CarLife audio PCM forward.
+                // Only claim the PCM tap when a CarLife output exists;
+                // otherwise CarPlayAudio keeps local playback (iPad mode).
+                if configuration.carLifeEnabled || configuration.carLifeWiredEnabled {
+                media.onAudioPCM = { [weak self] pcm, prompt in
+                    guard let self else { return }
+                    if configuration.carLifeEnabled { self.carLife.appendAudio(pcm, prompt: prompt) }
+                    if configuration.carLifeWiredEnabled { self.wiredCarLife.appendAudio(pcm, prompt: prompt) }
+                }
+                }
                 if let nightMode { media.setNightMode(nightMode) }
                 var reportedProjectionVideo = false
                 let projectionVideoReady = onProjectionVideoReady

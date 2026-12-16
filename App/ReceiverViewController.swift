@@ -56,10 +56,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         return saved
     }()
     private var receivesAudioFromAnotherDevice: Bool { modeControl.selectedSegmentIndex == 0 }
+    /// 1.8.9: wired CarLife audio active when output is CarLife and
+    /// route is MyLife 有线 (3) or 自动 (0, wired preferred). Explicit
+    /// 车机蓝牙 (1) / iPhone 扬声器 (2) selections are never overridden.
+    private var wiredAudioActive: Bool {
+        guard outputMode == .carLife || outputMode == .carLifeWired else { return false }
+        let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+        return route == 3 || route == 0
+    }
     private var soundOutput: SoundOutput {
-        // 1.8.0: CarLife carries no audio; sound stays on the phone
-        // (head-unit Bluetooth). Only the iPad-receiver mode plays locally.
-        if outputMode == .carLife || outputMode == .carLifeWired { return .phone }
+        // CarLife output: wired audio claims the CarPlay audio
+        // resource (audioEnabled) so PCM reaches the app and is
+        // forwarded to the head unit; Bluetooth route leaves audio
+        // on the phone (audioEnabled off, iPhone routes it itself).
+        if outputMode == .carLife || outputMode == .carLifeWired {
+            return wiredAudioActive ? .carWithin : .phone
+        }
         if selectedSoundOutput == .carWithin && !receivesAudioFromAnotherDevice { return .phone }
         return selectedSoundOutput
     }
@@ -2615,7 +2627,7 @@ extension ReceiverViewController {
             log(CWL("声音出口已切换：车机蓝牙（需已配对并选中车机蓝牙）"))
         case 3:
             try? session.overrideOutputAudioPort(.none)
-            log(CWL("声音出口已选择 MyLife（有线）：底座暂无 CarLife 音频通道，待协议接入，当前按自动走系统路由"))
+            log(CWL("声音出口已选择 MyLife（有线）：声音经 USB 发给车机（下次连接生效），无需蓝牙"))
         default:
             try? session.overrideOutputAudioPort(.none)
             log(CWL("声音出口已切换：自动"))
@@ -2647,7 +2659,7 @@ extension ReceiverViewController {
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("自动：系统决定路由，没声音或反复切换时再改。车机蓝牙需先配对并选中车机蓝牙。MyLife（有线）底座暂无 CarLife 音频通道，待协议接入，当前按自动走系统路由。"), [
+                SettingsSection(footer: CWL("自动：CarLife 连接时优先有线发声，无需蓝牙。MyLife（有线）：声音经 USB 发给车机。车机蓝牙需先配对并选中车机蓝牙。改出口后下次连接生效。"), [
                     .control(CWL("声音出口"), icon: ("speaker.wave.2.fill", .systemOrange), audioRouteControl),
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
