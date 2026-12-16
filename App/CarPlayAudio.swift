@@ -471,7 +471,7 @@ struct MicCombo: Equatable {
         // 1.10.9: car mic only (user order); phone fallback code
         // retained but never tests or rotates.
         _ = settings
-        return (canonical, true)
+        return (canonical, false)
     }
 }
 
@@ -649,7 +649,7 @@ final class NativeMicrophone {
             carMicIsOpen = true
             carMicResent = false; carMicLastResendAt = 0
             Self.carMicOpen?(true)
-            onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），无 ch5 数据周期重发开麦帧（变体轮换）")
+            onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），无 ch5 数据周期重发开麦帧（当前手动方案）")
             return
         }
         #if os(iOS)
@@ -1666,7 +1666,7 @@ final class MicAutoTester {
                 return
             }
             Self.carMicOpen?(true)
-            self.onLog?("麦克风自动测试车机麦：已发开麦 65572，等待 ch5 PCM")
+            self.onLog?("手动测试车机麦：已发开麦 65572（当前方案），等待 ch5 PCM")
             queue.asyncAfter(deadline: .now() + 1.5) {
                 // Silent at halfway: resend open + BT hint.
                 if self.peak < 256 {

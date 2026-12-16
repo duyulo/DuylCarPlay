@@ -702,8 +702,11 @@ final class CarLifeSession {
     // window; sustained VR=1 (1.10.6) pinned the cluster in
     // VR-listening, resend/rotation never opened ch5.
     private var carMicOpen = false
-    private var carMicVariant = 0
-    private var carMicAcked = false
+    // 1.10.11: manual scheme, no auto matrix. 0 = A 双席
+    // (65572/65571 type0, VR/MIC always 0); 1 = B Gemini
+    // (type3 + VR=1 module resend window). Read at open,
+    // stored so close matches even if setting flips mid-call.
+    private var carMicScheme = 0
     private var carMicFramesSeen = 0
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
@@ -1031,73 +1034,40 @@ final class CarLifeSession {
         deviceSent = true
     }
 
-    /// 1.10.8: car mic open/close (三方定版). Uplink SETUP
-    /// -> ch1 65572 opens the head-unit mic lane (ch5 PCM
-    /// follows); combo end / switch / stop -> 65571 closes.
-    /// Silent (no ch5) -> resend the open frame once.
-    /// Payload form unconfirmed in Baidu docs: empty payload,
-    /// type 3 via send(); log says so plainly.
-    // 1.10.9 full-factor car-mic matrix (user order: test
-    // everything in one package). Variant rotates per open
-    // attempt, persisted cursor, hit variant remembered:
-    // 0 empty / 1 payload 16k mono / 2 payload flag {1:1} /
-    // 3 empty+ack first ch5 (65604) / 4 empty+VR window /
-    // 5 payload 48k stereo / 6 payload16k+ack / 7 ack+VR /
-    // 8 payload16k+VR / 9 module table all running /
-    // 10 payload16k+ack+VR / 11 empty+ack+VR.
-    // Evidence: 1.10.8 open -> one ch5 frame 360449 (0x58001,
-    // 1024B zero) then silence; lane opens, stream stalls.
-    private var carMicAckWanted: Bool { [3, 6, 7, 10, 11].contains(carMicVariant) }
-    private var carMicVRWanted: Bool { [4, 7, 8, 10, 11].contains(carMicVariant) }
+    /// 1.10.11: car mic two manual schemes (user order, no
+    /// auto test): A 双席反汇编 65572/65571 type0, VR/MIC
+    /// always 0; B Gemini type3 + VR=1 module resend before
+    /// open, VR=0 after close. Setting duylCarMicScheme
+    /// (0=A default, 1=B), read at open, next open applies.
+    /// 12-variant auto matrix (1.10.9) removed.
     func setCarMicOpen(_ open: Bool) {
         if open, carMicOpen {
-            let sent = send(1, 65572, carMicOpenPayload())
-            log?("车机麦开麦 65572 保活重发（矩阵变体\(carMicVariant)/12）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
+            log?("车机麦开麦 65572 保活重发（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         guard open != carMicOpen else { return }
         carMicOpen = open
         if open {
-            if let hit = UserDefaults.standard.object(forKey: "duylCarMicVariantHit") as? Int {
-                carMicVariant = ((hit % 12) + 12) % 12
-            } else {
-                let cursor = UserDefaults.standard.object(forKey: "duylCarMicVariant") as? Int ?? 0
-                carMicVariant = ((cursor % 12) + 12) % 12
-                UserDefaults.standard.set(cursor + 1, forKey: "duylCarMicVariant")
-            }
-            carMicAcked = false
+            carMicScheme = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 1 ? 1 : 0
             carMicFramesSeen = 0
-            if carMicVariant == 9 { sendModuleStatus(force: true, allRunning: true) }
-            let sent = send(1, 65572, carMicOpenPayload())
-            if carMicVRWanted { sendModuleStatus(force: true, vrRunning: true) }
-            log?("车机麦开麦 65572 矩阵变体\(carMicVariant)/12：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            if carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: true) }
+            let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
+            log?("车机麦开麦 65572（方案\(carMicScheme == 0 ? "A双席 type0，VR/MIC恒0" : "B谷歌 type3+VR=1窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
         } else {
-            if carMicVRWanted || carMicVariant == 9 { sendModuleStatus(force: true) }
-            let sent = send(1, 65571)
-            log?("车机麦关麦 65571（矩阵变体\(carMicVariant)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            let sent = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
+            if carMicScheme == 1 { sendModuleStatus(force: true) }
+            log?("车机麦关麦 65571（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 type3，VR已回0")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
         }
     }
-    private func carMicOpenPayload() -> Data {
-        switch carMicVariant {
-        case 1, 6, 8, 10: return CarLifeProtoWriter().number(1, 16000).number(2, 1).number(3, 16).data
-        case 2: return CarLifeProtoWriter().number(1, 1).data
-        case 5: return CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data
-        default: return Data()
-        }
-    }
-    /// Called when ch5 PCM peak proves the lane: remember variant.
+    /// Called when ch5 PCM peak proves the lane: log scheme.
     func noteCarMicHit() {
-        UserDefaults.standard.set(carMicVariant, forKey: "duylCarMicVariantHit")
+        log?("车机麦命中：方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
     private func noteCarMicFrame(_ message: CarLifeMessage) {
         carMicFramesSeen += 1
-        if carMicAckWanted, carMicOpen, !carMicAcked {
-            carMicAcked = true
-            let sent = send(1, 65604)
-            log?("车机麦首帧应答 65604（矩阵变体\(carMicVariant)）：发送\(sent ? "成功" : "失败")")
-        }
         if carMicFramesSeen <= 10 {
             log?("车机麦 ch5 帧 #\(carMicFramesSeen)：id=\(message.id) (0x\(String(message.id, radix: 16))) len=\(message.payload.count) stamp=\(message.stamp) 前16字节=" +
                  message.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
@@ -1288,7 +1258,7 @@ final class CarLifeSession {
     }
 
     @discardableResult
-    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), stamp: Int = 0) -> Bool {
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), stamp: Int = 0, wireType: Int? = nil) -> Bool {
         guard active, let link = channels[channel] else { return false }
         // ch1 内帧第二字段是 type 不是 stamp（百度/OpenXPlay/
         // Crelay 三家一致，1.7.0 确证）：MATCH 65538 -> 2，其余
@@ -1296,7 +1266,7 @@ final class CarLifeSession {
         // AUTHEN_RESULT 65611 -> 2、metadata 65589 -> 0。
         // 媒体通道不动，保留调用方 stamp。
         var wireStamp = stamp
-        if channel == 1 {
+        if let wireType { wireStamp = wireType } else if channel == 1 {
             switch id {
             case 65538, 65611: wireStamp = 2
             case 65617: wireStamp = 1
