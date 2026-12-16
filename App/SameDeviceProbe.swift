@@ -164,6 +164,13 @@ final class SameDeviceProbe {
             onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
             if identificationLevel == .basic {
                 onLog?(CWL("本轮识别没声明 0x5000/0x5001/0x5200/0x52xx，跳过多媒体与路线引导订阅"))
+            } else {
+                // Declare interest in Now Playing / Route Guidance so iOS
+                // treats this accessory as a media endpoint; without the
+                // subscription the media HID keys may be ignored while
+                // touch (same event channel) still works.
+                try? send(IAP2Message(id: 0x5000, parameters: []))
+                try? send(IAP2Message(id: 0x5200, parameters: []))
             }
             stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
             onIdentified?()
@@ -183,8 +190,8 @@ final class SameDeviceProbe {
             } else {
                 finish(CWL("iOS 拒绝了基础识别（0x1D03）：{1}", [String(describing: rejected)]))
             }
-        case 0x5000, 0x5200:
-            // Now Playing / Route Guidance subscription from iOS; recorded
+        case 0x5001, 0x5201, 0x5202:
+            // Now Playing / Route Guidance updates from iOS; recorded
             // only until the wired module-state path needs the data.
             onLog?(String(format: CWL("iAP2 订阅消息 0x%04X（仅记录）"), message.id))
         case 0x4300:

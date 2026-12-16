@@ -251,10 +251,22 @@ final class CarPlayMediaSession {
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))
     }
-    /// Momentary HID key: the press report followed by the all-released report.
+    /// Momentary HID key: press report, then the all-released report
+    /// 80 ms later. Back-to-back press+release in one flush can be
+    /// coalesced away by the receiver; touch never hits this because
+    /// down/up arrive at human timing. Every injection is logged with
+    /// its report bytes and send result (1.8.8 hard-key diagnosis).
     func pressHID(_ uuid: String, _ report: Data, release: Data) {
-        guard sendHID(uuid, report, label: CWL("按键")) else { onLog?(CWL("按键未发送：事件通道尚未连接")); return }
-        _ = sendHID(uuid, release, label: CWL("按键"))
+        let hex = report.map { String(format: "%02x", $0) }.joined()
+        guard sendHID(uuid, report, label: CWL("按键")) else {
+            onLog?(CWL("HID 按键未发送：事件通道尚未连接 uuid={1} report={2}", [uuid, hex])); return
+        }
+        onLog?(CWL("HID 按键已发送 uuid={1} report={2}，80ms 后释放", [uuid, hex]))
+        queue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            let ok = self.sendHID(uuid, release, label: CWL("按键"))
+            self.onLog?(CWL("HID 按键释放{1} uuid={2}", [ok ? CWL("已发送") : CWL("未发送（通道已断）"), uuid]))
+        }
     }
     func requestSiri() {
         guard sendCommand(["type": "requestSiri", "params": ["siriAction": 2]], label: "Siri") else {

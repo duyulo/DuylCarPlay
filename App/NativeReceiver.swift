@@ -214,6 +214,8 @@ final class NativeReceiver {
     }
 
     private func pressOnQueue(_ control: CarPlayControl) {
+        log(CWL("注入 CarPlay 按键：{1}（媒体会话{2}）",
+                [control.title, activeMedia == nil ? CWL("无") : CWL("有")]))
         guard let media = activeMedia else {
             log(CWL("CarPlay 尚未连接，无法发送「{1}」", [control.title]))
             return

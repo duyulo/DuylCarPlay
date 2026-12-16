@@ -880,7 +880,7 @@ final class CarLifeSession {
             catch { log?(CWL("忽略无效触控数据")) }
         case 425992:
             // 百度 CarlifeCarHardKeyCode (0x68008, ch6): required int32
-            // keycode = 1, Android keycode semantics. Always log arrival
+            // keycode = 1, Baidu KEYCODE_* table (not Android). Always log arrival
             // (1.8.7): real-car logs must show whether the head unit
             // sends hard keys at all, which code, and what it mapped to.
             guard let code = try? proto().number(1) else {
@@ -1205,47 +1205,58 @@ final class CarLifeSession {
         touches.removeAll(); onTouches?([])
     }
 
-    /// Standard Android/CarLife key names for the steering-wheel key detector log.
+    /// Baidu CarLife hard-key names (apollo-DuerOS ServiceTypes.kt
+    /// KEYCODE_* table, lines 358-408). NOT Android keycodes: e.g.
+    /// 14=BACK, 15=SEEK_SUB, 16=SEEK_ADD, 19=MUTE, 33=VR_START.
+    /// Real-car log 2026-12-16: Civic sends 14/15/16.
     static func keyName(forKey code: Int64) -> String {
         switch code {
-        case 3: return CWL("主页")
-        case 4: return CWL("返回")
-        case 5: return CWL("接听")
-        case 6: return CWL("挂断")
-        case 19, 21: return CWL("上一项")
-        case 20, 22: return CWL("下一项")
-        case 23, 66: return CWL("选择/确认")
-        case 24: return CWL("音量+")
-        case 25: return CWL("音量-")
-        case 79, 85: return CWL("播放/暂停")
-        case 126: return CWL("播放")
-        case 127: return CWL("暂停")
-        case 15, 16: return code == 15 ? CWL("上一曲") : CWL("下一曲")
+        case 1: return CWL("主页")
+        case 2: return CWL("接听")
+        case 3: return CWL("挂断")
+        case 4: return CWL("挂断/静音")
+        case 5: return CWL("HFP")
+        case 6: return CWL("下一项")
+        case 7: return CWL("上一项")
+        case 8: return CWL("设置")
+        case 9: return CWL("媒体")
+        case 11: return CWL("导航")
+        case 14: return CWL("返回")
+        case 15: return CWL("上一曲")
+        case 16: return CWL("下一曲")
+        case 17: return CWL("音量-")
+        case 18: return CWL("音量+")
+        case 19: return CWL("静音")
+        case 20: return CWL("选择/确认")
+        case 21: return CWL("左")
+        case 22: return CWL("右")
+        case 23: return CWL("上")
+        case 24: return CWL("下")
+        case 29: return CWL("电话")
+        case 30: return CWL("主页")
+        case 31: return CWL("播放")
+        case 32: return CWL("停止")
         case 33: return CWL("语音/Siri")
-        case 86: return CWL("停止")
-        case 87: return CWL("下一曲")
-        case 88: return CWL("上一曲")
-        case 164: return CWL("静音")
-        case 219, 231: return CWL("语音/Siri")
+        case 34: return CWL("语音结束")
         default: return CWL("未映射")
         }
     }
 
-    /// Android key codes are the only mapping this transport supplies; unknown keys stay local.
+    /// Baidu CarLife KEYCODE_* mapping; volume (17/18) is handled by the
+    /// head unit locally (real-car verified) and stays record-only.
     private static func control(forKey code: Int64) -> CarPlayControl? {
         switch code {
-        case 3: .home
-        case 4: .back
-        case 19, 21: .knobPrevious
-        case 20, 22: .knobNext
-        case 23, 66: .select
-        case 79, 85: .playPause
-        case 126: .play
-        case 127: .pause
-        case 87, 16: .next
-        case 88, 15: .previous
-        case 219, 231, 33: .siri
-        case 5, 6: .hookSwitch
+        case 1, 30: .home
+        case 14: .back
+        case 7, 21, 23: .knobPrevious
+        case 6, 22, 24: .knobNext
+        case 20: .select
+        case 31: .play
+        case 32: .pause
+        case 16: .next
+        case 15: .previous
+        case 33: .siri
+        case 2, 3: .hookSwitch
         default: nil
         }
     }

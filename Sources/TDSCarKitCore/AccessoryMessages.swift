@@ -39,20 +39,26 @@ public enum AccessoryMessages {
             case .messageLists: return "基础识别 + 扩展消息列表（不带参数 30）"
             }
         }
-        /// Messages the accessory sends (parameter 6). Never list auth
+        /// Messages the accessory sends (parameter 6): 0x5000
+        /// StartNowPlayingUpdates and 0x5200 StartRouteGuidanceUpdates
+        /// are accessory-to-device (OpenXPlay table agrees: sent has
+        /// 5000/5200, received has 5001/5201/5202). 1.8.7 and earlier
+        /// had the pair swapped, so iOS rejected this level with
+        /// 0x1D03 (0006:50015201, 0007:52005000, real-car log
+        /// 2026-12-16) and every session fell back to basic. Never list auth
         /// (0xAAxx) or identification (0x1Dxx) messages: iOS rejects them
         /// with 0x1D03 (device evidence 2026-12-14, 1.4.6).
         public var sentMessages: [UInt16] {
             switch self {
             case .basic: return [0x4301]
-            case .messageLists: return [0x4301, 0x5001, 0x5201]
+            case .messageLists: return [0x4301, 0x5000, 0x5200]
             }
         }
         /// Messages the accessory receives (parameter 7).
         public var receivedMessages: [UInt16] {
             switch self {
             case .basic: return [0x4300]
-            case .messageLists: return [0x4300, 0x5000, 0x5200]
+            case .messageLists: return [0x4300, 0x5001, 0x5201, 0x5202]
             }
         }
     }
