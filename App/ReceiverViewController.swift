@@ -2736,14 +2736,14 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("只用车机麦克风（不激活手机录音，无微信占用）；开麦变体自动轮换。改设置后下次语音请求生效。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
                              }),
                     .control(CWL("麦克风来源"), icon: ("mic.circle.fill", .systemRed),
-                             savedChoice("duylMicSource", items: [CWL("自动"), CWL("车机麦克风"), CWL("手机麦克风")]) { [weak self] index in
-                                 self?.log(CWL("麦克风来源已选：{1}", [["自动", "车机麦克风", "手机麦克风"][index]]))
+                             savedChoice("duylMicSource", items: [CWL("车机麦克风")]) { [weak self] _ in
+                                 self?.log(CWL("麦克风来源：车机麦克风"))
                              }),
                     .control(CWL("自动测试轮换"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
                              savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in
@@ -2786,7 +2786,7 @@ extension ReceiverViewController {
         let label = UILabel()
         label.numberOfLines = 0
         label.font = .preferredFont(forTextStyle: .subheadline)
-        label.text = CWL("逐组合各采集约 3 秒（车机麦→手机麦各因素组合），测真实包数、峰值电平与输入路由，不依赖微信/CarPlay 上行。车机麦组合需已连接车机，未连接明示跳过。点开始后按提示对着手机/车机说话。")
+        label.text = CWL("只测车机麦一组约 3 秒，测真实包数与峰值电平。需已连接车机，未连接明示跳过。点开始后对着车机说话。")
         return page(CWL("麦克风自动测试")) { [unowned self] in
             [
                 SettingsSection(footer: CWL("通过判据：真实包≥25 且峰值电平≥256/32768。测完汇总推荐组合，可一键设为上次成功/默认，下次语音请求优先用它。"), [
@@ -2824,7 +2824,7 @@ extension ReceiverViewController {
     }
 
     private var micLastGoodText: String {
-        let labels = ["车机麦克风", "手机麦 default+内置", "手机麦 voiceChat+内置"]
+        let labels = ["车机麦克风"]
         guard let id = UserDefaults.standard.object(forKey: "duylMicLastGood") as? Int, labels.indices.contains(id) else {
             return CWL("暂无（自动测试命中后记录）")
         }

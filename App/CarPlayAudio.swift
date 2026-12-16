@@ -454,10 +454,11 @@ struct MicCombo: Equatable {
     let voiceChat: Bool
     let voiceProcessing: Bool
     let builtInInput: Bool
+    // 1.10.9 (user order): phone-mic testing removed; only the
+    // car combo tests/rotates. Phone capture code stays as an
+    // unused fallback, source defaults to car.
     static let canonical: [MicCombo] = [
         MicCombo(id: 0, label: "车机麦克风", isCar: true, voiceChat: false, voiceProcessing: false, builtInInput: false),
-        MicCombo(id: 1, label: "手机麦 default+内置", isCar: false, voiceChat: false, voiceProcessing: false, builtInInput: true),
-        MicCombo(id: 2, label: "手机麦 voiceChat+内置", isCar: false, voiceChat: true, voiceProcessing: false, builtInInput: true),
     ]
     static func manualPhone(_ settings: MicSettings) -> MicCombo {
         let modeLabel = ["default", "voiceChat", "voiceChat+回声消除"][min(2, max(0, settings.sessionMode))]
@@ -467,33 +468,10 @@ struct MicCombo: Equatable {
     }
     /// Ordered combos for one uplink: last-good first when rotating.
     static func ordered(settings: MicSettings) -> (combos: [MicCombo], rotating: Bool) {
-        switch settings.source {
-        case 1: return ([canonical[0]], false)
-        case 2: return ([manualPhone(settings)], false)
-        default:
-            // 1.10.0 migration: 1.9.9 marked default+system-input
-            // (id 4) as last-good from packet count alone while its
-            // route was CarAudio silence; clear that false hit once.
-            let defaults = UserDefaults.standard
-            if !defaults.bool(forKey: "duylMicLastGoodV1100") {
-                defaults.set(true, forKey: "duylMicLastGoodV1100")
-                if defaults.object(forKey: "duylMicLastGood") as? Int == 4 {
-                    defaults.removeObject(forKey: "duylMicLastGood")
-                }
-            }
-            // 1.10.7: combos trimmed to three (car / default+built-in /
-            // voiceChat+built-in); clear last-good pointing at the
-            // deleted echo-cancel (3) / system-input (4) combos.
-            if let stale = defaults.object(forKey: "duylMicLastGood") as? Int, stale == 3 || stale == 4 {
-                defaults.removeObject(forKey: "duylMicLastGood")
-            }
-            let lastGood = defaults.object(forKey: "duylMicLastGood") as? Int
-            var list = canonical
-            if let lastGood, let hit = canonical.first(where: { $0.id == lastGood }) {
-                list = [hit] + canonical.filter { $0.id != lastGood }
-            }
-            return settings.autoTest ? (list, true) : ([list[0]], false)
-        }
+        // 1.10.9: car mic only (user order); phone fallback code
+        // retained but never tests or rotates.
+        _ = settings
+        return (canonical, true)
     }
 }
 
@@ -593,8 +571,10 @@ final class NativeMicrophone {
     /// 1.10.8: set by NativeReceiver; ch1 65572 open /
     /// 65571 close around the uplink window (三方定版).
     static var carMicOpen: ((Bool) -> Void)?
+    static var carMicHit: (() -> Void)?
     private var carMicIsOpen = false
     private var carMicResent = false
+    private var carMicLastResendAt = 0.0
     private static let rotationLock = NSLock()
     private var combo: MicCombo { combos[min(comboIndex, max(0, combos.count - 1))] }
     private static var activeCaptures = 0
@@ -666,9 +646,9 @@ final class NativeMicrophone {
             state = .capturing
             markStep("车机麦等待 ch5 数据")
             carMicIsOpen = true
-            carMicResent = false
+            carMicResent = false; carMicLastResendAt = 0
             Self.carMicOpen?(true)
-            onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），800ms 无 ch5 数据重发开麦帧并切手机组合")
+            onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），无 ch5 数据周期重发开麦帧（变体轮换）")
             return
         }
         #if os(iOS)
@@ -792,6 +772,7 @@ final class NativeMicrophone {
                     UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
                     UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")
                     Self.carMicConfirmedSilent = false
+                    Self.carMicHit?()
                 }
                 Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
                 self.onLog?("麦克风自动测试命中组合：「\(self.combo.label)」（真实包 \(real)，峰值电平 \(peak)/32768，已记为上次成功组合）")
@@ -801,16 +782,23 @@ final class NativeMicrophone {
             }
             guard self.rotating, !self.hitMarked, !self.deferredAdvance else { return }
             let elapsed = ProcessInfo.processInfo.systemUptime - self.comboStartedAt
+            // 1.10.9: keepalive resend open frame every 1 s while
+            // waiting (first ch5 frame arrived then silence).
+            if self.combo.isCar, self.carMicIsOpen, !self.hitMarked,
+               elapsed - self.carMicLastResendAt >= 1.0 {
+                self.carMicLastResendAt = elapsed
+                Self.carMicOpen?(true)
+            }
             // 1.10.3: car probe is 800 ms, not 3 s (first voice
             // of every round stalled the full 3 s, 1.10.2 log);
             // a variant already confirmed no-ch5 this session
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
-            let carProbe = Self.carMicConfirmedSilent ? 0.0 : 0.8
+            let carProbe = 3.0
             let limit = self.combo.isCar && real == 0 ? carProbe : (real >= 25 && peak < Self.hitPeakThreshold ? 1.2 : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
-                    ? "800ms 无 ch5 数据（车机未送，已重发开麦帧）"
+                    ? "3 秒无 ch5 数据（车机未送，变体轮换下轮再试）"
                     : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "1.2 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
                 self.advanceCombo(reason: reason)
             }
@@ -825,9 +813,8 @@ final class NativeMicrophone {
         if carMicIsOpen, combo.isCar, carFrames == 0 {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
-            Self.carMicConfirmedSilent = true
             if !carMicResent { carMicResent = true; Self.carMicOpen?(true) }
-            onLog?("车机麦本会话确认无 ch5，后续不再等待探测")
+            onLog?("车机麦本轮无 ch5，下轮开麦变体轮换")
             if !Self.carMicSilentHintLogged {
                 Self.carMicSilentHintLogged = true
                 onLog?("车机麦克风无声提示：蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
@@ -1592,6 +1579,7 @@ final class MicAutoTester {
     static weak var active: MicAutoTester?
     /// 1.10.8: same 65572/65571 open/close as live uplink.
     static var carMicOpen: ((Bool) -> Void)?
+    static var carMicHit: (() -> Void)?
     var onUpdate: ((String) -> Void)?
     var onFinish: (([Result], MicCombo?) -> Void)?
     var onLog: ((String) -> Void)?
@@ -1615,7 +1603,7 @@ final class MicAutoTester {
             self.results = []
             NativeMicrophone.discardParkedForTest()
             MicAutoTester.active = self
-            self.onLog?("麦克风自动测试开始：逐组合各采集约 3 秒，请对着手机/车机说话")
+            self.onLog?("麦克风自动测试开始：只测车机麦一组约 3 秒，请对着车机说话")
             self.next(gen: self.generation)
         }
     }
@@ -1681,6 +1669,7 @@ final class MicAutoTester {
             queue.asyncAfter(deadline: .now() + 3) {
                 Self.carMicOpen?(false)
                 if self.peak >= 256 {
+                    Self.carMicHit?()
                     UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
                     UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")
                 }

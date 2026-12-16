@@ -65,11 +65,17 @@ final class NativeReceiver {
         wiredCarLife.setCarMicOpen(open)
         carLife.setCarMicOpen(open)
     }
+    func noteCarMicHit() {
+        wiredCarLife.noteCarMicHit()
+        carLife.noteCarMicHit()
+    }
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true) {
         NativeMicrophone.carMicOpen = { [weak self] open in
             self?.setCarMicOpen(open)
         }
         MicAutoTester.carMicOpen = NativeMicrophone.carMicOpen
+        NativeMicrophone.carMicHit = { [weak self] in self?.noteCarMicHit() }
+        MicAutoTester.carMicHit = NativeMicrophone.carMicHit
         let listening = onListening
         queue.async { [weak self] in
             guard let self else { return }

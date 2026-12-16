@@ -55,6 +55,9 @@ final class CarLifeOutput {
     func setCarMicOpen(_ open: Bool) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open) }
     }
+    func noteCarMicHit() {
+        queue.async { [weak self] in self?.session?.noteCarMicHit() }
+    }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
@@ -699,6 +702,8 @@ final class CarLifeSession {
     // window; sustained VR=1 (1.10.6) pinned the cluster in
     // VR-listening, resend/rotation never opened ch5.
     private var carMicOpen = false
+    private var carMicVariant = 0
+    private var carMicAcked = false
     private var carMicFramesSeen = 0
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
@@ -1032,23 +1037,68 @@ final class CarLifeSession {
     /// Silent (no ch5) -> resend the open frame once.
     /// Payload form unconfirmed in Baidu docs: empty payload,
     /// type 3 via send(); log says so plainly.
+    // 1.10.9 full-factor car-mic matrix (user order: test
+    // everything in one package). Variant rotates per open
+    // attempt, persisted cursor, hit variant remembered:
+    // 0 empty / 1 payload 16k mono / 2 payload flag {1:1} /
+    // 3 empty+ack first ch5 (65604) / 4 empty+VR window /
+    // 5 payload 48k stereo / 6 payload16k+ack / 7 ack+VR /
+    // 8 payload16k+VR / 9 module table all running /
+    // 10 payload16k+ack+VR / 11 empty+ack+VR.
+    // Evidence: 1.10.8 open -> one ch5 frame 360449 (0x58001,
+    // 1024B zero) then silence; lane opens, stream stalls.
+    private var carMicAckWanted: Bool { [3, 6, 7, 10, 11].contains(carMicVariant) }
+    private var carMicVRWanted: Bool { [4, 7, 8, 10, 11].contains(carMicVariant) }
     func setCarMicOpen(_ open: Bool) {
         if open, carMicOpen {
-            // Silent retry: resend open frame (两席定案).
-            let sent = send(1, 65572)
-            log?("车机麦开麦 65572 重发（silent 重试）：ch1 空载荷 type3，发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            let sent = send(1, 65572, carMicOpenPayload())
+            log?("车机麦开麦 65572 保活重发（矩阵变体\(carMicVariant)/12）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         guard open != carMicOpen else { return }
         carMicOpen = open
-        let sent = send(1, open ? 65572 : 65571)
-        log?("车机麦\(open ? "开麦 65572" : "关麦 65571")：ch1 空载荷 type3（载荷形态无确证），发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+        if open {
+            if let hit = UserDefaults.standard.object(forKey: "duylCarMicVariantHit") as? Int {
+                carMicVariant = ((hit % 12) + 12) % 12
+            } else {
+                let cursor = UserDefaults.standard.object(forKey: "duylCarMicVariant") as? Int ?? 0
+                carMicVariant = ((cursor % 12) + 12) % 12
+                UserDefaults.standard.set(cursor + 1, forKey: "duylCarMicVariant")
+            }
+            carMicAcked = false
+            carMicFramesSeen = 0
+            if carMicVariant == 9 { sendModuleStatus(force: true, allRunning: true) }
+            let sent = send(1, 65572, carMicOpenPayload())
+            if carMicVRWanted { sendModuleStatus(force: true, vrRunning: true) }
+            log?("车机麦开麦 65572 矩阵变体\(carMicVariant)/12：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+        } else {
+            if carMicVRWanted || carMicVariant == 9 { sendModuleStatus(force: true) }
+            let sent = send(1, 65571)
+            log?("车机麦关麦 65571（矩阵变体\(carMicVariant)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+        }
+    }
+    private func carMicOpenPayload() -> Data {
+        switch carMicVariant {
+        case 1, 6, 8, 10: return CarLifeProtoWriter().number(1, 16000).number(2, 1).number(3, 16).data
+        case 2: return CarLifeProtoWriter().number(1, 1).data
+        case 5: return CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data
+        default: return Data()
+        }
+    }
+    /// Called when ch5 PCM peak proves the lane: remember variant.
+    func noteCarMicHit() {
+        UserDefaults.standard.set(carMicVariant, forKey: "duylCarMicVariantHit")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
     private func noteCarMicFrame(_ message: CarLifeMessage) {
         carMicFramesSeen += 1
-        if carMicFramesSeen <= 3 {
+        if carMicAckWanted, carMicOpen, !carMicAcked {
+            carMicAcked = true
+            let sent = send(1, 65604)
+            log?("车机麦首帧应答 65604（矩阵变体\(carMicVariant)）：发送\(sent ? "成功" : "失败")")
+        }
+        if carMicFramesSeen <= 10 {
             log?("车机麦 ch5 帧 #\(carMicFramesSeen)：id=\(message.id) (0x\(String(message.id, radix: 16))) len=\(message.payload.count) stamp=\(message.stamp) 前16字节=" +
                  message.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
         }
@@ -1057,13 +1107,13 @@ final class CarLifeSession {
     /// (两席定案); navigation (2) and music (3) RUNNING so
     /// the head unit forwards hard keys (1.8.7). No periodic
     /// resend, no variant rotation, VR/MIC never running.
-    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false) {
+    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, allRunning: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
         let modules: [Int64] = [1, 2, 3, 4, 5, 6]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = (module == 2 || module == 3) ? 1 : 0
+            let status: Int64 = (allRunning || module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
