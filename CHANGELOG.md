@@ -24,6 +24,10 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.9.3（build 76）· 2026-12-16
+
+- 专辑图+歌词+仪表盘显示开关（用户要求，参考 OpenXPlay 0.4.0 build461）：专辑图走 iAP2 文件传输会话——链路 SYN 新增会话三元组（2,类型1文件传输,v2），解析手机 SYN 会话表取文件传输会话 id（未协商则日志明示不可用）；NowPlaying 订阅 media 字段表加 26（artwork transfer id），手机切歌后自动推送封面（数据报：字节0 传输 id、字节1 标志+低半字节操作码 Data0/Start1/Cancel2/Setup4/Success5、Last 标志 0x40；v2 Setup 偏移2 八字节大端大小+偏移10 两字节文件类型，2=NowPlayingArtworkData；回复 [id,操作码]），重组上限 2MB/并发 4，迟到或与当前传输 id 不匹配丢弃并打日志，空完成清除旧图。转发 CarlifeMediaInfo albumArt 字段：JPEG 长边 ≤256、≤60KB（192/128 逐档降质），按传输 id 缓存压缩结果防 2 秒标题节奏重压。歌词来源确证：OpenXPlay 二进制无歌词 API/域名，文案「lyrics provided as song titles」——音乐 App 把歌词行作歌名提供、约 2 秒刷新转发；我方标题单变（歌手/专辑/时长不变）判为歌词行立即转发并打「歌词行（标题）收到」日志，2 秒节奏重发保活仪表标题。百度规格无独立歌词帧，不编造。设置新增「仪表盘显示」页四开关（歌曲信息/导航信息/专辑图/歌词，键 duylDashSong/Navi/Artwork/Lyrics，默认全开、持久化、立即生效）：歌曲关发空媒体信息清除、导航关发 action=0 清除（清除帧强制发送不被去重吞）、专辑图关重发无图、歌词关停转歌词行保留歌名；重开立即重发当前状态。
+
 ## 1.9.2（build 75）· 2026-12-16
 
 - 仪表盘歌曲/导航信息转发（用户上传 OpenXPlay 最新版 0.4.0 build461 参考；旧包 build457，新版新增 cluster 标题节奏/MyLink 歌曲信息等字符串，仪表功能在持续迭代）：iAP2 订阅补字段表（此前 0x5000/0x5200 空参数，iOS 可能不发更新）——NowPlaying 请求 media{1 歌名,4 时长,6 专辑,12 歌手}+playback{0 状态,1 进度,7 来源}，RouteGuidance 带 componentID+更新组。解析 0x5001（增量保留、空串清除）、0x5201（状态/当前路/剩余距离时间/距转向距离/机动列表）、0x5202（机动 index/类型/转向后路名/行驶侧），转发百度规格帧：歌曲 CarlifeMediaInfo 0x10035{source,song,artist,album,albumArt 空,duration,playlistNum,songId,mode 播放1暂停0}+进度 0x10036（秒，变化才发）；导航 CarlifeNaviNextTurnInfo 0x10030{action 引导1结束0,nextTurn 转向码,roadName,totalDistance 距转向米,remainDistance 剩余米,time 剩余秒}。转向码用高德式码表（1左2右3/4稍偏7/8急弯9/10掉头11直行13进环岛24+出口48目的地），百度自有码表未公开，日志并打 Apple 原始类型供实车对照。歌曲身份变化立即发、否则 2 秒限频；导航机动/路名/启停立即发、距离滴答 1 秒限频；无路线/到达发 action=0 清除。专辑图未请求未转发。MODULE_STATUS 导航/音乐已报运行中（1.8.7），MD_INFO 未改。含 1.9.1 麦克风修复一并交付。

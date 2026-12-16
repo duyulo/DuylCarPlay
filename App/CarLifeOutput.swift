@@ -4,6 +4,7 @@
 // CarlifeSession, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
 import Foundation
 import Network
+import UIKit
 import CryptoKit
 import CommonCrypto
 import Security
@@ -26,6 +27,10 @@ import Darwin
 struct DashboardMediaInfo: Equatable {
     var source = "", song = "", artist = "", album = ""
     var durationSeconds = 0, elapsedSeconds = 0, playing = false
+    /// 1.9.3 album art from the iAP2 file-transfer session;
+    /// artworkTransferID -1 = none announced yet.
+    var artworkTransferID = -1
+    var artworkData = Data()
 }
 struct DashboardNaviInfo: Equatable {
     var active = false
@@ -1152,29 +1157,68 @@ final class CarLifeSession {
     private var lastNaviSent: DashboardNaviInfo?
     private var lastNaviSentAt = DispatchTime(uptimeNanoseconds: 0)
 
+    private var lastArtworkKey = ""
+    private var lastArtworkJPEG = Data()
+
+    /// Album art for the head unit: JPEG, longest side <= 256,
+    /// <= 60 KB so the EA channel is never flooded; cached per
+    /// transfer so the 2 s title cadence does not recompress.
+    private func dashboardArtworkJPEG(_ info: DashboardMediaInfo) -> Data {
+        guard !info.artworkData.isEmpty else { return Data() }
+        let key = "\(info.artworkTransferID)/\(info.artworkData.count)"
+        if key == lastArtworkKey { return lastArtworkJPEG }
+        var result = Data()
+        if let image = UIImage(data: info.artworkData) {
+            for side in [256.0, 192.0, 128.0] {
+                let scale = min(1, side / max(image.size.width, image.size.height))
+                let size = CGSize(width: max(1, image.size.width * scale),
+                                  height: max(1, image.size.height * scale))
+                let renderer = UIGraphicsImageRenderer(size: size)
+                let scaled = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+                for quality in [0.75, 0.55, 0.4] {
+                    if let jpeg = scaled.jpegData(compressionQuality: quality), jpeg.count <= 60 * 1024 {
+                        result = jpeg; break
+                    }
+                }
+                if !result.isEmpty { break }
+            }
+        }
+        if result.isEmpty, info.artworkData.count <= 60 * 1024 { result = info.artworkData }
+        lastArtworkKey = key; lastArtworkJPEG = result
+        log?(CWL("专辑图转发准备：原 {1} 字节 -> {2} 字节", [String(info.artworkData.count), String(result.count)]))
+        return result
+    }
+
     /// Baidu CarlifeMediaInfo 0x10035 (65589, ch1, type 0):
     /// {1 source, 2 song, 3 artist, 4 album, 5 albumArt bytes,
-    ///  6 duration, 7 playlistNum, 8 songId, 9 mode}. Album art is
-    /// not requested from iOS (no artwork transfer), sent empty.
-    /// Progress rides 0x10036 CarlifeMediaProgressBar {1 seconds},
-    /// at most once per second. Empty song = clear state.
+    ///  6 duration, 7 playlistNum, 8 songId, 9 mode}. 1.9.3:
+    /// albumArt carries the compressed cover from the iAP2
+    /// file-transfer session. Title-only changes are lyric
+    /// lines provided as song titles and forward immediately;
+    /// otherwise a 2 s cadence resend keeps the cluster title
+    /// (and current lyric line) alive. Progress rides 0x10036
+    /// CarlifeMediaProgressBar {1 seconds}. Empty song = clear.
     func sendMediaInfo(_ info: DashboardMediaInfo) {
         guard active, authenticated else { return }
         let now = DispatchTime.now()
         let identityChanged = lastMediaSent.map {
             $0.song != info.song || $0.artist != info.artist || $0.album != info.album
                 || $0.playing != info.playing || $0.durationSeconds != info.durationSeconds
+                || $0.artworkTransferID != info.artworkTransferID
+                || $0.artworkData.count != info.artworkData.count
         } ?? true
         if identityChanged || Double(now.uptimeNanoseconds - lastMediaSentAt.uptimeNanoseconds) / 1e9 >= 2 {
+            let artwork = dashboardArtworkJPEG(info)
             let payload = CarLifeProtoWriter()
                 .text(1, info.source).text(2, info.song).text(3, info.artist).text(4, info.album)
-                .bytes(5, Data()).number(6, Int64(info.durationSeconds))
+                .bytes(5, artwork).number(6, Int64(info.durationSeconds))
                 .number(7, 0).text(8, "").number(9, info.playing ? 1 : 0).data
             if send(1, 65589, payload) {
                 lastMediaSent = info; lastMediaSentAt = now
-                log?(CWL("仪表歌曲转发：{1} - {2}（{3}，时长 {4}s）",
+                log?(CWL("仪表歌曲转发：{1} - {2}（{3}，时长 {4}s，专辑图 {5} 字节）",
                          [info.song.isEmpty ? CWL("清除") : info.song, info.artist,
-                          info.playing ? CWL("播放中") : CWL("暂停"), String(info.durationSeconds)]))
+                          info.playing ? CWL("播放中") : CWL("暂停"), String(info.durationSeconds),
+                          String(artwork.count)]))
             }
         }
         if info.elapsedSeconds != lastProgressSent,
@@ -1200,7 +1244,9 @@ final class CarLifeSession {
         guard active, authenticated else { return }
         let now = DispatchTime.now()
         let changed = lastNaviSent != info
-        guard changed else { return }
+        // Clear (inactive) always sends so the dashboard switch
+        // can wipe the cluster even if state looks unchanged.
+        guard changed || !info.active else { return }
         // Distance ticks arrive ~1/s; cap forwarding at 1/s except
         // maneuver/road/active changes which go immediately.
         let urgent = lastNaviSent.map {

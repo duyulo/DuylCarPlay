@@ -70,6 +70,42 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var phoneMicrophoneEnabled: Bool {
         UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true
     }
+    /// 1.9.3 dashboard display switches (default all on):
+    /// song info / navigation info / album art / lyrics.
+    private func dashboardSwitch(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+    private var lastDashboardMedia = DashboardMediaInfo()
+    private var lastDashboardNavi = DashboardNaviInfo()
+    private var lastForwardedSongTitle = ""
+    /// Apply the four dashboard switches to one media update.
+    private func forwardDashboardMedia(_ info: DashboardMediaInfo) {
+        let previous = lastDashboardMedia
+        lastDashboardMedia = info
+        guard dashboardSwitch("duylDashSong") else { return }
+        var gated = info
+        if !dashboardSwitch("duylDashArtwork") { gated.artworkData = Data() }
+        // Title-only change (same artist/album/duration) is a
+        // lyric line provided as song title; with lyrics off,
+        // hold the last forwarded title instead.
+        if !dashboardSwitch("duylDashLyrics"), gated.song != lastForwardedSongTitle,
+           !lastForwardedSongTitle.isEmpty,
+           gated.artist == previous.artist, gated.album == previous.album,
+           gated.durationSeconds == previous.durationSeconds {
+            gated.song = lastForwardedSongTitle
+        }
+        lastForwardedSongTitle = gated.song
+        lastForwardedAlbum = gated.album
+        lastForwardedDuration = gated.durationSeconds
+        receiver.sendDashboardMedia(gated)
+    }
+    private var lastForwardedAlbum = ""
+    private var lastForwardedDuration = 0
+    private func forwardDashboardNavi(_ info: DashboardNaviInfo) {
+        lastDashboardNavi = info
+        guard dashboardSwitch("duylDashNavi") else { return }
+        receiver.sendDashboardNavi(info)
+    }
     /// Live phone-microphone state shown on the sound settings page.
     private var microphoneStatusText = CWL("未启动（Siri/通话/语音输入时自动采集）")
     private var soundOutput: SoundOutput {
@@ -1073,8 +1109,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
-        sameDevice.onDashboardMedia = { [weak self] in self?.receiver.sendDashboardMedia($0) }
-        sameDevice.onDashboardNavi = { [weak self] in self?.receiver.sendDashboardNavi($0) }
+        sameDevice.onDashboardMedia = { [weak self] in self?.forwardDashboardMedia($0) }
+        sameDevice.onDashboardNavi = { [weak self] in self?.forwardDashboardNavi($0) }
         sameDevice.onFinished = { [weak self] message in
             self?.stop(reason: "本机配件会话结束 onFinished")
             self?.statusLabel.text = message
@@ -2528,6 +2564,7 @@ extension ReceiverViewController {
                     }) { [unowned self] in self.soundPage() },
                     .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("方向盘按键"), icon: ("steeringwheel", .systemTeal)) { [unowned self] in self.steeringPage() },
+                    .page(CWL("仪表盘显示"), icon: ("gauge.with.dots.needle.67percent", .systemCyan)) { [unowned self] in self.dashboardPage() },
                     .page(CWL("个性化"), icon: ("paintpalette.fill", .systemPink)) { [unowned self] in self.personalizationPage() },
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                 ]),
@@ -2676,6 +2713,41 @@ extension ReceiverViewController {
                     .info(CWL("接听 / 挂断"), "5 / 6"),
                     .info(CWL("主页 / 返回"), "3 / 4"),
                     .info(CWL("选择 / 确认"), "23 / 66")
+                ])
+            ]
+        }
+    }
+
+    fileprivate func dashboardPage() -> SettingsPageController {
+        page(CWL("仪表盘显示")) { [unowned self] in
+            [
+                SettingsSection(CWL("仪表盘显示"), footer: CWL("控制转发到车机/仪表盘的信息，默认全开，改动立即生效：关掉某项会立刻清除仪表上该项显示。歌词由音乐 App 以歌名形式提供（如 QQ 音乐歌词行），关掉后不再转发歌词行、保留歌名。专辑图经 iAP2 文件传输推送，关掉后发无图。"), [
+                    .control(CWL("歌曲信息"), icon: ("music.note", .systemPink),
+                             savedSwitch("duylDashSong", defaultValue: true) { [weak self] on in
+                                 guard let self else { return }
+                                 self.log(on ? CWL("仪表盘歌曲信息已开启") : CWL("仪表盘歌曲信息已关闭，清除仪表歌曲显示"))
+                                 if on { self.forwardDashboardMedia(self.lastDashboardMedia) }
+                                 else { self.receiver.sendDashboardMedia(DashboardMediaInfo()) }
+                             }),
+                    .control(CWL("导航信息"), icon: ("location.fill", .systemBlue),
+                             savedSwitch("duylDashNavi", defaultValue: true) { [weak self] on in
+                                 guard let self else { return }
+                                 self.log(on ? CWL("仪表盘导航信息已开启") : CWL("仪表盘导航信息已关闭，清除仪表导航显示"))
+                                 if on { self.forwardDashboardNavi(self.lastDashboardNavi) }
+                                 else { self.receiver.sendDashboardNavi(DashboardNaviInfo()) }
+                             }),
+                    .control(CWL("专辑图"), icon: ("photo.fill", .systemOrange),
+                             savedSwitch("duylDashArtwork", defaultValue: true) { [weak self] on in
+                                 guard let self else { return }
+                                 self.log(on ? CWL("仪表盘专辑图已开启") : CWL("仪表盘专辑图已关闭，发无图清除"))
+                                 self.forwardDashboardMedia(self.lastDashboardMedia)
+                             }),
+                    .control(CWL("歌词"), icon: ("text.quote", .systemPurple),
+                             savedSwitch("duylDashLyrics", defaultValue: true) { [weak self] on in
+                                 guard let self else { return }
+                                 self.log(on ? CWL("仪表盘歌词已开启（歌词行随歌名转发）") : CWL("仪表盘歌词已关闭，不再转发歌词行"))
+                                 if on { self.forwardDashboardMedia(self.lastDashboardMedia) }
+                             })
                 ])
             ]
         }

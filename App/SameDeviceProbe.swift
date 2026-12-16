@@ -32,6 +32,11 @@ final class SameDeviceProbe {
     var onDashboardNavi: ((DashboardNaviInfo) -> Void)?
     private var dashboardMedia = DashboardMediaInfo()
     private var dashboardNavi = DashboardNaviInfo()
+    /// 1.9.3 album art: iAP2 file-transfer session (type 1, v2)
+    /// negotiated in the link SYN; nil when the phone did not
+    /// agree to one, in which case no artwork is pushed.
+    private var fileTransferSession: UInt8?
+    private var artworkPending: [UInt8: (expected: Int, data: Data)] = [:]
     private var maneuvers: [Int: (type: Int, drivingSide: Int, afterRoad: String)] = [:]
     private var identificationLevel = AccessoryMessages.IdentificationExtension.messageLists
     private var oxIdentRejected = false // 1.6.4 B: fall back after 0x1D03
@@ -50,7 +55,9 @@ final class SameDeviceProbe {
                 guard let self, self.active, self.generation == run else { return }
                 do {
                     let syn = IAP2Packet(control: 0x80, sequence: self.sequence, acknowledgement: 0, session: 0,
-                        payload: Data([1, 5, 8, 0, 7, 0xd0, 0, 0xfa, 3, 3, 1, 0, 1]))
+                        payload: Data([1, 5, 8, 0, 7, 0xd0, 0, 0xfa, 3, 3,
+                                          1, 0, 1,   // session 1: control v1
+                                          2, 1, 2])) // session 2: file transfer v2 (album art)
                     try self.transport.send(syn.encoded())
                 } catch { self.finish(CWL("本机传输写入失败：{1}", [String(describing: error.localizedDescription)])) }
             }
@@ -82,6 +89,7 @@ final class SameDeviceProbe {
         identificationLevel = .messageLists
         oxIdentRejected = false
         dashboardMedia = DashboardMediaInfo(); dashboardNavi = DashboardNaviInfo(); maneuvers = [:]
+        fileTransferSession = nil; artworkPending = [:]
     }
     func didVerifyControl() {
         guard active, !controlVerified else { return }
@@ -131,14 +139,34 @@ final class SameDeviceProbe {
                     if packet.control & 0x20 != 0 { throw ProtocolError.malformed(CWL("iOS 重置了 iAP2 链路")) }
                     if packet.control & 0x80 != 0 {
                         guard packet.payload.count >= 13 else { throw ProtocolError.malformed(CWL("iAP2 SYN 长度不足")) }
+                        // Link-sync payload: 10 fixed bytes, then session
+                        // triples (id, type, version); type 0 control,
+                        // 1 file transfer, 2 external accessory.
                         session = packet.payload[packet.payload.startIndex + 10]
+                        fileTransferSession = nil
+                        var offset = 10
+                        while offset + 2 < packet.payload.count {
+                            let id = packet.payload[packet.payload.startIndex + offset]
+                            let type = packet.payload[packet.payload.startIndex + offset + 1]
+                            if type == 0 { session = id }
+                            if type == 1 { fileTransferSession = id }
+                            offset += 3
+                        }
                         linked = true; try ack(); stage(CWL("本机 iAP2 链路已连接，正在等待配件认证"))
+                        onLog?(fileTransferSession.map {
+                            CWL("iAP2 文件传输会话已协商（id {1}），专辑图可推送", [String($0)])
+                        } ?? CWL("iAP2 未协商文件传输会话，专辑图不可用"))
                         continue
                     }
-                    guard linked, packet.session == session, !packet.payload.isEmpty else { continue }
+                    guard linked, !packet.payload.isEmpty else { continue }
                     try ack()
                     if lastPayloadSequence == packet.sequence { continue }
                     lastPayloadSequence = packet.sequence
+                    if let ft = fileTransferSession, packet.session == ft {
+                        handleArtworkDatagram(packet.payload)
+                        continue
+                    }
+                    guard packet.session == session else { continue }
                     guard messageBytes.count + packet.payload.count <= 65535 else { throw ProtocolError.limitExceeded(CWL("iAP2 控制消息重组")) }
                     messageBytes.append(packet.payload)
                     while messageBytes.count >= 6 {
@@ -179,14 +207,15 @@ final class SameDeviceProbe {
                 // Subscriptions must name the fields wanted (void
                 // parameters); empty requests may yield no updates.
                 // NowPlaying: media group 0 {1 title, 4 duration,
-                // 6 album, 12 artist}, playback group 1 {0 status,
+                // 6 album, 12 artist, 26 artwork transfer id},
+                // playback group 1 {0 status,
                 // 1 elapsed, 7 source app}. RouteGuidance:
                 // {0 componentID, 1/2/3 update groups}.
                 func voidGroup(_ id: UInt16, _ fields: [UInt16]) -> IAP2Parameter {
                     let body = fields.reduce(into: Data()) { $0.append((try? IAP2Parameter(id: $1, value: Data()).encoded()) ?? Data()) }
                     return IAP2Parameter(id: id, value: body)
                 }
-                try? send(IAP2Message(id: 0x5000, parameters: [voidGroup(0, [1, 4, 6, 12]), voidGroup(1, [0, 1, 7])]))
+                try? send(IAP2Message(id: 0x5000, parameters: [voidGroup(0, [1, 4, 6, 12, 26]), voidGroup(1, [0, 1, 7])]))
                 try? send(IAP2Message(id: 0x5200, parameters: [
                     IAP2Parameter(id: 0, value: Data([0, 42])),
                     IAP2Parameter(id: 1, value: Data()), IAP2Parameter(id: 2, value: Data()),
@@ -269,7 +298,26 @@ final class SameDeviceProbe {
         if let v = paramString(playback, 7) { next.source = v }
         if let v = paramUInt(playback, 1) { next.elapsedSeconds = Int(v / 1000) }
         if let v = paramUInt(playback, 0) { next.playing = v == 1 }
+        if let v = media.first(where: { $0.id == 26 })?.value.first {
+            let transferID = Int(v)
+            if transferID != next.artworkTransferID {
+                // New cover incoming over file transfer; drop the
+                // previous song's art until it lands.
+                next.artworkTransferID = transferID
+                next.artworkData = Data()
+            }
+        }
         guard next != dashboardMedia else { return }
+        // Lyrics arrive as song titles from the source app
+        // (OpenXPlay build461: "lyrics provided as song titles",
+        // refreshed about every two seconds; no lyrics API in
+        // the binary). A title-only change is a lyric line and
+        // forwards immediately via the identity-change path.
+        if next.song != dashboardMedia.song, !dashboardMedia.song.isEmpty,
+           next.artist == dashboardMedia.artist, next.album == dashboardMedia.album,
+           next.durationSeconds == dashboardMedia.durationSeconds {
+            onLog?(CWL("歌词行（标题）收到：{1}", [next.song]))
+        }
         dashboardMedia = next
         onLog?(CWL("仪表歌曲收到：{1} - {2} 专辑 {3} {4} 进度 {5}/{6}s",
                    [next.song.isEmpty ? CWL("无") : next.song, next.artist, next.album,
@@ -341,6 +389,84 @@ final class SameDeviceProbe {
             next.appleManeuverType = type; next.drivingSide = side
             if !afterRoad.isEmpty { next.roadName = afterRoad }
             if next != dashboardNavi { dashboardNavi = next; emitNavi() }
+        }
+    }
+
+    // MARK: Album art file transfer (1.9.3)
+    // Datagram: byte 0 transfer id, byte 1 flags + low-nibble
+    // opcode (Data 0, Start 1, Cancel 2, Setup 4, Success 5;
+    // Last flag 0x40). Version-2 Setup: 8-byte big-endian size
+    // at offset 2, 2-byte file type at offset 10 (2 =
+    // NowPlayingArtworkData). The phone pushes the cover after
+    // a track change with no per-track request; replies are
+    // [id, opcode] on the same session.
+    private func artworkReply(_ id: UInt8, _ opcode: UInt8) {
+        guard let ft = fileTransferSession else { return }
+        sequence &+= 1
+        let packet = IAP2Packet(control: 0x40, sequence: sequence,
+                                acknowledgement: acknowledgement, session: ft,
+                                payload: Data([id, opcode]))
+        try? transport.send(packet.encoded())
+    }
+    private func finishArtwork(_ id: UInt8, _ bytes: Data) {
+        guard Int(id) == dashboardMedia.artworkTransferID else {
+            onLog?(CWL("专辑图迟到/不匹配已丢弃：传输 {1} 当前 {2} 字节 {3}",
+                       [String(id), String(dashboardMedia.artworkTransferID), String(bytes.count)]))
+            return
+        }
+        dashboardMedia.artworkData = bytes
+        onLog?(bytes.isEmpty
+            ? CWL("专辑图已清除（传输 {1}）", [String(id)])
+            : CWL("专辑图收到：传输 {1} {2} 字节，转发车机", [String(id), String(bytes.count)]))
+        onDashboardMedia?(dashboardMedia)
+    }
+    private func handleArtworkDatagram(_ datagram: Data) {
+        guard datagram.count >= 2 else { return }
+        let id = datagram[datagram.startIndex]
+        let flags = datagram[datagram.startIndex + 1]
+        switch flags & 0x0f {
+        case 4: // Setup
+            artworkPending[id] = nil
+            guard datagram.count >= 12 else { artworkReply(id, 2); return }
+            var size: UInt64 = 0
+            for i in 0..<8 { size = (size << 8) | UInt64(datagram[datagram.startIndex + 2 + i]) }
+            let type = Int(datagram[datagram.startIndex + 10]) << 8
+                | Int(datagram[datagram.startIndex + 11])
+            guard type == 2 else {
+                onLog?(CWL("文件传输类型 {1} 非专辑图，已拒绝", [String(type)]))
+                artworkReply(id, 2); return
+            }
+            guard size <= 2 * 1024 * 1024 else {
+                onLog?(CWL("专辑图过大已拒绝：{1} 字节", [String(size)]))
+                artworkReply(id, 2); finishArtwork(id, Data()); return
+            }
+            if size == 0 {
+                artworkReply(id, 1); artworkReply(id, 5); finishArtwork(id, Data()); return
+            }
+            artworkPending[id] = (Int(size), Data())
+            while artworkPending.count > 4 {
+                artworkPending.removeValue(forKey: artworkPending.keys.first!)
+            }
+            artworkReply(id, 1) // Start
+        case 0: // Data
+            guard var pending = artworkPending[id] else { return }
+            pending.data.append(datagram.dropFirst(2))
+            guard pending.data.count <= pending.expected else {
+                artworkPending[id] = nil; artworkReply(id, 2); finishArtwork(id, Data()); return
+            }
+            if flags & 0x40 == 0, pending.data.count < pending.expected {
+                artworkPending[id] = pending; return
+            }
+            artworkPending[id] = nil
+            guard pending.data.count == pending.expected else {
+                artworkReply(id, 2); finishArtwork(id, Data()); return
+            }
+            artworkReply(id, 5) // Success
+            finishArtwork(id, pending.data)
+        case 2: // Cancel
+            if artworkPending.removeValue(forKey: id) != nil { finishArtwork(id, Data()) }
+        default:
+            break
         }
     }
 }
