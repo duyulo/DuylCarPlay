@@ -38,8 +38,15 @@ final class SameDeviceProbe {
     private var fileTransferSession: UInt8?
     private var artworkPending: [UInt8: (expected: Int, data: Data)] = [:]
     private var maneuvers: [Int: (type: Int, drivingSide: Int, afterRoad: String)] = [:]
-    private var identificationLevel = AccessoryMessages.IdentificationExtension.messageLists
+    private var identificationLevel = AccessoryMessages.IdentificationExtension.messageListsAndComponent
     private var oxIdentRejected = false // 1.6.4 B: fall back after 0x1D03
+    /// 1.9.4 dashboard diagnostics: raw update counters and
+    /// subscription state, summarized in the log so a tail export
+    /// still shows why the cluster is blank.
+    private var nowPlayingUpdates = 0
+    private var routeGuidanceUpdates = 0
+    private var dashboardSubscribed = false
+    private var summaryLoggedAtVideo = false
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -86,19 +93,65 @@ final class SameDeviceProbe {
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlVerified = false; receivedVideo = false
-        identificationLevel = .messageLists
+        identificationLevel = .messageListsAndComponent
         oxIdentRejected = false
         dashboardMedia = DashboardMediaInfo(); dashboardNavi = DashboardNaviInfo(); maneuvers = [:]
         fileTransferSession = nil; artworkPending = [:]
+        nowPlayingUpdates = 0; routeGuidanceUpdates = 0
+        dashboardSubscribed = false; summaryLoggedAtVideo = false
+    }
+    /// Subscribe (or re-subscribe) NowPlaying/RouteGuidance.
+    /// OpenXPlay defers/repeats its NowPlaying subscription
+    /// ("NowPlaying subscription sent reason=", deferred sends);
+    /// a single send at 0x1D02 may land before iOS treats this
+    /// accessory as the active media endpoint. Re-sending the
+    /// Start messages is idempotent and each send logs its
+    /// reason, so the tail log discriminates the failure stage.
+    private func subscribeDashboard(reason: String) {
+        guard identified else { return }
+        guard identificationLevel.declaresMessageLists else {
+            onLog?(CWL("仪表订阅跳过（{1}）：识别档位 {2} 未声明扩展消息列表，iPhone 不会发歌曲/导航更新",
+                       [reason, String(identificationLevel.rawValue)]))
+            return
+        }
+        func voidGroup(_ id: UInt16, _ fields: [UInt16]) -> IAP2Parameter {
+            let body = fields.reduce(into: Data()) { $0.append((try? IAP2Parameter(id: $1, value: Data()).encoded()) ?? Data()) }
+            return IAP2Parameter(id: id, value: body)
+        }
+        // NowPlaying: media group 0 {1 title, 4 duration, 6 album,
+        // 12 artist, 26 artwork transfer id}, playback group 1
+        // {0 status, 1 elapsed, 7 source app}. RouteGuidance:
+        // componentID 1 (declared in parameter 30 on component
+        // tiers) + update groups.
+        try? send(IAP2Message(id: 0x5000, parameters: [voidGroup(0, [1, 4, 6, 12, 26]), voidGroup(1, [0, 1, 7])]))
+        try? send(IAP2Message(id: 0x5200, parameters: [
+            IAP2Parameter(id: 0, value: Data([0, 1])),
+            IAP2Parameter(id: 1, value: Data()), IAP2Parameter(id: 2, value: Data()),
+            IAP2Parameter(id: 3, value: Data())]))
+        dashboardSubscribed = true
+        onLog?(CWL("已订阅 NowPlaying/RouteGuidance（带字段表，{1}）供仪表盘转发", [reason]))
+    }
+    private func logDashboardSummary(reason: String) {
+        onLog?(CWL("仪表摘要（{1}）：识别档位 {2}（{3}），订阅 {4}，文件传输会话 {5}，歌曲更新 {6} 次，导航更新 {7} 次",
+                   [reason, String(identificationLevel.rawValue), identificationLevel.label,
+                    dashboardSubscribed ? CWL("已发") : CWL("未发"),
+                    fileTransferSession.map { String($0) } ?? CWL("无"),
+                    String(nowPlayingUpdates), String(routeGuidanceUpdates)]))
     }
     func didVerifyControl() {
         guard active, !controlVerified else { return }
         controlVerified = true
         stage(CWL("CarPlay 控制连接已验证，等待视频"))
+        subscribeDashboard(reason: CWL("控制连接已验证"))
     }
     func didReceiveVideo() {
         guard active else { return }
+        let first = !receivedVideo
         receivedVideo = true
+        if first {
+            subscribeDashboard(reason: CWL("首帧已到"))
+            if !summaryLoggedAtVideo { summaryLoggedAtVideo = true; logDashboardSummary(reason: CWL("首帧已到")) }
+        }
     }
     private func sendIdentification(_ configuration: ReceiverConfiguration) throws {
         let level = identificationLevel
@@ -197,31 +250,7 @@ final class SameDeviceProbe {
         case 0x1d02:
             identified = true
             onLog?(CWL("识别档位 {1} 通过（{2}）", [String(describing: identificationLevel.rawValue), identificationLevel.label]))
-            if identificationLevel == .basic {
-                onLog?(CWL("本轮识别没声明 0x5000/0x5001/0x5200/0x52xx，跳过多媒体与路线引导订阅"))
-            } else {
-                // Declare interest in Now Playing / Route Guidance so iOS
-                // treats this accessory as a media endpoint; without the
-                // subscription the media HID keys may be ignored while
-                // touch (same event channel) still works.
-                // Subscriptions must name the fields wanted (void
-                // parameters); empty requests may yield no updates.
-                // NowPlaying: media group 0 {1 title, 4 duration,
-                // 6 album, 12 artist, 26 artwork transfer id},
-                // playback group 1 {0 status,
-                // 1 elapsed, 7 source app}. RouteGuidance:
-                // {0 componentID, 1/2/3 update groups}.
-                func voidGroup(_ id: UInt16, _ fields: [UInt16]) -> IAP2Parameter {
-                    let body = fields.reduce(into: Data()) { $0.append((try? IAP2Parameter(id: $1, value: Data()).encoded()) ?? Data()) }
-                    return IAP2Parameter(id: id, value: body)
-                }
-                try? send(IAP2Message(id: 0x5000, parameters: [voidGroup(0, [1, 4, 6, 12, 26]), voidGroup(1, [0, 1, 7])]))
-                try? send(IAP2Message(id: 0x5200, parameters: [
-                    IAP2Parameter(id: 0, value: Data([0, 42])),
-                    IAP2Parameter(id: 1, value: Data()), IAP2Parameter(id: 2, value: Data()),
-                    IAP2Parameter(id: 3, value: Data())]))
-                onLog?(CWL("已订阅 NowPlaying/RouteGuidance（带字段表）供仪表盘转发"))
-            }
+            subscribeDashboard(reason: CWL("识别通过"))
             stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
             onIdentified?()
         case 0x1d03:
@@ -264,6 +293,7 @@ final class SameDeviceProbe {
                 }
             }
             requested = true
+            subscribeDashboard(reason: CWL("已请求启动 CarPlay"))
             stage(expectsLocalControl
                 ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
@@ -288,6 +318,8 @@ final class SameDeviceProbe {
         return (try? IAP2Parameter.parse(value)) ?? []
     }
     private func handleNowPlaying(_ message: IAP2Message) {
+        nowPlayingUpdates += 1
+        if nowPlayingUpdates == 1 { onLog?(CWL("仪表歌曲首个更新已收到（0x5001）")) }
         let media = paramGroup(message.parameters, 0)
         let playback = paramGroup(message.parameters, 1)
         var next = dashboardMedia
@@ -334,6 +366,8 @@ final class SameDeviceProbe {
         onDashboardNavi?(dashboardNavi)
     }
     private func handleRouteGuidance(_ message: IAP2Message) {
+        routeGuidanceUpdates += 1
+        if routeGuidanceUpdates == 1 { onLog?(CWL("仪表导航首个更新已收到（0x5201）")) }
         let params = message.parameters
         var next = dashboardNavi
         if let state = paramUInt(params, 1) {

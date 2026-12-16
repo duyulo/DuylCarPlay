@@ -1376,7 +1376,7 @@ final class CarLifeSession {
         }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: wireStamp), encrypt: true)
-            if id != 131073, id != 131074 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
+            if id != 131073, id != 131074, id != 196614, id != 262147 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()
             return true

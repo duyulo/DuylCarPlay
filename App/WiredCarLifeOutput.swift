@@ -35,6 +35,13 @@ final class WiredCarLifeOutput: NSObject {
     private var outbound: [Data] = []
     private var outboundBytes = 0
     private var firstBytesLogged = false
+    // 1.9.4 log governance: media frames (video/audio) flooded
+    // the rolling log with E1 hex, evicting identification and
+    // subscription lines before export. Aggregate big frames
+    // into a 5-second summary; small handshake frames keep hex.
+    private var bigFrameCount = 0
+    private var bigFrameBytes = 0
+    private var bigFrameSummaryAt = Date.distantPast
     private var authAnswered = false
     private var sawStreamFrame = false // 推流状态回填来源
     private var identity: AccessoryIdentity?
@@ -404,10 +411,15 @@ final class WiredCarLifeOutput: NSObject {
         // stops draining, drop oldest whole frames instead of growing memory.
         // E1 (1.5.3): full outbound frame hex (EA outer header + inner frame)
         // for handshake-size frames, to compare byte-for-byte with inbound.
-        if data.count <= 2048 {
+        if data.count <= 512 {
             log("CarLife 有线：E1 出站帧 \(data.count) 字节 hex=" + data.map { String(format: "%02x", $0) }.joined())
         } else {
-            log("CarLife 有线：E1 出站大帧 \(data.count) 字节 前64字节=" + data.prefix(64).map { String(format: "%02x", $0) }.joined())
+            bigFrameCount += 1; bigFrameBytes += data.count
+            if Date().timeIntervalSince(bigFrameSummaryAt) >= 5 {
+                bigFrameSummaryAt = Date()
+                log("CarLife 有线：媒体大帧汇总 近5秒 \(bigFrameCount) 帧 \(bigFrameBytes) 字节（视频/音频，不打 hex）")
+                bigFrameCount = 0; bigFrameBytes = 0
+            }
         }
         // Crelay 会话层分写：外头单独 write，body 分块 <=4096，
         // 不合并。入队时切分，每片在 flush 里单独 write()；部分
@@ -472,7 +484,9 @@ final class WiredCarLifeOutput: NSObject {
             outbound = [buffer]
             while !buffer.isEmpty, output.hasSpaceAvailable {
                 let written = buffer.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: buffer.count) }
-                log("CarLife 有线：百度单缓冲write 返回 \(written)/\(buffer.count) 字节 hasSpace=\(output.hasSpaceAvailable)")
+                if written <= 0 || written < buffer.count {
+                    log("CarLife 有线：百度单缓冲write 返回 \(written)/\(buffer.count) 字节 hasSpace=\(output.hasSpaceAvailable)")
+                }
                 if written <= 0 { break }
                 outboundBytes -= written
                 buffer = Data(buffer.dropFirst(written))
