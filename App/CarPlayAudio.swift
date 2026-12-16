@@ -400,7 +400,7 @@ final class NativeAudioDecoder {
 /// On-demand mono PCM/Opus capture for a negotiated voice uplink. All state is main-thread.
 /// Music streams never request microphone permission or activate recording.
 private final class NativeMicrophone {
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let packetizer: MicrophonePacketizer
     private let connection: NWConnection
     private let rate: Int
@@ -414,6 +414,16 @@ private final class NativeMicrophone {
     private var failures = 0
     private var sentPackets = 0
     private var capturing = false
+    private var connectionStarted = false
+    private var configurationObserver: NSObjectProtocol?
+    private var converterFailures = 0
+    // 1.9.1: the iPhone re-SETUPs the uplink every ~200 ms while
+    // capture keeps failing; without a shared backoff each retry
+    // re-runs the full session/engine setup and floods the log.
+    private static var lastFailureAt = 0.0
+    private static var consecutiveFailures = 0
+    private static var lastBackoffLogAt = 0.0
+    private static var permissionLogged = false
     var onLog: ((String) -> Void)?
     var onState: ((Bool, String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
@@ -427,7 +437,10 @@ private final class NativeMicrophone {
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
-                if granted { self.onLog?(CWL("手机麦克风权限已授权")); self.beginCapture() }
+                if granted {
+                    if !Self.permissionLogged { Self.permissionLogged = true; self.onLog?(CWL("手机麦克风权限已授权")) }
+                    self.beginCapture()
+                }
                 else {
                     self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用（系统设置→DuylCarPlay→麦克风可重新开启）"))
                     self.onState?(false, CWL("权限被拒绝"))
@@ -438,63 +451,171 @@ private final class NativeMicrophone {
         onLog?(CWL("麦克风采集需要使用 iPhone/iPad 目标"))
         #endif
     }
+    private static func describe(_ format: AVAudioFormat) -> String {
+        "\(Int(format.sampleRate))Hz \(format.channelCount)ch common=\(format.commonFormat.rawValue) interleaved=\(format.isInterleaved)"
+    }
+    private func recordFailure() {
+        Self.lastFailureAt = ProcessInfo.processInfo.systemUptime
+        Self.consecutiveFailures += 1
+    }
     private func beginCapture() {
-        do {
-            #if os(iOS)
-            // Capture must configure the session itself: wired audio
-            // never activates local playback, so nothing else sets
-            // playAndRecord. Voice processing gives echo cancellation
-            // against the head-unit speakers; fall back to plain
-            // capture if the route refuses it.
-            let session = AVAudioSession.sharedInstance()
-            let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
-            var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
-            if route == 2 { options.insert(.defaultToSpeaker) }
-            if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-            try session.setActive(true)
-            if #available(iOS 13.0, *) {
-                do { try engine.inputNode.setVoiceProcessingEnabled(true) }
-                catch { onLog?(CWL("麦克风回声消除不可用，普通采集：{1}", [String(describing: error.localizedDescription)])) }
+        guard active, !capturing else { return }
+        // Backoff: a failing uplink is re-requested every ~200 ms;
+        // do not re-run full setup (or flood the log) each time.
+        // The next SETUP after the window retries for real.
+        let now = ProcessInfo.processInfo.systemUptime
+        let backoff = min(2.0, 0.25 * pow(2.0, Double(min(Self.consecutiveFailures, 3))))
+        if Self.lastFailureAt > 0, now - Self.lastFailureAt < backoff {
+            if now - Self.lastBackoffLogAt >= 2 {
+                Self.lastBackoffLogAt = now
+                onLog?("手机麦克风启动退避中（连续失败 \(Self.consecutiveFailures) 次，\(String(format: "%.1f", backoff)) 秒内不重复启动）")
             }
-            #endif
-            if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
-            let input = engine.inputNode.outputFormat(forBus: 0)
-            guard input.sampleRate > 0, input.channelCount > 0,
-                  let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-                  let converter = AVAudioConverter(from: input, to: output) else { throw ProtocolError.malformed(CWL("麦克风格式")) }
-            self.converter = converter
-            connection.start(queue: .main)
-            let slots = self.slots
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in
-                guard slots.wait(timeout: .now()) == .success else { return }
-                guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
-                copy.frameLength = buffer.frameLength
-                let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-                let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-                for index in 0..<source.count {
-                    if let src = source[index].mData, let dst = target[index].mData {
-                        dst.copyMemory(from: src, byteCount: Int(source[index].mDataByteSize))
-                    }
-                }
-                DispatchQueue.main.async { [weak self] in
-                    defer { slots.signal() }
-                    guard let self, self.active else { return }
-                    self.send(copy)
-                }
-            }
-            installedTap = true
-            try engine.start()
-            onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
-            capturing = true
-            onState?(true, CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)]))
-        } catch {
-            onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)]))
             onState?(false, CWL("启动失败"))
-            stop()
+            return
+        }
+        if format.isOpus, opusEncoder == nil {
+            do { opusEncoder = try NativeOpusEncoder(rate: rate) } catch {
+                recordFailure()
+                onLog?("无法启动麦克风：Opus 编码器构造失败（\(rate) Hz，帧长 \(rate / 50)）：\(error.localizedDescription)")
+                onState?(false, CWL("启动失败"))
+                stop()
+                return
+            }
+        }
+        // 1.9.1 fallback ladder. 1.9.0 real-car log: first attempt
+        // died in the format guard ("麦克风格式": input format
+        // invalid / converter nil right after enabling voice
+        // processing), later attempts died in engine.start with
+        // avfaudio 'fmt?' (2003329396) because the tap was
+        // installed with the queried input format, which voice
+        // processing had already changed. Fixes: tap format nil
+        // (hardware format), converter built lazily from the
+        // first buffer's actual format, fresh engine per attempt,
+        // and degrade voiceChat+VP -> voiceChat -> default.
+        let attempts: [(label: String, voiceChat: Bool, voiceProcessing: Bool)] = [
+            ("voiceChat+回声消除", true, true),
+            ("voiceChat普通采集", true, false),
+            ("default普通采集", false, false),
+        ]
+        var lastError: Error?
+        for attempt in attempts {
+            do {
+                try startCaptureAttempt(label: attempt.label, voiceChat: attempt.voiceChat, voiceProcessing: attempt.voiceProcessing)
+                Self.consecutiveFailures = 0
+                capturing = true
+                onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
+                onState?(true, CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)]))
+                return
+            } catch {
+                lastError = error
+                onLog?("麦克风启动档位「\(attempt.label)」失败：\(error.localizedDescription)，降级重试")
+                teardownEngine()
+            }
+        }
+        recordFailure()
+        onLog?(CWL("无法启动麦克风：{1}", [String(describing: lastError?.localizedDescription ?? "未知错误")]))
+        onState?(false, CWL("启动失败"))
+        stop()
+    }
+    private func startCaptureAttempt(label: String, voiceChat: Bool, voiceProcessing: Bool) throws {
+        teardownEngine()
+        engine = AVAudioEngine()
+        #if os(iOS)
+        // Capture must configure the session itself: wired audio
+        // never activates local playback, so nothing else sets
+        // playAndRecord.
+        let session = AVAudioSession.sharedInstance()
+        let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+        if route == 2 { options.insert(.defaultToSpeaker) }
+        if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+        try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default, options: options)
+        try? session.setPreferredSampleRate(Double(rate))
+        try? session.setPreferredIOBufferDuration(0.02)
+        try session.setActive(true)
+        onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
+        if voiceProcessing, #available(iOS 13.0, *) {
+            do { try engine.inputNode.setVoiceProcessingEnabled(true) }
+            catch { onLog?(CWL("麦克风回声消除不可用，普通采集：{1}", [String(describing: error.localizedDescription)])) }
+        }
+        #endif
+        engine.prepare()
+        let input = engine.inputNode.outputFormat(forBus: 0)
+        onLog?("麦克风输入格式（档位 \(label)）：\(Self.describe(input))")
+        guard input.sampleRate > 0, input.channelCount > 0 else {
+            throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(Self.describe(input))"))
+        }
+        if !connectionStarted { connection.start(queue: .main); connectionStarted = true }
+        installTap()
+        try engine.start()
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.handleConfigurationChange() }
         }
     }
+    private func installTap() {
+        let slots = self.slots
+        // format nil = the input node's actual hardware format.
+        // Passing the queried format is what produced 'fmt?' on
+        // engine.start after voice processing changed it.
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard slots.wait(timeout: .now()) == .success else { return }
+            guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
+            copy.frameLength = buffer.frameLength
+            let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+            for index in 0..<source.count {
+                if let src = source[index].mData, let dst = target[index].mData {
+                    dst.copyMemory(from: src, byteCount: Int(source[index].mDataByteSize))
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                defer { slots.signal() }
+                guard let self, self.active else { return }
+                self.send(copy)
+            }
+        }
+        installedTap = true
+    }
+    private func handleConfigurationChange() {
+        guard active, capturing else { return }
+        let input = engine.inputNode.outputFormat(forBus: 0)
+        onLog?("麦克风音频配置变化，重装 tap：输入格式 \(Self.describe(input))")
+        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+        converter = nil
+        installTap()
+        if !engine.isRunning {
+            do { try engine.start() } catch {
+                onLog?("麦克风配置变化后重启引擎失败：\(error.localizedDescription)")
+            }
+        }
+    }
+    private func teardownEngine() {
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver); self.configurationObserver = nil }
+        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+        engine.stop()
+        converter = nil
+    }
     private func send(_ input: AVAudioPCMBuffer) {
+        // Converter is built from the first buffer's actual format
+        // (and rebuilt if it changes), never from a format queried
+        // before voice processing / engine start settled.
+        if converter == nil
+            || converter!.inputFormat.sampleRate != input.format.sampleRate
+            || converter!.inputFormat.channelCount != input.format.channelCount
+            || converter!.inputFormat.commonFormat != input.format.commonFormat
+            || converter!.inputFormat.isInterleaved != input.format.isInterleaved {
+            guard let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
+                  let built = AVAudioConverter(from: input.format, to: output) else {
+                converterFailures += 1
+                if converterFailures <= 3 {
+                    onLog?("麦克风转换器构造失败：源 \(Self.describe(input.format)) → 目标 \(rate)Hz 1ch")
+                }
+                return
+            }
+            converter = built
+            onLog?("麦克风转换器：源 \(Self.describe(input.format)) → 目标 \(rate)Hz 1ch Float32")
+        }
         guard let converter else { return }
         do {
             let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Double(rate) / input.format.sampleRate)) + 32
@@ -536,8 +657,8 @@ private final class NativeMicrophone {
     }
     func stop() {
         guard active else { return }; active = false
-        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
-        engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
+        teardownEngine()
+        connection.cancel(); pending.removeAll()
         if capturing {
             capturing = false
             onLog?(CWL("手机麦克风已停止，本轮喂回 {1} 包", [String(describing: sentPackets)]))

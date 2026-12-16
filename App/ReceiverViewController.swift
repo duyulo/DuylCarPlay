@@ -1073,6 +1073,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
+        sameDevice.onDashboardMedia = { [weak self] in self?.receiver.sendDashboardMedia($0) }
+        sameDevice.onDashboardNavi = { [weak self] in self?.receiver.sendDashboardNavi($0) }
         sameDevice.onFinished = { [weak self] message in
             self?.stop(reason: "本机配件会话结束 onFinished")
             self?.statusLabel.text = message

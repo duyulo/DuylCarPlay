@@ -24,6 +24,14 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.9.2（build 75）· 2026-12-16
+
+- 仪表盘歌曲/导航信息转发（用户上传 OpenXPlay 最新版 0.4.0 build461 参考；旧包 build457，新版新增 cluster 标题节奏/MyLink 歌曲信息等字符串，仪表功能在持续迭代）：iAP2 订阅补字段表（此前 0x5000/0x5200 空参数，iOS 可能不发更新）——NowPlaying 请求 media{1 歌名,4 时长,6 专辑,12 歌手}+playback{0 状态,1 进度,7 来源}，RouteGuidance 带 componentID+更新组。解析 0x5001（增量保留、空串清除）、0x5201（状态/当前路/剩余距离时间/距转向距离/机动列表）、0x5202（机动 index/类型/转向后路名/行驶侧），转发百度规格帧：歌曲 CarlifeMediaInfo 0x10035{source,song,artist,album,albumArt 空,duration,playlistNum,songId,mode 播放1暂停0}+进度 0x10036（秒，变化才发）；导航 CarlifeNaviNextTurnInfo 0x10030{action 引导1结束0,nextTurn 转向码,roadName,totalDistance 距转向米,remainDistance 剩余米,time 剩余秒}。转向码用高德式码表（1左2右3/4稍偏7/8急弯9/10掉头11直行13进环岛24+出口48目的地），百度自有码表未公开，日志并打 Apple 原始类型供实车对照。歌曲身份变化立即发、否则 2 秒限频；导航机动/路名/启停立即发、距离滴答 1 秒限频；无路线/到达发 action=0 清除。专辑图未请求未转发。MODULE_STATUS 导航/音乐已报运行中（1.8.7），MD_INFO 未改。含 1.9.1 麦克风修复一并交付。
+
+## 1.9.1（build 74）· 2026-12-16
+
+- 手机麦克风采集启动失败修复（1.9.0 实车：有线出声/方向盘键正常，发语音没声音、不能通话）：日志确证 iPhone 已请求 telephony Opus 48k 上行、权限已授权，首次启动死在格式 guard（「数据格式错误：麦克风格式」，回声消除开启后 inputNode 格式无效或 converter 构造为 nil），之后 iPhone 约每 200ms 重新 SETUP、每次死在 engine.start 的 avfaudio 'fmt?'（2003329396，tap 用查询到的格式安装、回声消除已把实际格式改掉）。修复：tap 改 format:nil 用硬件实际格式；converter 改首帧实际格式懒构造、格式变化自动重建；三档降级阶梯 voiceChat+回声消除→voiceChat 普通采集→default 普通采集，每档新 AVAudioEngine+prepare，档位失败打明日志；AVAudioEngineConfigurationChange 时重装 tap 并重启引擎；失败退避（0.5/1/2 秒封顶，跨流共享）防 iPhone 重试风暴刷日志/CPU，权限日志只打一次。日志补齐：session 实际采样率/输入路由、每档输入格式、converter 源→目标格式、Opus 编码器构造单独报错。Opus 参数本身无误（48k/960 帧），未改。
+
 ## 1.9.0（build 73）· 2026-12-16
 
 - 手机麦克风上行（用户问：没有麦克风语音发不出去，能用手机麦克风吗）：机制核实——CarPlay 会话麦克风输入靠 /info 声明 audioInputFormats（telephony/speechRecognition/default 已声明），iPhone 在 Siri/通话/语音输入时以 type 100 流 SETUP 请求上行（input/dataPort），应用把 PCM/Opus 经 MicrophonePacketizer 加密 RTP 喂回；基座 NativeMicrophone 采集/转换/Opus 编码/权限全套本就存在。断点两处：①采集只在本地播放分支启动，1.8.9 有线音频提前 return，自动/有线模式下麦克风永不启动；②蓝牙/扬声器路由不声明音频资源，iPhone 根本不请求上行。修复：SETUP 请求到达即启动采集（不等下行包），采集自配 AVAudioSession（playAndRecord+voiceChat+回声消除，失败降级普通采集）；新增「手机麦克风」开关（默认开，设置→声音，含实时状态行），开关开时所有声音出口都声明音频资源（下行仍按所选出口：有线转发/蓝牙扬声器本地播放），关时不采集且蓝牙/扬声器恢复旧行为；defaultToSpeaker 不再因有麦克风误加（防蓝牙路由被抢到扬声器）。日志：上行请求（类型/格式/采样率/开关）、权限、采集启动、喂回包计数（首包+每 250 包）、停止总包数。车机麦克风（CarLife ch5 VR/0x24）仍未接入、仅记录。后台模式 audio 已有，锁屏/后台采集靠系统音频会话维持，实车验证。

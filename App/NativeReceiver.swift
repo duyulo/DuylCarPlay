@@ -49,6 +49,13 @@ final class NativeReceiver {
     var onCarLifeHandshakeEvent: ((Int) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
+    /// 1.9.2 dashboard song/navigation forwarding to the head unit.
+    func sendDashboardMedia(_ info: DashboardMediaInfo) {
+        wiredCarLife.sendDashboardMedia(info); carLife.sendDashboardMedia(info)
+    }
+    func sendDashboardNavi(_ info: DashboardNaviInfo) {
+        wiredCarLife.sendDashboardNavi(info); carLife.sendDashboardNavi(info)
+    }
     // NetService must be published/stopped on a thread with a run loop (main).
     private var discoveryService: NetService?
     var onLog: ((String) -> Void)?

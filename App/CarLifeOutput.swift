@@ -19,6 +19,22 @@ import Darwin
 /// 0x40001 / NAV_TTS_DATA 0x40003 / NAV_TTS_END 0x40002). AAC_SUPPORT=0
 /// declares PCM (no AAC). Microphone uplink (ch5 VR / 0x24) is recorded
 /// only, not implemented.
+/// 1.9.2 dashboard (instrument cluster) info parsed from iAP2
+/// NowPlayingUpdate / RouteGuidance updates, forwarded to the head
+/// unit as Baidu CarlifeMediaInfo (0x10035) / CarlifeNaviNextTurnInfo
+/// (0x10030) so the Civic cluster can show song and navigation.
+struct DashboardMediaInfo: Equatable {
+    var source = "", song = "", artist = "", album = ""
+    var durationSeconds = 0, elapsedSeconds = 0, playing = false
+}
+struct DashboardNaviInfo: Equatable {
+    var active = false
+    var appleManeuverType = 0, drivingSide = 0
+    var roadName = ""
+    var distanceToManeuverMeters = 0
+    var remainingMeters = 0, remainingSeconds = 0
+}
+
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -88,6 +104,12 @@ final class CarLifeOutput {
     /// session, forwarded to the head unit (music ch3 / prompt ch4).
     func appendAudio(_ pcm: Data, prompt: Bool) {
         queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt) }
+    }
+    func sendDashboardMedia(_ info: DashboardMediaInfo) {
+        queue.async { [weak self] in self?.session?.sendMediaInfo(info) }
+    }
+    func sendDashboardNavi(_ info: DashboardNaviInfo) {
+        queue.async { [weak self] in self?.session?.sendNaviInfo(info) }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
@@ -1119,6 +1141,110 @@ final class CarLifeSession {
                     log?(CWL("有线音频：首帧 PCM 已发往车机 ch3"))
                 }
             }
+        }
+    }
+
+    // 1.9.2 dashboard forwarding state: dedupe + rate limit so
+    // high-frequency iAP2 progress/distance updates do not flood ch1.
+    private var lastMediaSent: DashboardMediaInfo?
+    private var lastMediaSentAt = DispatchTime(uptimeNanoseconds: 0)
+    private var lastProgressSent = -1
+    private var lastNaviSent: DashboardNaviInfo?
+    private var lastNaviSentAt = DispatchTime(uptimeNanoseconds: 0)
+
+    /// Baidu CarlifeMediaInfo 0x10035 (65589, ch1, type 0):
+    /// {1 source, 2 song, 3 artist, 4 album, 5 albumArt bytes,
+    ///  6 duration, 7 playlistNum, 8 songId, 9 mode}. Album art is
+    /// not requested from iOS (no artwork transfer), sent empty.
+    /// Progress rides 0x10036 CarlifeMediaProgressBar {1 seconds},
+    /// at most once per second. Empty song = clear state.
+    func sendMediaInfo(_ info: DashboardMediaInfo) {
+        guard active, authenticated else { return }
+        let now = DispatchTime.now()
+        let identityChanged = lastMediaSent.map {
+            $0.song != info.song || $0.artist != info.artist || $0.album != info.album
+                || $0.playing != info.playing || $0.durationSeconds != info.durationSeconds
+        } ?? true
+        if identityChanged || Double(now.uptimeNanoseconds - lastMediaSentAt.uptimeNanoseconds) / 1e9 >= 2 {
+            let payload = CarLifeProtoWriter()
+                .text(1, info.source).text(2, info.song).text(3, info.artist).text(4, info.album)
+                .bytes(5, Data()).number(6, Int64(info.durationSeconds))
+                .number(7, 0).text(8, "").number(9, info.playing ? 1 : 0).data
+            if send(1, 65589, payload) {
+                lastMediaSent = info; lastMediaSentAt = now
+                log?(CWL("仪表歌曲转发：{1} - {2}（{3}，时长 {4}s）",
+                         [info.song.isEmpty ? CWL("清除") : info.song, info.artist,
+                          info.playing ? CWL("播放中") : CWL("暂停"), String(info.durationSeconds)]))
+            }
+        }
+        if info.elapsedSeconds != lastProgressSent,
+           Double(now.uptimeNanoseconds - lastMediaSentAt.uptimeNanoseconds) / 1e9 >= 0 {
+            // progress at most 1/s: reuse lastMediaSentAt gate via elapsed change + tick cadence of iAP2 updates
+            if send(1, 65590, CarLifeProtoWriter().number(1, Int64(info.elapsedSeconds)).data) {
+                lastProgressSent = info.elapsedSeconds
+            }
+        }
+    }
+
+    /// Baidu CarlifeNaviNextTurnInfo 0x10030 (65584, ch1, type 3):
+    /// {1 action, 2 nextTurn, 3 roadName, 4 totalDistance,
+    ///  5 remainDistance, 6 time}. action 1 = guidance active,
+    /// 0 = ended/clear. nextTurn uses the Gaode-style maneuver code
+    /// table (1 left, 2 right, 3/4 slight, 7/8 sharp, 9/10 U-turn,
+    /// 11 straight, 13 roundabout enter, 24+exit, 48 destination);
+    /// Baidu's own code table is not public, so the Apple type is
+    /// logged beside the sent code for real-car verification.
+    /// totalDistance carries distance-to-maneuver, remainDistance
+    /// the route remainder, time the remaining seconds.
+    func sendNaviInfo(_ info: DashboardNaviInfo) {
+        guard active, authenticated else { return }
+        let now = DispatchTime.now()
+        let changed = lastNaviSent != info
+        guard changed else { return }
+        // Distance ticks arrive ~1/s; cap forwarding at 1/s except
+        // maneuver/road/active changes which go immediately.
+        let urgent = lastNaviSent.map {
+            $0.active != info.active || $0.appleManeuverType != info.appleManeuverType
+                || $0.roadName != info.roadName
+        } ?? true
+        if !urgent, Double(now.uptimeNanoseconds - lastNaviSentAt.uptimeNanoseconds) / 1e9 < 1 { return }
+        let code = Self.baiduTurnCode(appleType: info.appleManeuverType, drivingSide: info.drivingSide)
+        let payload = CarLifeProtoWriter()
+            .number(1, info.active ? 1 : 0).number(2, Int64(code))
+            .text(3, info.active ? info.roadName : "")
+            .number(4, Int64(info.distanceToManeuverMeters))
+            .number(5, Int64(info.remainingMeters))
+            .number(6, Int64(info.remainingSeconds)).data
+        if send(1, 65584, payload) {
+            lastNaviSent = info; lastNaviSentAt = now
+            log?(CWL("仪表导航转发：{1} Apple转向 {2}→码 {3} 路 {4} 距转向 {5}m 剩余 {6}m/{7}s",
+                     [info.active ? CWL("引导中") : CWL("结束/清除"),
+                      String(info.appleManeuverType), String(code), info.roadName,
+                      String(info.distanceToManeuverMeters), String(info.remainingMeters),
+                      String(info.remainingSeconds)]))
+        }
+    }
+
+    static func baiduTurnCode(appleType: Int, drivingSide: Int) -> Int {
+        let leftHand = drivingSide == 1
+        if (28...46).contains(appleType) {
+            let exit = appleType - 27
+            if exit > 10 { return 13 }
+            return (leftHand ? 34 : 24) + exit
+        }
+        switch appleType {
+        case 1, 20: return 1
+        case 2, 21: return 2
+        case 47: return 7
+        case 48: return 8
+        case 13, 22, 49, 52: return 3
+        case 14, 23, 50, 53: return 4
+        case 4, 18, 19, 26: return leftHand ? 10 : 9
+        case 6: return 13
+        case 7: return 24
+        case 10, 12, 24, 25, 27: return 48
+        case 3, 5, 8, 9, 11, 51: return 11
+        default: return 0
         }
     }
 

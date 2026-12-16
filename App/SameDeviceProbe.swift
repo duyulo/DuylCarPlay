@@ -27,6 +27,12 @@ final class SameDeviceProbe {
     /// session opens after this, mirroring Crelay ("iAP2 配对完成，现在
     /// 打开车机会话" / 2 s timeout opens anyway).
     var onIdentified: (() -> Void)?
+    /// 1.9.2 dashboard info parsed from 0x5001/0x5201/0x5202.
+    var onDashboardMedia: ((DashboardMediaInfo) -> Void)?
+    var onDashboardNavi: ((DashboardNaviInfo) -> Void)?
+    private var dashboardMedia = DashboardMediaInfo()
+    private var dashboardNavi = DashboardNaviInfo()
+    private var maneuvers: [Int: (type: Int, drivingSide: Int, afterRoad: String)] = [:]
     private var identificationLevel = AccessoryMessages.IdentificationExtension.messageLists
     private var oxIdentRejected = false // 1.6.4 B: fall back after 0x1D03
 
@@ -75,6 +81,7 @@ final class SameDeviceProbe {
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlVerified = false; receivedVideo = false
         identificationLevel = .messageLists
         oxIdentRejected = false
+        dashboardMedia = DashboardMediaInfo(); dashboardNavi = DashboardNaviInfo(); maneuvers = [:]
     }
     func didVerifyControl() {
         guard active, !controlVerified else { return }
@@ -169,8 +176,22 @@ final class SameDeviceProbe {
                 // treats this accessory as a media endpoint; without the
                 // subscription the media HID keys may be ignored while
                 // touch (same event channel) still works.
-                try? send(IAP2Message(id: 0x5000, parameters: []))
-                try? send(IAP2Message(id: 0x5200, parameters: []))
+                // Subscriptions must name the fields wanted (void
+                // parameters); empty requests may yield no updates.
+                // NowPlaying: media group 0 {1 title, 4 duration,
+                // 6 album, 12 artist}, playback group 1 {0 status,
+                // 1 elapsed, 7 source app}. RouteGuidance:
+                // {0 componentID, 1/2/3 update groups}.
+                func voidGroup(_ id: UInt16, _ fields: [UInt16]) -> IAP2Parameter {
+                    let body = fields.reduce(into: Data()) { $0.append((try? IAP2Parameter(id: $1, value: Data()).encoded()) ?? Data()) }
+                    return IAP2Parameter(id: id, value: body)
+                }
+                try? send(IAP2Message(id: 0x5000, parameters: [voidGroup(0, [1, 4, 6, 12]), voidGroup(1, [0, 1, 7])]))
+                try? send(IAP2Message(id: 0x5200, parameters: [
+                    IAP2Parameter(id: 0, value: Data([0, 42])),
+                    IAP2Parameter(id: 1, value: Data()), IAP2Parameter(id: 2, value: Data()),
+                    IAP2Parameter(id: 3, value: Data())]))
+                onLog?(CWL("已订阅 NowPlaying/RouteGuidance（带字段表）供仪表盘转发"))
             }
             stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
             onIdentified?()
@@ -190,10 +211,9 @@ final class SameDeviceProbe {
             } else {
                 finish(CWL("iOS 拒绝了基础识别（0x1D03）：{1}", [String(describing: rejected)]))
             }
-        case 0x5001, 0x5201, 0x5202:
-            // Now Playing / Route Guidance updates from iOS; recorded
-            // only until the wired module-state path needs the data.
-            onLog?(String(format: CWL("iAP2 订阅消息 0x%04X（仅记录）"), message.id))
+        case 0x5001: handleNowPlaying(message)
+        case 0x5201: handleRouteGuidance(message)
+        case 0x5202: handleManeuver(message)
         case 0x4300:
             guard authenticated, identified else { throw ProtocolError.malformed(CWL("认证或识别完成前收到 CarPlay 可用通知")) }
             for group in message.parameters {
@@ -219,6 +239,108 @@ final class SameDeviceProbe {
                 ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
+        }
+    }
+
+    // MARK: Dashboard info (1.9.2)
+    // iAP2 updates are incremental: omitted fields keep prior
+    // values, explicit empty strings clear them.
+    private func paramString(_ params: [IAP2Parameter], _ id: UInt16) -> String? {
+        guard let value = params.first(where: { $0.id == id })?.value else { return nil }
+        let bytes = value.prefix { $0 != 0 }
+        return String(data: Data(bytes), encoding: .utf8)?.trimmingCharacters(in: .whitespaces)
+    }
+    private func paramUInt(_ params: [IAP2Parameter], _ id: UInt16) -> UInt64? {
+        guard let value = params.first(where: { $0.id == id })?.value, !value.isEmpty else { return nil }
+        return value.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    }
+    private func paramGroup(_ params: [IAP2Parameter], _ id: UInt16) -> [IAP2Parameter] {
+        guard let value = params.first(where: { $0.id == id })?.value else { return [] }
+        return (try? IAP2Parameter.parse(value)) ?? []
+    }
+    private func handleNowPlaying(_ message: IAP2Message) {
+        let media = paramGroup(message.parameters, 0)
+        let playback = paramGroup(message.parameters, 1)
+        var next = dashboardMedia
+        if let v = paramString(media, 1) { next.song = v }
+        if let v = paramString(media, 6) { next.album = v }
+        if let v = paramString(media, 12) { next.artist = v }
+        if let v = paramUInt(media, 4) { next.durationSeconds = Int(v / 1000) }
+        if let v = paramString(playback, 7) { next.source = v }
+        if let v = paramUInt(playback, 1) { next.elapsedSeconds = Int(v / 1000) }
+        if let v = paramUInt(playback, 0) { next.playing = v == 1 }
+        guard next != dashboardMedia else { return }
+        dashboardMedia = next
+        onLog?(CWL("仪表歌曲收到：{1} - {2} 专辑 {3} {4} 进度 {5}/{6}s",
+                   [next.song.isEmpty ? CWL("无") : next.song, next.artist, next.album,
+                    next.playing ? CWL("播放中") : CWL("暂停"),
+                    String(next.elapsedSeconds), String(next.durationSeconds)]))
+        onDashboardMedia?(next)
+    }
+    private func emitNavi() {
+        onLog?(CWL("仪表导航收到：{1} 转向 {2} 路 {3} 距转向 {4}m 剩余 {5}m/{6}s",
+                   [dashboardNavi.active ? CWL("引导中") : CWL("无路线/已结束"),
+                    String(dashboardNavi.appleManeuverType), dashboardNavi.roadName,
+                    String(dashboardNavi.distanceToManeuverMeters),
+                    String(dashboardNavi.remainingMeters), String(dashboardNavi.remainingSeconds)]))
+        onDashboardNavi?(dashboardNavi)
+    }
+    private func handleRouteGuidance(_ message: IAP2Message) {
+        let params = message.parameters
+        var next = dashboardNavi
+        if let state = paramUInt(params, 1) {
+            if state == 0 || state == 2 {
+                // NoRouteSet / Arrived: clear the cluster.
+                if dashboardNavi.active {
+                    dashboardNavi = DashboardNaviInfo(); emitNavi()
+                }
+                return
+            }
+            next.active = true
+        }
+        // currentRoadNameVariants (3) may be a group of variants or
+        // a plain string; take the first readable string either way.
+        if let road = paramString(params, 3), !road.isEmpty,
+           road.unicodeScalars.allSatisfy({ $0.value >= 0x20 }) {
+            if next.roadName.isEmpty { next.roadName = road }
+        } else {
+            let variants = paramGroup(params, 3)
+            if let road = variants.compactMap({ paramString([$0], $0.id) }).first(where: { !$0.isEmpty }),
+               next.roadName.isEmpty { next.roadName = road }
+        }
+        if let v = paramUInt(params, 6) { next.remainingSeconds = Int(v) }
+        if let v = paramUInt(params, 7) { next.remainingMeters = Int(v) }
+        if let v = paramUInt(params, 10) { next.distanceToManeuverMeters = Int(v) }
+        if let list = params.first(where: { $0.id == 13 })?.value, list.count >= 2 {
+            let index = Int(list[list.startIndex]) << 8 | Int(list[list.startIndex + 1])
+            next.active = true
+            if let maneuver = maneuvers[index] {
+                next.appleManeuverType = maneuver.type
+                next.drivingSide = maneuver.drivingSide
+                if !maneuver.afterRoad.isEmpty { next.roadName = maneuver.afterRoad }
+            }
+        }
+        guard next != dashboardNavi else { return }
+        dashboardNavi = next; emitNavi()
+    }
+    private func handleManeuver(_ message: IAP2Message) {
+        let params = message.parameters
+        guard let index = paramUInt(params, 1).map(Int.init),
+              let type = paramUInt(params, 3).map(Int.init) else { return }
+        let side = paramUInt(params, 8).map(Int.init) ?? 0
+        var afterRoad = paramString(params, 4) ?? ""
+        if afterRoad.isEmpty || !afterRoad.unicodeScalars.allSatisfy({ $0.value >= 0x20 }) {
+            let variants = paramGroup(params, 4)
+            afterRoad = variants.compactMap({ paramString([$0], $0.id) }).first(where: { !$0.isEmpty }) ?? ""
+        }
+        maneuvers[index] = (type, side, afterRoad)
+        // If this is the maneuver the route update already points
+        // at (or guidance is active and we had no type yet), emit.
+        if dashboardNavi.active {
+            var next = dashboardNavi
+            next.appleManeuverType = type; next.drivingSide = side
+            if !afterRoad.isEmpty { next.roadName = afterRoad }
+            if next != dashboardNavi { dashboardNavi = next; emitNavi() }
         }
     }
 }
