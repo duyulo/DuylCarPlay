@@ -24,6 +24,13 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.1（build 84）· 2026-12-16
+
+- 麦克风会话激活 OSStatus 560557684（cannotInterruptOthers）修复（1.10.0 实车：车机麦 3 秒无 ch5、default+内置零包被拆、voiceChat+内置与 default+系统输入启动失败 560557684、回声消除档 CarAudio 自环判无效，五组合约 1 秒全败、喂回 0 包）：微信录音占用时我方 setCategory/setActive 被拒。激活策略改降级序列——启动先打当前类别/模式/选项、isOtherAudioPlaying、secondaryAudioShouldBeSilencedHint；已是 playAndRecord 不改类别只 setActive 并行激活；目标类别失败且为 cannotInterruptOthers 时依次降级保持现类别激活、加 duckOthers、延迟 300ms 重试至多 3 次，每步日志打明，全程不抛死组合（最终仍失败才判组合失败）。自动测试页同策略，占用时明示「其他应用占用（cannotInterruptOthers），先关微信录音再测」并中止测试。
+- 组合轮换节奏：启动失败（权限/编码器/采集启动）不再本轮连跳下一组合烧完五组，改为推进游标、静音保活保持、下次 SETUP 再试下一组合；全部试完下轮 SETUP 从头再试，不停死最后一组。3 秒无包的看门狗失败仍即时切下一组合。
+- 输入路由自环判别给系统切换时间：setPreferredInput 内置麦后路由仍 CarAudio 时等待至多约 1 秒（中途重设 preferredInput、路由变化通知照常打日志），切换成功继续采集，超时才判无效。
+- 保留电平命中/CarAudio 无效/采集复用/状态机/步进标记/异常记录/仪表去除；握手/type/触屏/硬键/下行未动。
+
 ## 1.10.0（build 83）· 2026-12-16
 
 - 麦克风自动测试误判命中修复（1.9.9 实车：第三次微信语音发出有声，第四五六次只有进度条没声音）：命中判据只数真实包，default+系统输入组合输入路由=CarAudio（虚拟配件自环）喂 2500 包静音被判命中并记上次成功，之后每次优先静音组合。修复：命中须真实包≥25 且峰值电平≥256/32768（约 -42dBFS），纯静音包 3 秒判失败继续轮换，每组合结束/喂回日志打峰值；输入路由为 CarAudio 且无内置麦克风的组合直接判无效；已记的错误 lastGood（系统输入 id4）一次性迁移清除。
