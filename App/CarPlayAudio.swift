@@ -1631,7 +1631,7 @@ final class MicAutoTester {
                 throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(NativeMicrophone.describeForTest(format))"))
             }
             sampleRate = Int(format.sampleRate)
-            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 guard let self else { return }
                 var localPeak = 0
                 if let channel = buffer.floatChannelData?[0] {
