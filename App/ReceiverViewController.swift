@@ -95,6 +95,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let networkSummary = UILabel()
     /// Wi-Fi 预设一致性状态（主页常显；不一致只警告不阻断）。
     private let wifiCheckLabel = UILabel()
+    /// 1.9.9: home microphone source/combo status line.
+    private let micStatusLabel = UILabel()
     private let wifiCheckSettingsLabel = UILabel()
     /// 主页 Wi-Fi 预设行（对照 OpenXPlay 主页 pill：SSID + 频段 + 一致绿勾）。
     private let wifiPresetRow = UIButton(type: .system)
@@ -733,9 +735,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         heading.numberOfLines = 0
 
         explanation.font = .preferredFont(forTextStyle: .body); explanation.textColor = .secondaryLabel; explanation.numberOfLines = 0
-        [heading, explanation, statusLabel, connectionHelp, networkSummary, wifiCheckLabel, wifiCheckSettingsLabel].forEach { $0.adjustsFontForContentSizeCategory = true; $0.lineBreakMode = .byWordWrapping }
+        [heading, explanation, statusLabel, connectionHelp, networkSummary, wifiCheckLabel, wifiCheckSettingsLabel, micStatusLabel].forEach { $0.adjustsFontForContentSizeCategory = true; $0.lineBreakMode = .byWordWrapping }
         wifiCheckLabel.font = .preferredFont(forTextStyle: .subheadline); wifiCheckLabel.numberOfLines = 0
         wifiCheckLabel.textColor = .secondaryLabel
+        micStatusLabel.font = .preferredFont(forTextStyle: .subheadline); micStatusLabel.numberOfLines = 0
+        micStatusLabel.textColor = .secondaryLabel
+        micStatusLabel.text = CWL("麦克风：{1}", [microphoneStatusText])
         wifiCheckSettingsLabel.font = .preferredFont(forTextStyle: .subheadline); wifiCheckSettingsLabel.numberOfLines = 0
         wifiCheckSettingsLabel.textColor = .secondaryLabel
         statusLabel.font = .systemFont(ofSize: 26, weight: .bold); statusLabel.numberOfLines = 0
@@ -835,7 +840,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         linkStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
         linkStack.backgroundColor = UIColor.white.withAlphaComponent(0.06)
         linkStack.layer.cornerRadius = 12; linkStack.layer.cornerCurve = .continuous
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, linkStack, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, linkStack, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel, micStatusLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -1023,6 +1028,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard let self else { return }
                 self.microphoneStatusText = capturing
                     ? CWL("采集中（{1}）", [detail]) : CWL("未采集（{1}）", [detail])
+                self.micStatusLabel.text = CWL("麦克风：{1}", [self.microphoneStatusText])
                 (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
             }
         }
@@ -2696,12 +2702,37 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("手机麦克风"), footer: CWL("开启后 Siri、通话和语音输入（如微信语音）使用 iPhone 麦克风，语音喂回 CarPlay 会话；车机麦克风未接入。首次使用弹系统授权。改开关后下次连接生效。"), [
-                    .control(CWL("手机麦克风"), icon: ("mic.fill", .systemRed),
+                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置→voiceChat+回声消除→default+系统输入），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
+                    .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
-                                 self?.log(on ? CWL("手机麦克风已开启（下次连接生效）") : CWL("手机麦克风已关闭（下次连接生效）"))
+                                 self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
                              }),
-                    .info(CWL("麦克风状态"), microphoneStatusText)
+                    .control(CWL("麦克风来源"), icon: ("mic.circle.fill", .systemRed),
+                             savedChoice("duylMicSource", items: [CWL("自动"), CWL("车机麦克风"), CWL("手机麦克风")]) { [weak self] index in
+                                 self?.log(CWL("麦克风来源已选：{1}", [["自动", "车机麦克风", "手机麦克风"][index]]))
+                             }),
+                    .control(CWL("自动测试轮换"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
+                             savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in
+                                 self?.log(on ? CWL("麦克风自动测试已开启") : CWL("麦克风自动测试已关闭（只用上次成功组合）"))
+                             }),
+                    .info(CWL("麦克风状态"), microphoneStatusText),
+                    .info(CWL("上次成功组合"), micLastGoodText)
+                ]),
+                SettingsSection(CWL("麦克风因素"), footer: CWL("手动选手机麦克风时用会话模式+输入选择；自动测试轮换时模式/输入由组合决定，混音/静音保活/车机麦格式/编码因素始终生效。编码由 iPhone 请求决定，优先项仅记录。"), [
+                    .control(CWL("会话模式"), icon: ("waveform", .systemPurple),
+                             savedChoice("duylMicSessionMode", items: ["default", "voiceChat", CWL("voiceChat+回声消除")]) { _ in }),
+                    .control(CWL("输入选择"), icon: ("mic.and.signal.meter.fill", .systemPurple),
+                             savedChoice("duylMicInput", items: [CWL("内置麦克风"), CWL("系统默认")]) { _ in }),
+                    .control(CWL("混音 mixWithOthers"), icon: ("speaker.wave.2.circle.fill", .systemPurple),
+                             savedSwitch("duylMicMix", defaultValue: true) { _ in }),
+                    .control(CWL("静音保活"), icon: ("waveform.path", .systemPurple),
+                             savedSwitch("duylMicSilence", defaultValue: true) { _ in }),
+                    .control(CWL("车机麦采样率"), icon: ("gauge.with.dots.needle.33percent", .systemOrange),
+                             savedChoice("duylMicCarRate", items: [CWL("自动（16k）"), "16 kHz", "24 kHz", "48 kHz"], values: [0, 16000, 24000, 48000]) { _ in }),
+                    .control(CWL("车机麦声道"), icon: ("speaker.wave.3.fill", .systemOrange),
+                             savedChoice("duylMicCarChannels", items: [CWL("自动（单声道）"), CWL("单声道"), CWL("双声道")], values: [0, 1, 2]) { _ in }),
+                    .control(CWL("上行编码"), icon: ("doc.zipper", .systemOrange),
+                             savedChoice("duylMicEncoding", items: [CWL("按 iPhone 请求"), CWL("优先 Opus"), CWL("优先 PCM")]) { _ in })
                 ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
                     .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),
@@ -2711,6 +2742,27 @@ extension ReceiverViewController {
                 ])
             ]
         }
+    }
+
+    private var micLastGoodText: String {
+        let labels = ["车机麦克风", "手机麦 default+内置", "手机麦 voiceChat+内置", "手机麦 voiceChat+回声消除", "手机麦 default+系统输入"]
+        guard let id = UserDefaults.standard.object(forKey: "duylMicLastGood") as? Int, labels.indices.contains(id) else {
+            return CWL("暂无（自动测试命中后记录）")
+        }
+        return labels[id]
+    }
+
+    private func savedChoice(_ key: String, items: [String], values: [Int]? = nil, changed: @escaping (Int) -> Void) -> ChoiceMenu {
+        let control = ChoiceMenu(items: items)
+        let saved = UserDefaults.standard.object(forKey: key) as? Int ?? (values?.first ?? 0)
+        control.selectedSegmentIndex = values?.firstIndex(of: saved) ?? min(max(0, saved), items.count - 1)
+        control.addAction(UIAction { [weak control] _ in
+            guard let control else { return }
+            let value = values?[control.selectedSegmentIndex] ?? control.selectedSegmentIndex
+            UserDefaults.standard.set(value, forKey: key)
+            changed(control.selectedSegmentIndex)
+        }, for: .valueChanged)
+        return control
     }
 
     private func savedSwitch(_ key: String, defaultValue: Bool = false, changed: @escaping (Bool) -> Void) -> UISwitch {

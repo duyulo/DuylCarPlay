@@ -24,6 +24,16 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.9.9（build 82）· 2026-12-16
+
+- 设置新增麦克风选择 + 全因素自动测试（用户令）：设置→声音新增「麦克风」组（总开关、来源 自动/车机麦克风/手机麦克风 默认自动、自动测试轮换默认开、状态、上次成功组合）与「麦克风因素」组（会话模式 default/voiceChat/voiceChat+回声消除、输入 内置/系统默认、混音 mixWithOthers、静音保活、车机麦采样率 自动16k/16/24/48k、声道 自动单/单/双、上行编码 按请求/优先Opus/优先PCM）；主页新增麦克风状态行。
+- 车机麦克风接入（OpenXPlay 路线）：有线 EA 通道表补 ch5，消费 CarLife ch5 VR/0x24 帧（无已证应答规格，只收不答），假定 s16le 按设置采样率/声道下混重采样到上行率、20ms 编码喂回；帧数/字节/峰值电平日志判别静音；车机组合完全不激活手机录音会话（无微信占用）。
+- 自动测试轮换：组合顺序 车机麦→手机麦 default+内置（Crelay 形态）→voiceChat+内置→voiceChat+回声消除→default+系统输入，上次成功组合优先；判失败=3 秒无真实包/被 TEARDOWN 无真实包（下次 SETUP 续试下一组合）/采集启动失败/权限拒绝；命中=真实包≥25（0.5 秒）记 duylMicLastGood；全败停最后一组（静音保活开则保持上行）；手动选来源/因素不轮换。状态机/串行队列/步进标记/异常记录/1.9.8 prepare 顺序保留，仪表保持去除。
+
+## 1.9.8（build 81）· 2026-12-16
+
+- 麦克风引擎 prepare 崩溃修复（1.9.7 实车点击发送微信语音即断开，异常记录确证：`com.apple.coreaudio.avfaudio: required condition is false: inputNode != nullptr || outputNode != nullptr`，栈在 NativeMicrophone.beginCapture，最后步骤「引擎 prepare（voiceChat普通采集）」）：AVAudioEngine 在 inputNode/outputNode 均未实例化时 prepare() 抛 NSException，Swift 无法 catch。原顺序 prepare 在读 inputNode 格式、installTap 之前。修复：prepare 前先实例化 inputNode/mainMixerNode、读并校验输入格式（采样率/通道数非零）、installTap，最后才 prepare；会话激活后前置检查 isInputAvailable，不可用则该档失败降级/静音保活兜底不崩溃；三档阶梯每档新引擎同序，拆除仍先 stop 再拆 tap。状态机/串行队列/步进标记/异常记录/静音保活/mixWithOthers/内置麦克风保留。**铁律补充：AVAudioEngine.prepare 前必须先触碰 inputNode 或 outputNode 实例化节点。**
+
 ## 1.9.7（build 80）· 2026-12-16
 
 - 发微信语音应用崩溃修复（1.9.6 实车：画面已恢复，首次语音 SETUP 静音保活正常不再循环拆流，第二次 SETUP 启动采集后日志戛然而止、重启打「上次退出非干净」，屏幕断开）：崩溃点未确证（日志异步落盘、崩溃丢尾段），嫌疑分级——①采集启动全程在主线程同步执行（setCategory/setActive/engine.prepare/start），后台被微信唤起时阻塞或异常；②回声消除档（setVoiceProcessingEnabled）首选；③旧/新麦克风实例无状态机防重入，旧实例会话恢复可能干扰新实例；④静音保活定时器与真实包分处不同队列。修复防崩优先：①NativeMicrophone 显式状态机 idle→starting→capturing→stopped + generation，全部状态变更串行到专用 uplinkQueue，start/stop/权限回调/tap/配置变化/静音保活/真实包同队列，防重入、旧回调按 generation 丢弃；②采集启动移出主线程；③普通采集档优先（voiceChat普通→default普通→voiceChat+回声消除最后）；④每步同步写 UserDefaults 步骤标记 duylMicStep 并打日志，下次启动非干净退出时打出最后步骤；⑤NSSetUncaughtExceptionHandler 同步记录异常名/原因/调用栈前 8 行，下次启动打出；⑥会话恢复仅在无活跃采集时执行；⑦麦克风路径 force unwrap 清除（端口/converter/Opus 缓冲），tap 重装前先移除旧 tap，引擎先停再拆 tap。握手/type/触屏/硬键/音频下行/状态显示未动，仪表保持去除。

@@ -49,6 +49,8 @@ final class CarLifeOutput {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
+    /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
+    var onCarMicPCM: ((Data, Int, Int) -> Void)?
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
@@ -153,6 +155,7 @@ final class CarLifeOutput {
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife：\($0)") }
+        session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
         return session
     }
 
@@ -655,6 +658,8 @@ final class CarLifeSession {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
+    /// 1.9.9: head-unit microphone PCM frames (ch5 VR / small-id 0x24).
+    var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// Owner-queue delayed execution (session is queue-confined); set by both owners.
     var scheduleAfter: ((TimeInterval, @escaping () -> Void) -> Void)?
     // 会话层因素（applyConcreteSessionLayerFactors 写入）：OpenXPlay
@@ -912,10 +917,10 @@ final class CarLifeSession {
                       String(describing: authenticated)]))
             if authenticated, let control { onControl?(control) }
         case 0x24, 0x50002, 0x50003, 0x50004, 0x50006, 0x58001:
-            // Microphone uplink (Baidu VR channel / small-id 0x24):
-            // recorded only in 1.8.9, not fed back into CarPlay.
-            log?(CWL("车机麦克风上行 ch{1} id={2} len={3}（仅记录，未实现回传）",
-                     [String(message.channel), String(message.id), String(message.payload.count)]))
+            // 1.9.9: head-unit microphone (Baidu VR ch5 / small-id
+            // 0x24, OpenXPlay route): forward payload to the mic
+            // uplink; no proven reply spec, so answer nothing.
+            onCarMicPCM?(message.payload, message.channel, message.id)
         default:
             // Wired EA head units also speak small-id commands (capability/module/
             // audio/heartbeat space) we do not implement yet; log payload hex so a

@@ -79,6 +79,8 @@ final class WiredCarLifeOutput: NSObject {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
+    /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
+    var onCarMicPCM: ((Data, Int, Int) -> Void)?
 
     func start(width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
@@ -255,10 +257,11 @@ final class WiredCarLifeOutput: NSObject {
         session.onControl = { [weak self] in self?.onControl?($0) }
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
+        session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
         self.session = session
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
-        for channel in [1, 2, 3, 4, 6] { session.attach(EALink(channel: channel, owner: self)) } // +ch4 TTS (1.8.9 Baidu audio)
+        for channel in [1, 2, 3, 4, 5, 6] { session.attach(EALink(channel: channel, owner: self)) } // +ch4 TTS (1.8.9), +ch5 VR mic (1.9.9)
         emitUSBState(true, acc.name)
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")

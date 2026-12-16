@@ -78,7 +78,7 @@ final class CarPlayMediaSession {
                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
                     // 1.9.0: phone microphone switch (default on).
-                    let phoneMicEnabled = UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true
+                    let phoneMicEnabled = UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true // 1.9.9: master switch; source/combo in MicSettings
                     let microphonePort = requestsMicrophone && phoneMicEnabled ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     if requestsMicrophone {
                         // 1.9.6: full request shape for TEARDOWN
@@ -93,7 +93,7 @@ final class CarPlayMediaSession {
                         onLog?("麦克风上行 SETUP 字段：\(shape)")
                         onLog?(CWL("iPhone 请求麦克风上行：{1} {2} {3} Hz，手机麦克风{4}",
                                    [audioType, String(describing: format.name), String(describing: format.sampleRate),
-                                    phoneMicEnabled ? CWL("已开启，启动采集") : CWL("开关已关，不采集")]))
+                                    phoneMicEnabled ? CWL("已开启，按麦克风设置启动") : CWL("开关已关，不采集")]))
                         if phoneMicEnabled && (format.isAAC || format.channels != 1) {
                             onLog?(CWL("麦克风上行格式不支持（{1}/{2} 声道），不采集", [String(describing: format.name), String(describing: format.channels)]))
                         }
@@ -339,6 +339,11 @@ final class CarPlayMediaSession {
             if verifiedStreams != nil { self.event = nil; self.eventCipher = nil }
             return false
         }
+    }
+    /// 1.9.9: head-unit mic PCM from CarLife ch5 into the live
+    /// voice uplink (type 100), if one is negotiated.
+    func feedCarMicPCM(_ data: Data, channel: Int, id: Int) {
+        audio[100]?.feedCarMicPCM(data, channel: channel, id: id)
     }
     func stop() {
         guard verifiedStreams == nil || eventListener != nil || timing != nil else { return }

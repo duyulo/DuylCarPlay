@@ -30,6 +30,8 @@ final class NativeReceiver {
     private var displaySize: (width: Int, height: Int)?
     private var nightMode: Bool?
     private var generation = UUID()
+    /// 1.9.9: live media session for head-unit mic feed (queue-confined).
+    private weak var currentMedia: CarPlayMediaSession?
     private var airPlayIdentity: AirPlayCredentials?
     private let carLife = CarLifeOutput()
     private let wiredCarLife = WiredCarLifeOutput()
@@ -75,6 +77,7 @@ final class NativeReceiver {
                 self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
                 self.wiredCarLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
+                self.wiredCarLife.onCarMicPCM = { [weak self] data, channel, id in self?.feedCarMicPCM(data, channel: channel, id: id) }
                 if self.deferWiredStart {
                     self.pendingWiredStart = (configuration.width, configuration.height, configuration.maxFPS)
                     self.log(CWL("有线 CarLife：等待 iAP2 配对完成再打开车机会话"))
@@ -90,6 +93,7 @@ final class NativeReceiver {
                 self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.carLife.onControl = { [weak self] in self?.press($0) }
                 self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
+                self.carLife.onCarMicPCM = { [weak self] data, channel, id in self?.feedCarMicPCM(data, channel: channel, id: id) }
                 self.carLife.start(targetAddress: configuration.carLifeAddress, width: configuration.width,
                                    height: configuration.height, fps: configuration.maxFPS)
             }
@@ -355,6 +359,11 @@ final class NativeReceiver {
             }
         }
     }
+    /// 1.9.9: ch5 head-unit mic frames arrive on CarLife queues;
+    /// hop to the receiver queue and into the live media session.
+    private func feedCarMicPCM(_ data: Data, channel: Int, id: Int) {
+        queue.async { [weak self] in self?.currentMedia?.feedCarMicPCM(data, channel: channel, id: id) }
+    }
     private func finishReceive(_ connection: NWConnection, id: UUID, state: SessionState) {
         connection.cancel(); connections.removeValue(forKey: id)
     }
@@ -412,6 +421,7 @@ final class NativeReceiver {
                     }
                 }
                 state.media = media
+                currentMedia = media
             }
             do {
                 return RTSPResponse(body: try state.media!.setup(request.body), contentType: "application/x-apple-binary-plist")
