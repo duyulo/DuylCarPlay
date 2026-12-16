@@ -1057,17 +1057,58 @@ final class NativeMicrophone {
         log?("麦克风输入路由等待 1 秒仍为 CarAudio（\(label)），判自环无效")
         return false
     }
+
+    /// 1.10.4: CarAudio in the route is not by itself a
+    /// self-loop verdict. 1.10.3 prewarm activated the session
+    /// at connect time and the route then read CarAudio-only,
+    /// so the parked-reuse path threw instantly and discarded
+    /// the engine (16:11 log, zero packets all round) although
+    /// 1.10.2 phone capture worked. Invalid only when no
+    /// built-in mic exists in availableInputs at all; when one
+    /// exists, prefer it, wait for the switch, and otherwise
+    /// let tap buffers + peak level judge (watchdog rotation).
+    static func routeIsSelfLoopInvalid(label: String, log: ((String) -> Void)?) -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        let route = session.currentRoute.inputs.map(\.portType)
+        let available = (session.availableInputs ?? []).map(\.portType)
+        log?("麦克风输入路由判别（\(label)）：路由=\(route.map(\.rawValue).joined(separator: ","))，可用输入=\(available.map(\.rawValue).joined(separator: ","))")
+        if route.contains(.builtInMic) || !route.contains(.carAudio) { return false }
+        guard available.contains(.builtInMic) else {
+            log?("麦克风输入路由为 CarAudio 且无内置麦克风可用（\(label)），判自环无效")
+            return true
+        }
+        if let builtIn = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtIn)
+        }
+        if waitForBuiltInRoute(label: label, log: log) { return false }
+        log?("麦克风输入路由仍含 CarAudio 但内置麦克风可用（\(label)），不判无效，以 tap buffer 与峰值电平判别")
+        return false
+    }
     #endif
     private func startCaptureAttempt(label: String, voiceChat: Bool, voiceProcessing: Bool) throws {
         // 1.10.0: reuse a parked running capture for the same
         // combo across TEARDOWN->re-SETUP; real packets flow
         // immediately instead of after full session/engine setup.
-        if let parked = Self.parkedEngine, Self.parkedComboID == combo.id, parked.isRunning {
+        if let parked = Self.parkedEngine, Self.parkedComboID == combo.id {
             #if os(iOS)
-            let ports = AVAudioSession.sharedInstance().currentRoute.inputs.map(\.portType)
-            if ports.contains(.carAudio), !ports.contains(.builtInMic) {
+            // 1.10.4: prewarm no longer activates the session, so
+            // a parked prewarmed engine is built but not running;
+            // activate at SETUP time (the 1.10.2 proven moment),
+            // then judge the route with the shared criterion.
+            if !parked.isRunning {
+                let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+                try Self.activateCaptureSession(label: label, voiceChat: voiceChat,
+                                                mixWithOthers: settings.mixWithOthers,
+                                                defaultToSpeaker: route == 2,
+                                                builtInInput: combo.builtInInput, log: onLog)
+            }
+            if Self.routeIsSelfLoopInvalid(label: label, log: onLog) {
                 Self.discardParked()
-                throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环，组合「\(label)」判无效"))
+                throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环且无内置麦克风可用，组合「\(label)」判无效"))
+            }
+            if !parked.isRunning {
+                parked.prepare()
+                try parked.start()
             }
             #endif
             Self.parkedExpiry?.cancel(); Self.parkedExpiry = nil
@@ -1112,10 +1153,8 @@ final class NativeMicrophone {
         onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))，可用输入=\(available.map { $0.portType.rawValue }.joined(separator: ","))")
         // 1.10.0: CarAudio input is our own virtual accessory
         // (self-loop silence, 1.9.9 false hit); never a real mic.
-        let inputPorts = session.currentRoute.inputs.map(\.portType)
-        if inputPorts.contains(.carAudio), !inputPorts.contains(.builtInMic),
-           !Self.waitForBuiltInRoute(label: label, log: onLog) {
-            throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环，组合「\(label)」判无效"))
+        if Self.routeIsSelfLoopInvalid(label: label, log: onLog) {
+            throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环且无内置麦克风可用，组合「\(label)」判无效"))
         }
         registerSessionObservers()
         if voiceProcessing, #available(iOS 13.0, *) {
@@ -1215,28 +1254,25 @@ final class NativeMicrophone {
         let combo = MicCombo.canonical.first { $0.id == lastGood && !$0.isCar && !$0.voiceProcessing }
             ?? MicCombo.canonical[1]
         do {
-            try activateCaptureSession(label: "预热\(combo.label)", voiceChat: combo.voiceChat,
-                                       mixWithOthers: true, defaultToSpeaker: false,
-                                       builtInInput: combo.builtInInput, log: log)
+            // 1.10.4: build only. 1.10.3 prewarm activated
+            // playAndRecord at connect time; the route then
+            // locked to CarAudio-only and the first phone combo
+            // was judged self-loop invalid (16:11 log), a
+            // regression vs 1.10.2. Session activation stays at
+            // SETUP time; prewarm only saves engine/tap setup.
             let engine = AVAudioEngine()
             _ = engine.inputNode; _ = engine.mainMixerNode
-            let input = engine.inputNode.outputFormat(forBus: 0)
-            guard input.sampleRate > 0, input.channelCount > 0 else {
-                log?("麦克风预热跳过：输入格式无效 \(describe(input))"); return
-            }
             installTap(on: engine)
             engine.prepare()
-            try engine.start()
             parkedEngine = engine; parkedComboID = combo.id
             let work = DispatchWorkItem {
                 guard parkedEngine === engine else { return }
                 discardParked()
-                log?("麦克风预热引擎到期停止，释放会话")
-                scheduleSessionRestore(onLog: log)
+                log?("麦克风预热引擎到期丢弃（未激活会话，不动音频会话）")
             }
             parkedExpiry = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: work)
-            log?("麦克风采集已预热待命（组合「\(combo.label)」，引擎运行中=\(engine.isRunning)），首条语音立即喂真实包")
+            log?("麦克风采集已预热待命（组合「\(combo.label)」，仅建引擎未激活会话），SETUP 时激活并启动")
         } catch {
             log?("麦克风预热失败（不影响连接）：\(error.localizedDescription)")
         }
@@ -1610,11 +1646,9 @@ final class MicAutoTester {
                                                         defaultToSpeaker: false,
                                                         builtInInput: combo.builtInInput, log: onLog)
             let route = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
-            let ports = session.currentRoute.inputs.map(\.portType)
-            if ports.contains(.carAudio), !ports.contains(.builtInMic),
-               !NativeMicrophone.waitForBuiltInRoute(label: combo.label, log: onLog) {
+            if NativeMicrophone.routeIsSelfLoopInvalid(label: combo.label, log: onLog) {
                 results.append(Result(combo: combo, passed: false, packets: 0, peak: 0,
-                                      route: route, reason: "输入路由 CarAudio 自环判无效"))
+                                      route: route, reason: "输入路由 CarAudio 自环且无内置麦克风可用判无效"))
                 index += 1
                 next(gen: gen)
                 return
