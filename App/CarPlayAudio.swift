@@ -1153,16 +1153,18 @@ final class NativeMicrophone {
             // route is still CarAudio-only, discard it and fall
             // through to a fresh engine built after the switch.
             let routePorts = AVAudioSession.sharedInstance().currentRoute.inputs.map(\.portType)
-            if combo.builtInInput, routePorts.contains(.carAudio), !routePorts.contains(.builtInMic) {
+            let discardForRoute = combo.builtInInput && routePorts.contains(.carAudio) && !routePorts.contains(.builtInMic)
+            #else
+            let discardForRoute = false
+            #endif
+            if discardForRoute {
                 onLog?("麦克风停放引擎路由仍为 CarAudio（组合「\(label)」），丢弃停放引擎、路由切换后重建采集引擎")
                 Self.discardParked()
             } else {
-            #endif
             if !parked.isRunning {
                 parked.prepare()
                 try parked.start()
             }
-            #endif
             Self.parkedExpiry?.cancel(); Self.parkedExpiry = nil
             Self.parkedEngine = nil; Self.parkedComboID = -1
             engine = parked
@@ -1173,9 +1175,7 @@ final class NativeMicrophone {
             markStep("复用已运行采集（\(label)）")
             onLog?("麦克风复用跨 SETUP 保持的采集引擎（组合「\(label)」，引擎运行中=\(engine.isRunning)），真实包立即喂回")
             return
-            #if os(iOS)
             }
-            #endif
         }
         Self.discardParked()
         teardownEngine()
