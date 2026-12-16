@@ -48,6 +48,8 @@ final class CarPlayMediaSession {
     var onVideo: ((Data, VideoCodec) -> Void)?
     /// 1.8.9: decoded PCM tap (s16le 48k stereo, prompt flag).
     var onAudioPCM: ((Data, Bool) -> Void)?
+    /// 1.9.0: phone-microphone capture state for UI.
+    var onMicrophoneState: ((Bool, String) -> Void)?
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
     /// Consumers opt in; existing output transports keep their current stop policies.
     var onVideoSourceState: ((UUID, Bool) -> Void)?
@@ -75,13 +77,28 @@ final class CarPlayMediaSession {
                     let audioType = (stream["audioType"] as? String ?? "").lowercased()
                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
-                    let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
+                    // 1.9.0: phone microphone switch (default on).
+                    let phoneMicEnabled = UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true
+                    let microphonePort = requestsMicrophone && phoneMicEnabled ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
+                    if requestsMicrophone {
+                        onLog?(CWL("iPhone 请求麦克风上行：{1} {2} {3} Hz，手机麦克风{4}",
+                                   [audioType, String(describing: format.name), String(describing: format.sampleRate),
+                                    phoneMicEnabled ? CWL("已开启，启动采集") : CWL("开关已关，不采集")]))
+                        if phoneMicEnabled && (format.isAAC || format.channels != 1) {
+                            onLog?(CWL("麦克风上行格式不支持（{1}/{2} 声道），不采集", [String(describing: format.name), String(describing: format.channels)]))
+                        }
+                    }
                     audio.removeValue(forKey: type.intValue)?.stop()
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
                         audioType: audioType)
                     output.onLog = { [weak self] in self?.onLog?($0) }
                     output.onPCM = { [weak self] pcm, prompt in self?.onAudioPCM?(pcm, prompt) }
+                    output.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
+                    // Capture starts at SETUP, not on first downlink
+                    // packet: Siri/call uplink is requested before
+                    // (or without) downlink audio.
+                    output.beginMicrophone()
                     audio[type.intValue] = output
                     hadAudio = true
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,

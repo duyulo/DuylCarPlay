@@ -85,6 +85,23 @@ final class CarPlayAudio {
     /// s16le 48 kHz stereo chunks (~20 ms) and whether this stream is
     /// prompt/alert (CarLife TTS ch4) vs music (ch3).
     var onPCM: ((Data, Bool) -> Void)?
+    /// 1.9.0: phone-microphone state for UI (capturing, detail).
+    var onMicrophoneState: ((Bool, String) -> Void)?
+    private var microphoneStarted = false
+    /// Start phone-mic capture as soon as the iPhone requests the
+    /// voice uplink (SETUP), independent of downlink playback.
+    /// Previously capture only started inside the local-playback
+    /// branch, which wired audio (1.8.9) returns before reaching,
+    /// so the microphone never started in wired/auto mode.
+    func beginMicrophone() {
+        guard let microphone, !microphoneStarted else { return }
+        microphoneStarted = true
+        microphone.onLog = onLog
+        microphone.onState = { [weak self] capturing, detail in
+            self?.onMicrophoneState?(capturing, detail)
+        }
+        DispatchQueue.main.async { microphone.start() }
+    }
     let audioType: String
     private var pcmAccumulator = Data()
     private var wiredLogged = false
@@ -141,7 +158,7 @@ final class CarPlayAudio {
                 // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，PCM 转发车机）；自动+CarLife 输出同样走有线
                 let audioRoute = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || audioRoute == 2
-                var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
+                var options: AVAudioSession.CategoryOptions = (Self.hasSpeakerOverride || audioRoute == 2) ? [.defaultToSpeaker] : []
                 if audioRoute != 2 { options.insert(.allowBluetoothA2DP) }
                 if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
                 let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
@@ -192,10 +209,7 @@ final class CarPlayAudio {
                     throw error
                 }
                 playing = true; Self.playingStreams += 1
-                if let microphone {
-                    microphone.onLog = onLog
-                    DispatchQueue.main.async { microphone.start() }
-                }
+                beginMicrophone()
                 firstTimestamp = packet.timestamp
                 onLog?(CWL("原生 {1} 播放已开始：{2} Hz，{3} 声道", [String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
                 #if os(iOS)
@@ -398,7 +412,10 @@ private final class NativeMicrophone {
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
+    private var sentPackets = 0
+    private var capturing = false
     var onLog: ((String) -> Void)?
+    var onState: ((Bool, String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
@@ -410,8 +427,11 @@ private final class NativeMicrophone {
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
-                if granted { self.beginCapture() }
-                else { self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用")) }
+                if granted { self.onLog?(CWL("手机麦克风权限已授权")); self.beginCapture() }
+                else {
+                    self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用（系统设置→DuylCarPlay→麦克风可重新开启）"))
+                    self.onState?(false, CWL("权限被拒绝"))
+                }
             }
         }
         #else
@@ -420,6 +440,24 @@ private final class NativeMicrophone {
     }
     private func beginCapture() {
         do {
+            #if os(iOS)
+            // Capture must configure the session itself: wired audio
+            // never activates local playback, so nothing else sets
+            // playAndRecord. Voice processing gives echo cancellation
+            // against the head-unit speakers; fall back to plain
+            // capture if the route refuses it.
+            let session = AVAudioSession.sharedInstance()
+            let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
+            var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+            if route == 2 { options.insert(.defaultToSpeaker) }
+            if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+            try session.setActive(true)
+            if #available(iOS 13.0, *) {
+                do { try engine.inputNode.setVoiceProcessingEnabled(true) }
+                catch { onLog?(CWL("麦克风回声消除不可用，普通采集：{1}", [String(describing: error.localizedDescription)])) }
+            }
+            #endif
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
             let input = engine.inputNode.outputFormat(forBus: 0)
             guard input.sampleRate > 0, input.channelCount > 0,
@@ -447,8 +485,14 @@ private final class NativeMicrophone {
             }
             installedTap = true
             try engine.start()
-            onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
-        } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
+            onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
+            capturing = true
+            onState?(true, CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)]))
+        } catch {
+            onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)]))
+            onState?(false, CWL("启动失败"))
+            stop()
+        }
     }
     private func send(_ input: AVAudioPCMBuffer) {
         guard let converter else { return }
@@ -477,6 +521,10 @@ private final class NativeMicrophone {
                     payload = encoded
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
+                sentPackets += 1
+                if sentPackets == 1 || sentPackets % 250 == 0 {
+                    onLog?(CWL("手机麦克风已喂回 {1} 包（{2} Hz {3}）", [String(describing: sentPackets), String(describing: rate), String(describing: format.name)]))
+                }
                 connection.send(content: wire, completion: .contentProcessed { [weak self] error in
                     if error != nil { self?.stop() }
                 })
@@ -490,6 +538,11 @@ private final class NativeMicrophone {
         guard active else { return }; active = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
+        if capturing {
+            capturing = false
+            onLog?(CWL("手机麦克风已停止，本轮喂回 {1} 包", [String(describing: sentPackets)]))
+            onState?(false, CWL("已停止"))
+        }
     }
 }
 

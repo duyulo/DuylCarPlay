@@ -43,6 +43,8 @@ final class NativeReceiver {
     var onCarLifeConnected: (() -> Void)?
     /// Main thread: wired USB link state (EASession open / closed).
     var onCarLifeUSBState: ((Bool, String?) -> Void)?
+    /// 1.9.0: phone-microphone capture state for UI.
+    var onMicrophoneState: ((Bool, String) -> Void)?
     /// Main thread: 98305/98313 handshake signals for auto session layer.
     var onCarLifeHandshakeEvent: ((Int) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
@@ -368,6 +370,7 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
+                media.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                 // 1.8.9: wired CarLife audio PCM forward.
                 // Only claim the PCM tap when a CarLife output exists;
                 // otherwise CarPlayAudio keeps local playback (iPad mode).

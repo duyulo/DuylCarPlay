@@ -24,6 +24,10 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.9.0（build 73）· 2026-12-16
+
+- 手机麦克风上行（用户问：没有麦克风语音发不出去，能用手机麦克风吗）：机制核实——CarPlay 会话麦克风输入靠 /info 声明 audioInputFormats（telephony/speechRecognition/default 已声明），iPhone 在 Siri/通话/语音输入时以 type 100 流 SETUP 请求上行（input/dataPort），应用把 PCM/Opus 经 MicrophonePacketizer 加密 RTP 喂回；基座 NativeMicrophone 采集/转换/Opus 编码/权限全套本就存在。断点两处：①采集只在本地播放分支启动，1.8.9 有线音频提前 return，自动/有线模式下麦克风永不启动；②蓝牙/扬声器路由不声明音频资源，iPhone 根本不请求上行。修复：SETUP 请求到达即启动采集（不等下行包），采集自配 AVAudioSession（playAndRecord+voiceChat+回声消除，失败降级普通采集）；新增「手机麦克风」开关（默认开，设置→声音，含实时状态行），开关开时所有声音出口都声明音频资源（下行仍按所选出口：有线转发/蓝牙扬声器本地播放），关时不采集且蓝牙/扬声器恢复旧行为；defaultToSpeaker 不再因有麦克风误加（防蓝牙路由被抢到扬声器）。日志：上行请求（类型/格式/采样率/开关）、权限、采集启动、喂回包计数（首包+每 250 包）、停止总包数。车机麦克风（CarLife ch5 VR/0x24）仍未接入、仅记录。后台模式 audio 已有，锁屏/后台采集靠系统音频会话维持，实车验证。
+
 ## 1.8.9（build 72）· 2026-12-16
 
 - 有线 CarLife 音频出声（用户实车：没声音必须选蓝牙；OpenXPlay/Crelay 同样无有线声，参考百度官方）：断点确证为三段全缺——CarLife 模式下 soundOutput 恒 .phone 使 audioEnabled=false，CarPlay 会话不声明音频资源、features 剥音频位，iPhone 自行走蓝牙；iOS 侧 PCM 无转发；CarLife 侧无音频帧。修复：声音出口 MyLife（有线）或自动+CarLife 输出时声明音频资源，CarPlay RTP 解码 PCM 转 s16le 48k 立体声（20ms 分块、线性重采样、单声道复制）转发车机，本机不播放；明确选车机蓝牙/iPhone 扬声器不被覆盖。百度规格：音乐 ch3 MEDIA_INIT 0x30001{48000,2,16}+MEDIA_DATA 0x30006，提示音 ch4 NAV_TTS_INIT 0x40001+NAV_TTS_DATA 0x40003+静默 0.8 秒 NAV_TTS_END 0x40002；AAC_SUPPORT=0 表示走 PCM；积压 >256KB 丢帧防陈旧音频；EA 通道表加 ch4。麦克风上行（ch5 VR/0x24）仅记录未实现，Siri/通话下行暂随音乐通道。音频资源恢复后媒体硬键是否被 iOS 接受，靠日志判别。

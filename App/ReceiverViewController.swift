@@ -64,13 +64,27 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
         return route == 3 || route == 0
     }
+    /// 1.9.0: phone microphone switch (default on). Siri/call/voice
+    /// input uses the iPhone microphone fed back into the CarPlay
+    /// session; the head-unit microphone (CarLife ch5) is not used.
+    private var phoneMicrophoneEnabled: Bool {
+        UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true
+    }
+    /// Live phone-microphone state shown on the sound settings page.
+    private var microphoneStatusText = CWL("未启动（Siri/通话/语音输入时自动采集）")
     private var soundOutput: SoundOutput {
         // CarLife output: wired audio claims the CarPlay audio
         // resource (audioEnabled) so PCM reaches the app and is
-        // forwarded to the head unit; Bluetooth route leaves audio
-        // on the phone (audioEnabled off, iPhone routes it itself).
+        // forwarded to the head unit. 1.9.0: the phone microphone
+        // also needs the resource declared (audioInputFormats),
+        // otherwise the iPhone never requests the voice uplink;
+        // with the switch on the resource is claimed on every
+        // route and downlink still follows the chosen route
+        // (wired forward, or local playback to Bluetooth/speaker).
+        // Switch off + Bluetooth/speaker route keeps the old
+        // behaviour: audio stays on the phone, routed by iOS.
         if outputMode == .carLife || outputMode == .carLifeWired {
-            return wiredAudioActive ? .carWithin : .phone
+            return (wiredAudioActive || phoneMicrophoneEnabled) ? .carWithin : .phone
         }
         if selectedSoundOutput == .carWithin && !receivesAudioFromAnotherDevice { return .phone }
         return selectedSoundOutput
@@ -993,6 +1007,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onCarLifeUSBState = { [weak self] connected, name in
             guard let self else { return }
             self.noteUSBState(connected: connected, name: name)
+        }
+        // 1.9.0: phone-microphone state for the sound settings page.
+        receiver.onMicrophoneState = { [weak self] capturing, detail in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.microphoneStatusText = capturing
+                    ? CWL("采集中（{1}）", [detail]) : CWL("未采集（{1}）", [detail])
+                (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+            }
         }
         pictureInPicture.onLog = { [weak self] in self?.log($0) }
         pictureInPicture.onFailure = { [weak self] in
@@ -2663,6 +2686,13 @@ extension ReceiverViewController {
                     .control(CWL("声音出口"), icon: ("speaker.wave.2.fill", .systemOrange), audioRouteControl),
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
+                ]),
+                SettingsSection(CWL("手机麦克风"), footer: CWL("开启后 Siri、通话和语音输入（如微信语音）使用 iPhone 麦克风，语音喂回 CarPlay 会话；车机麦克风未接入。首次使用弹系统授权。改开关后下次连接生效。"), [
+                    .control(CWL("手机麦克风"), icon: ("mic.fill", .systemRed),
+                             savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
+                                 self?.log(on ? CWL("手机麦克风已开启（下次连接生效）") : CWL("手机麦克风已关闭（下次连接生效）"))
+                             }),
+                    .info(CWL("麦克风状态"), microphoneStatusText)
                 ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
                     .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),
