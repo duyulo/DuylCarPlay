@@ -1176,6 +1176,7 @@ final class NativeMicrophone {
             onLog?("麦克风复用跨 SETUP 保持的采集引擎（组合「\(label)」，引擎运行中=\(engine.isRunning)），真实包立即喂回")
             return
             }
+            #endif
         }
         Self.discardParked()
         teardownEngine()
