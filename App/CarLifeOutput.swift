@@ -783,9 +783,15 @@ final class CarLifeSession {
             if !statisticChainSent {
                 statisticChainSent = true
                 send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-                send(1, 65617)
+                // 1.8.7: send the real feature flags (same list as the
+                // 98380 auth path) instead of an empty 65617, so the
+                // head unit sees declared capabilities on legacy too.
+                let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
+                var fw = CarLifeProtoWriter().number(1, Int64(flags.count))
+                for (key, value) in flags { fw = fw.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
+                send(1, 65617, fw.data)
                 send(1, 65585)
-                log?(CWL("统计链默认：65611+65617空载荷+65585空载荷（本轮一次）"))
+                log?(CWL("统计链默认：65611+65617特性标志+65585空载荷（本轮一次）"))
             } else {
                 log?(CWL("统计链本轮已发，忽略重复 {1} 不放大", [String(message.id)]))
             }
@@ -873,12 +879,22 @@ final class CarLifeSession {
             do { try touch(message.payload, raw: message.id == 425998) }
             catch { log?(CWL("忽略无效触控数据")) }
         case 425992:
-            guard authenticated, let code = try? proto().number(1) else { break }
-            let control = Self.control(forKey: code)
-            if UserDefaults.standard.bool(forKey: "duylKeyDetect") {
-                log?(CWL("方向盘按键检测：键码 {1}（{2}）", [String(describing: code), Self.keyName(forKey: code)]))
+            // 百度 CarlifeCarHardKeyCode (0x68008, ch6): required int32
+            // keycode = 1, Android keycode semantics. Always log arrival
+            // (1.8.7): real-car logs must show whether the head unit
+            // sends hard keys at all, which code, and what it mapped to.
+            guard let code = try? proto().number(1) else {
+                log?(CWL("车机硬键 425992 载荷解析失败 len={1} 前32字节={2}",
+                         [String(message.payload.count),
+                          message.payload.prefix(32).map { String(format: "%02x", $0) }.joined()]))
+                break
             }
-            if let control { onControl?(control) }
+            let control = Self.control(forKey: code)
+            log?(CWL("车机硬键：键码 {1}（{2}）→ {3} authenticated={4}",
+                     [String(describing: code), Self.keyName(forKey: code),
+                      control?.title ?? CWL("未映射（仅记录）"),
+                      String(describing: authenticated)]))
+            if authenticated, let control { onControl?(control) }
         default:
             // Wired EA head units also speak small-id commands (capability/module/
             // audio/heartbeat space) we do not implement yet; log payload hex so a
@@ -964,10 +980,17 @@ final class CarLifeSession {
         // 1.6.4 A: OpenXPlay 8 modules [1,2,3,4,5,6,8,9], dynamic status
         // (module 1 = direction, 2/3 = booleans; exact values unconfirmed,
         // 1 = active assumed). Ours: 7 modules all-zero, no module 5.
-        let modules: [Int64] = oxPayload ? [1, 2, 3, 4, 5, 6, 8, 9] : [1, 2, 3, 4, 6, 8, 9]
+        // 1.8.7: report the full 8-module set on every layer with
+        // navigation (2) and music (3) RUNNING. Baidu module states:
+        // 1 phone, 2 navi, 3 music, 4 VR, 5 connect, 6 mic, 8 cruise,
+        // 9 cruise-follow; status 1 = running for navi/music. The
+        // Baidu layer previously sent 7 modules all-zero (music IDLE),
+        // which can make the head unit keep hard keys to itself.
+        _ = oxPayload
+        let modules: [Int64] = [1, 2, 3, 4, 5, 6, 8, 9]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = oxPayload && module <= 3 ? 1 : 0
+            let status: Int64 = (module == 2 || module == 3) ? 1 : 0
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
@@ -1194,7 +1217,11 @@ final class CarLifeSession {
         case 23, 66: return CWL("选择/确认")
         case 24: return CWL("音量+")
         case 25: return CWL("音量-")
-        case 79, 85, 126, 127: return CWL("播放/暂停")
+        case 79, 85: return CWL("播放/暂停")
+        case 126: return CWL("播放")
+        case 127: return CWL("暂停")
+        case 15, 16: return code == 15 ? CWL("上一曲") : CWL("下一曲")
+        case 33: return CWL("语音/Siri")
         case 86: return CWL("停止")
         case 87: return CWL("下一曲")
         case 88: return CWL("上一曲")
@@ -1213,9 +1240,12 @@ final class CarLifeSession {
         case 20, 22: .knobNext
         case 23, 66: .select
         case 79, 85: .playPause
-        case 87: .next
-        case 88: .previous
-        case 219, 231: .siri
+        case 126: .play
+        case 127: .pause
+        case 87, 16: .next
+        case 88, 15: .previous
+        case 219, 231, 33: .siri
+        case 5, 6: .hookSwitch
         default: nil
         }
     }

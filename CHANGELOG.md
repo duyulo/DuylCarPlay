@@ -24,6 +24,10 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.8.7（build 70）· 2026-12-16
+
+- 车机硬键/方向盘键修复（参考百度官方 CarLife：425992=CarlifeCarHardKeyCode，ch6，proto field1 keycode，Android 键码语义；OpenXPlay/Crelay 按键同样不能用，不作参考）：补全键码映射 15/16 上下曲、33 语音、126/127 分离播放/暂停、5/6 接听挂断；MODULE_STATUS 全层报 8 模块且导航(2)/音乐(3) 运行中（此前百度层 7 模块全零=音乐空闲，车机可能因此不转发硬键）；统计链 65617 改发真实特性标志（此前空载荷）；硬键到达全量日志（键码→映射→authenticated），实车日志可判别车机是否发键。音量键 24/25 无 CarPlay 对应注入，仅记录。
+
 ## 1.8.6（build 69）· 2026-12-16
 
 - USB 物理断开自动停：以 connectedAccessories 里 CarLife 配件消失为准判别物理拔线，运行中自动完整停止（与手动点停止等价），大按钮变回启动；流关闭（看门狗重开/创建重试/自动会话层切换间隙）配件仍在，不误停。Wi-Fi 读不到/不一致不触发自动停。重新插线只刷新 USB 状态行，不自动启动。「USB 已断开」状态横幅改橙色警示，连接成功保持绿色。
