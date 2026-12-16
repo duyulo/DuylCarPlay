@@ -579,6 +579,7 @@ final class NativeMicrophone {
     /// Trigger variants confirmed no-ch5 this app session:
     /// never wait on them again (800 ms probe only once).
     private static var confirmedNoCh5Variants: Set<Int> = []
+    private static var carMicSilentHintLogged = false
     /// 1.10.2: set by NativeReceiver; sends MODULE_STATUS
     /// VR-running trigger so the head unit streams ch5 mic PCM.
     static var carMicTrigger: ((Int, Bool) -> Void)?
@@ -687,7 +688,7 @@ final class NativeMicrophone {
                 else {
                     self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用（系统设置→DuylCarPlay→麦克风可重新开启）"))
                     DispatchQueue.main.async { self.onState?(false, CWL("权限被拒绝")) }
-                    self.deferCombo(reason: "权限被拒绝")
+                    self.failComboInRound(reason: "权限被拒绝")
                 }
             }
         }
@@ -747,7 +748,7 @@ final class NativeMicrophone {
             do { opusEncoder = try NativeOpusEncoder(rate: rate) } catch {
                 recordFailure()
                 onLog?("无法启动麦克风：Opus 编码器构造失败（\(rate) Hz，帧长 \(rate / 50)）：\(error.localizedDescription)")
-                deferCombo(reason: "Opus 编码器构造失败")
+                failComboInRound(reason: "Opus 编码器构造失败")
                 return
             }
         }
@@ -771,7 +772,7 @@ final class NativeMicrophone {
             recordFailure()
             onLog?("麦克风组合「\(combo.label)」启动失败：\(error.localizedDescription)")
             teardownEngine()
-            deferCombo(reason: "采集启动失败")
+            failComboInRound(reason: "采集启动失败")
         }
     }
     /// Watchdog: hit = >=25 real packets (0.5 s) in this combo;
@@ -804,11 +805,11 @@ final class NativeMicrophone {
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
             let carProbe = Self.confirmedNoCh5Variants.contains(self.carTriggerVariant) ? 0.0 : 0.8
-            let limit = self.combo.isCar && real == 0 ? carProbe : 3.0
+            let limit = self.combo.isCar && real == 0 ? carProbe : (real >= 25 && peak < Self.hitPeakThreshold ? 1.2 : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
                     ? "800ms 无 ch5 数据（车机未送/未触发 VR，触发保持后台监听）"
-                    : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "3 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)）")
+                    : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "1.2 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
                 self.advanceCombo(reason: reason)
             }
         }
@@ -825,7 +826,14 @@ final class NativeMicrophone {
             // no-ch5 this session, never waited on again.
             Self.confirmedNoCh5Variants.insert(carTriggerVariant)
             advanceCarTriggerVariant()
-            onLog?("车机麦触发变体\(carTriggerVariant) 本会话确认无 ch5，后续不再等待；触发保持后台监听")
+            onLog?("车机麦触发变体\(carTriggerVariant) 本会话确认无 ch5，后续不再等待，下次车机尝试试变体\(nextCarTriggerVariant())「\(MicSettings.carTriggerLabels[nextCarTriggerVariant()])」；触发保持后台监听")
+            // 1.10.6 OpenXPlay silent-mic hint: car mic silent
+            // can mean the iPhone is still on the car's
+            // Bluetooth; surface it once per session.
+            if !Self.carMicSilentHintLogged {
+                Self.carMicSilentHintLogged = true
+                onLog?("车机麦克风无声提示（OpenXPlay 同款判别）：若连发语音仍无 ch5 数据，断开 iPhone 与车机蓝牙后重试")
+            }
         } else if carTriggerActive {
             Self.carMicTrigger?(carTriggerVariant, false)
             carTriggerActive = false
@@ -847,6 +855,20 @@ final class NativeMicrophone {
         state = .starting
         generation += 1
         startCombo(gen: generation)
+    }
+    /// 1.10.5: start failure rotates inside the same SETUP
+    /// (silence keepalive covers the gap) instead of wasting
+    /// the whole voice message on one combo (16:20 log:
+    /// cannotInterruptOthers on default+built-in, next combo
+    /// only on the next SETUP). Each combo is tried at most
+    /// once per SETUP because comboIndex only moves forward.
+    private func failComboInRound(reason: String) {
+        if rotating, comboIndex + 1 < combos.count {
+            onLog?("麦克风组合「\(combo.label)」启动失败（\(reason)），本条语音内立即切下一组合")
+            advanceCombo(reason: reason)
+        } else {
+            deferCombo(reason: reason)
+        }
     }
     /// 1.10.1: start failure (cannotInterruptOthers etc.) must
     /// not chain-burn every combo inside one SETUP: advance the
@@ -983,14 +1005,30 @@ final class NativeMicrophone {
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
         if mixWithOthers { options.insert(.mixWithOthers) }
         if defaultToSpeaker { options.insert(.defaultToSpeaker) }
-        func preferBuiltIn() {
-            guard builtInInput,
-                  let builtIn = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic })
-            else { return }
-            try? session.setPreferredInput(builtIn)
+        func preferBuiltIn(_ phase: String) {
+            guard builtInInput else { return }
+            guard let builtIn = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic }) else {
+                log?("麦克风选内置输入（\(label)，\(phase)）：可用输入无内置麦克风")
+                return
+            }
+            do {
+                try session.setPreferredInput(builtIn)
+                // 1.10.5: input alone was ignored while WeChat held
+                // the session (route stayed CarAudio, tap peak 3);
+                // also pin the built-in data source (bottom mic).
+                let sources = builtIn.dataSources ?? []
+                if let source = sources.first(where: { $0.orientation == .bottom }) ?? sources.first {
+                    try session.setPreferredDataSource(source)
+                    log?("麦克风选内置输入（\(label)，\(phase)）：setPreferredInput+数据源「\(source.dataSourceName)」成功，路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
+                } else {
+                    log?("麦克风选内置输入（\(label)，\(phase)）：setPreferredInput 成功，无数据源可选，路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
+                }
+            } catch {
+                log?("麦克风选内置输入失败（\(label)，\(phase)）：\(error.localizedDescription)")
+            }
         }
         func attempt(_ name: String, _ body: () throws -> Void) -> Error? {
-            do { try body(); log?("麦克风会话激活成功（\(label)：\(name)）"); return nil }
+            do { try body(); preferBuiltIn("激活后复选"); log?("麦克风会话激活成功（\(label)：\(name)）"); return nil }
             catch {
                 log?("麦克风会话激活失败（\(label)：\(name)）：\(error.localizedDescription)\(isCannotInterruptOthers(error) ? "（cannotInterruptOthers，其他应用录音占用）" : "")")
                 return error
@@ -999,14 +1037,15 @@ final class NativeMicrophone {
         // Already playAndRecord (e.g. WeChat holds it): do not
         // change category/mode at all, just activate alongside.
         if session.category == .playAndRecord {
-            preferBuiltIn()
+            preferBuiltIn("激活前")
             if attempt("保持现类别仅激活", { try session.setActive(true) }) == nil { return }
         }
         var lastError: Error?
         lastError = attempt("目标类别 playAndRecord/\(voiceChat ? "voiceChat" : "default")") {
             try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default, options: options)
-            preferBuiltIn()
+            preferBuiltIn("激活前")
             try session.setActive(true)
+            preferBuiltIn("激活后")
         }
         if lastError == nil { return }
         if let first = lastError, !isCannotInterruptOthers(first) { throw first }
@@ -1017,8 +1056,9 @@ final class NativeMicrophone {
         lastError = attempt("降级加 duckOthers") {
             try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default,
                                     options: options.union(.duckOthers))
-            preferBuiltIn()
+            preferBuiltIn("激活前")
             try session.setActive(true)
+            preferBuiltIn("激活后")
         }
         if lastError == nil { return }
         for retry in 1...3 {
@@ -1106,6 +1146,18 @@ final class NativeMicrophone {
                 Self.discardParked()
                 throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环且无内置麦克风可用，组合「\(label)」判无效"))
             }
+            #if os(iOS)
+            // 1.10.5: a parked/prewarmed engine built under the
+            // CarAudio route captures self-loop silence (peak 3,
+            // 16:22 log) even after preferring built-in; if the
+            // route is still CarAudio-only, discard it and fall
+            // through to a fresh engine built after the switch.
+            let routePorts = AVAudioSession.sharedInstance().currentRoute.inputs.map(\.portType)
+            if combo.builtInInput, routePorts.contains(.carAudio), !routePorts.contains(.builtInMic) {
+                onLog?("麦克风停放引擎路由仍为 CarAudio（组合「\(label)」），丢弃停放引擎、路由切换后重建采集引擎")
+                Self.discardParked()
+            } else {
+            #endif
             if !parked.isRunning {
                 parked.prepare()
                 try parked.start()
@@ -1121,6 +1173,9 @@ final class NativeMicrophone {
             markStep("复用已运行采集（\(label)）")
             onLog?("麦克风复用跨 SETUP 保持的采集引擎（组合「\(label)」，引擎运行中=\(engine.isRunning)），真实包立即喂回")
             return
+            #if os(iOS)
+            }
+            #endif
         }
         Self.discardParked()
         teardownEngine()
@@ -1171,7 +1226,14 @@ final class NativeMicrophone {
         markStep("实例化输入节点（\(label)）")
         let inputNode = engine.inputNode
         _ = engine.mainMixerNode
-        let input = inputNode.outputFormat(forBus: 0)
+        var input = inputNode.outputFormat(forBus: 0)
+        // 1.10.5: voice processing settles asynchronously; the
+        // format read right after enabling it was 0Hz (16:21
+        // log) and killed the combo. Wait up to 500 ms.
+        for _ in 1...5 where input.sampleRate <= 0 || input.channelCount == 0 {
+            Thread.sleep(forTimeInterval: 0.1)
+            input = inputNode.outputFormat(forBus: 0)
+        }
         if Self.cycleLogDue() {
             onLog?("麦克风输入格式（档位 \(label)）：\(Self.describe(input))")
         }
@@ -1607,11 +1669,18 @@ final class MicAutoTester {
                 next(gen: gen)
                 return
             }
-            let variant = self.settings.carTrigger
+            // 1.10.5: rotate trigger variants across tests via
+            // the shared cursor (was fixed setting, variant0
+            // retested forever, 16:21-16:22 log x3).
+            let d = UserDefaults.standard
+            let variant = min(4, max(0, d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? self.settings.carTrigger))
             Self.carMicTrigger?(variant, true)
-            self.onLog?("麦克风自动测试车机麦：已发 MODULE_STATUS 触发变体\(variant)「\(MicSettings.carTriggerLabels[min(4, max(0, variant))])」")
+            self.onLog?("麦克风自动测试车机麦：已发 MODULE_STATUS 触发变体\(variant)「\(MicSettings.carTriggerLabels[variant])」，下次试变体\((variant + 1) % 5)")
             queue.asyncAfter(deadline: .now() + 3) {
                 Self.carMicTrigger?(variant, false)
+                if self.peak < 256 {
+                    d.set((variant + 1) % 5, forKey: "duylMicCarTriggerCursor")
+                }
                 self.finishCombo(gen: gen, route: "CarLife ch5")
             }
             return
@@ -1660,7 +1729,11 @@ final class MicAutoTester {
             }
             let input = engine.inputNode
             _ = engine.mainMixerNode
-            let format = input.outputFormat(forBus: 0)
+            var format = input.outputFormat(forBus: 0)
+            for _ in 1...5 where format.sampleRate <= 0 || format.channelCount == 0 {
+                Thread.sleep(forTimeInterval: 0.1)
+                format = input.outputFormat(forBus: 0)
+            }
             guard format.sampleRate > 0, format.channelCount > 0 else {
                 throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(NativeMicrophone.describeForTest(format))"))
             }
