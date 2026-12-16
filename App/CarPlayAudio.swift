@@ -1018,7 +1018,7 @@ final class NativeMicrophone {
                 // also pin the built-in data source (bottom mic).
                 let sources = builtIn.dataSources ?? []
                 if let source = sources.first(where: { $0.orientation == .bottom }) ?? sources.first {
-                    try session.setPreferredDataSource(source)
+                    try builtIn.setPreferredDataSource(source)
                     log?("麦克风选内置输入（\(label)，\(phase)）：setPreferredInput+数据源「\(source.dataSourceName)」成功，路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
                 } else {
                     log?("麦克风选内置输入（\(label)，\(phase)）：setPreferredInput 成功，无数据源可选，路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
@@ -1066,7 +1066,7 @@ final class NativeMicrophone {
             lastError = attempt("延迟 300ms 重试 \(retry)/3") {
                 try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default,
                                         options: options.union(.duckOthers))
-                preferBuiltIn()
+                preferBuiltIn("重试")
                 try session.setActive(true)
             }
             if lastError == nil { return }
