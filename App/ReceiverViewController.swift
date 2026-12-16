@@ -236,7 +236,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var usbAccessoryName: String?
     private var lastWiFiCheckResult: WiFiPresetCheck.Result?
     // 1.8.3 自动会话层：stored 3=自动。连不上自动切下一层
-    // （百度→OpenXPlay→Crelay，上次成功层优先），全程 App 内停启；
+    // （OpenXPlay→百度→Crelay，上次成功层优先），全程 App 内停启；
     // 独立标志 allowAutoLayerRestart 做 App 内停启，手动选具体层
     // 时绝不自动切换。失败判定：已收到车机 98305 后 12 秒未收到
     // 98313 且未发出首帧，或 98305 重复达 4 次仍未推进；未收到
@@ -291,7 +291,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         autoLayerRestartScheduled = false
     }
     /// Called at every receiver start. Fresh start builds the try order
-    /// (last-good layer first, then 百度→OpenXPlay→Crelay without
+    /// (last-good layer first, then OpenXPlay→百度→Crelay without
     /// repeats); an auto-switch restart keeps order/index. Manual layer
     /// Manual concrete layer: auto layer stays out entirely.
     private func beginAutoLayerAttemptIfNeeded() {
@@ -305,7 +305,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if autoLayerSwitchRestartPending, !autoLayerOrder.isEmpty {
             autoLayerSwitchRestartPending = false
         } else {
-            var order = [0, 1, 2]
+            var order = [1, 0, 2]  // 1.10.15: OpenXPlay 优先（百度层握手失败实测）
             if let lastGood = d.object(forKey: "duylSessionLayerLastGood") as? Int,
                (0...2).contains(lastGood) {
                 order = [lastGood] + order.filter { $0 != lastGood }
@@ -694,7 +694,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 旧版残留诊断值，避免旧实验值影响默认连接；之后用户在
         // 设置里改的值不再被覆盖。
         UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
-                                                  "duylSessionLayer": 3])
+                                                  "duylSessionLayer": 3, "duylCarMicScheme": 1])
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV180DefaultsReset")
@@ -738,6 +738,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             for key in d.dictionaryRepresentation().keys where key.hasPrefix("duylDash") {
                 d.removeObject(forKey: key)
             }
+        }
+        // 1.10.15 实测默认：百度会话层握手失败、OpenXPlay 层连通，
+        // B 谷歌 VR窗口车机麦命中（峰值3048）。一次性切到自动会话层
+        // （OpenXPlay 优先）+ B 方案，之后用户手动选择持久保存。
+        if !UserDefaults.standard.bool(forKey: "duylV11015Defaults") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV11015Defaults")
+            d.set(3, forKey: "duylSessionLayer")
+            d.set(1, forKey: "duylSessionLayerLastGood")
+            d.set(1, forKey: "duylCarMicScheme")
+            applyConcreteSessionLayerFactors(1)
         }
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
@@ -3249,7 +3260,7 @@ extension ReceiverViewController {
     private func carLifeOutputSections() -> [SettingsSection] {
         if outputMode == .carLifeWired {
             return [
-                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连行车记录仪 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。默认自动会话层：连不了自动切下一层（百度→OpenXPlay→Crelay，上次成功层优先），可直接连接。"), [
+                SettingsSection(CWL("CarLife 有线（USB）"), footer: CWL("思域默认：手机连行车记录仪 Wi-Fi 开 CarPlay 会话，数据走 USB 直连车机左前口，车机打开百度 CarLife。声音走 iPhone 与车机的蓝牙。车机协议自动=跟随车机声明；连不上时试 MyLife 4.x。默认自动会话层：连不了自动切下一层（OpenXPlay→百度→Crelay，上次成功层优先），可直接连接。"), [
                     .control(CWL("车机协议"), icon: ("car.rear.fill", .systemGreen), carLifeProtocolControl),
                     .field(CWL("自定义 MyLife 版本"), carLifeCustomVersionField, placeholder: "4.0.0"),
                     .control(CWL("会话层（自动=连不了自动切换，重启生效）"), icon: ("person.3.fill", .systemTeal), sessionLayerControl),

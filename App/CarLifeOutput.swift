@@ -701,7 +701,7 @@ final class CarLifeSession {
     private var carMicOpen = false
     // 1.10.14: scheme snapshot at session creation (immutable
     // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
-    private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 1 ? 1 : 0
+    private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 0 ? 0 : 1  // 1.10.15 默认 B（实测命中）
     private var carMicFramesSeen = 0
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
