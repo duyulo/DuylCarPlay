@@ -1180,7 +1180,7 @@ final class NativeMicrophone {
         // format nil = the input node's actual hardware format.
         // Passing the queried format is what produced 'fmt?' on
         // engine.start after voice processing changed it.
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             guard slots.wait(timeout: .now()) == .success else { return }
             guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
             copy.frameLength = buffer.frameLength
@@ -1631,7 +1631,7 @@ final class MicAutoTester {
                 throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(NativeMicrophone.describeForTest(format))"))
             }
             sampleRate = Int(format.sampleRate)
-            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
                 guard let self else { return }
                 var localPeak = 0
                 if let channel = buffer.floatChannelData?[0] {
