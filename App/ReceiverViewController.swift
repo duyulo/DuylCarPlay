@@ -97,6 +97,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let wifiCheckLabel = UILabel()
     /// 1.9.9: home microphone source/combo status line.
     private let micStatusLabel = UILabel()
+    private var micTester: MicAutoTester?
+    private var micTestRecommended: MicCombo?
     private let wifiCheckSettingsLabel = UILabel()
     /// 主页 Wi-Fi 预设行（对照 OpenXPlay 主页 pill：SSID + 频段 + 一致绿勾）。
     private let wifiPresetRow = UIButton(type: .system)
@@ -2715,6 +2717,9 @@ extension ReceiverViewController {
                              savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风自动测试已开启") : CWL("麦克风自动测试已关闭（只用上次成功组合）"))
                              }),
+                    .page(CWL("开始自动测试"), icon: ("play.circle.fill", .systemGreen)) { [unowned self] in
+                        self.micAutoTestPage()
+                    },
                     .info(CWL("麦克风状态"), microphoneStatusText),
                     .info(CWL("上次成功组合"), micLastGoodText)
                 ]),
@@ -2739,6 +2744,48 @@ extension ReceiverViewController {
                     .control(CWL("导航播报"), icon: ("location.fill", .systemBlue), audioRouteNavControl),
                     .control("Siri", icon: ("mic.fill", .systemPurple), audioRouteSiriControl),
                     .control(CWL("通话"), icon: ("phone.fill", .systemGreen), audioRouteCallControl)
+                ])
+            ]
+        }
+    }
+
+    /// 1.10.0: one-tap local microphone auto test page.
+    fileprivate func micAutoTestPage() -> SettingsPageController {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.text = CWL("逐组合各采集约 3 秒（车机麦→手机麦各因素组合），测真实包数、峰值电平与输入路由，不依赖微信/CarPlay 上行。车机麦组合需已连接车机，未连接明示跳过。点开始后按提示对着手机/车机说话。")
+        return page(CWL("麦克风自动测试")) { [unowned self] in
+            [
+                SettingsSection(footer: CWL("通过判据：真实包≥25 且峰值电平≥256/32768。测完汇总推荐组合，可一键设为上次成功/默认，下次语音请求优先用它。"), [
+                    .note(label),
+                    .action(CWL("开始自动测试"), icon: ("play.circle.fill", .systemGreen)) { [weak self] in
+                        guard let self else { return }
+                        self.refreshUSBPhysicalState()
+                        let tester = MicAutoTester()
+                        self.micTester = tester
+                        self.micTestRecommended = nil
+                        tester.onLog = { [weak self] message in self?.log(message) }
+                        tester.onUpdate = { text in label.text = text }
+                        tester.onFinish = { [weak self] _, recommended in
+                            self?.micTestRecommended = recommended
+                        }
+                        tester.start(carConnected: self.usbLinkConnected)
+                    },
+                    .action(CWL("取消测试"), icon: ("stop.circle.fill", .systemRed)) { [weak self] in
+                        self?.micTester?.cancel()
+                    },
+                    .action(CWL("设为上次成功/默认（推荐组合）"), icon: ("checkmark.circle.fill", .systemTeal)) { [weak self] in
+                        guard let self else { return }
+                        guard let recommended = self.micTestRecommended else {
+                            label.text = CWL("暂无推荐组合：先完成自动测试且至少一个组合通过。")
+                            return
+                        }
+                        UserDefaults.standard.set(recommended.id, forKey: "duylMicLastGood")
+                        UserDefaults.standard.set(0, forKey: "duylMicSource")
+                        self.log(CWL("麦克风推荐组合已设为上次成功/默认：「{1}」", [recommended.label]))
+                        label.text = CWL("已设为上次成功/默认：「{1}」，下次语音请求优先用它。", [recommended.label])
+                    }
                 ])
             ]
         }

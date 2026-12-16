@@ -362,6 +362,7 @@ final class NativeReceiver {
     /// 1.9.9: ch5 head-unit mic frames arrive on CarLife queues;
     /// hop to the receiver queue and into the live media session.
     private func feedCarMicPCM(_ data: Data, channel: Int, id: Int) {
+        MicAutoTester.active?.feedCarPCM(data)
         queue.async { [weak self] in self?.currentMedia?.feedCarMicPCM(data, channel: channel, id: id) }
     }
     private func finishReceive(_ connection: NWConnection, id: UUID, state: SessionState) {
