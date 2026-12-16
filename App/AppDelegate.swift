@@ -1,4 +1,5 @@
 import UIKit
+import Darwin
 #if !targetEnvironment(macCatalyst)
 import AppIntents
 
@@ -57,6 +58,40 @@ struct CarWithinShortcuts: AppShortcutsProvider {
 }
 #endif
 
+
+// 1.10.14: signal crash capture. Handler is async-signal-safe
+// only: write signal number + backtrace frames to a pre-opened
+// fd, then re-raise with default handler. Read on next launch.
+private var duylSignalFD: Int32 = -1
+private func duylSignalHandler(_ sig: Int32) {
+    if duylSignalFD >= 0 {
+        var header = Array("signal=\(sig)\n".utf8)
+        _ = header.withUnsafeMutableBufferPointer { write(duylSignalFD, $0.baseAddress, $0.count) }
+        var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 32)
+        let count = backtrace(&frames, 32)
+        backtrace_symbols_fd(&frames, count, duylSignalFD)
+        fsync(duylSignalFD)
+    }
+    signal(sig, SIG_DFL)
+    raise(sig)
+}
+enum SignalCapture {
+    static var fileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("crash-signal.txt")
+    }
+    static func install() {
+        duylSignalFD = open(fileURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGTRAP] { signal(sig, duylSignalHandler) }
+    }
+    static func consumePrevious() -> String? {
+        guard let text = try? String(contentsOf: fileURL, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        try? FileManager.default.removeItem(at: fileURL)
+        return String(text.prefix(2000))
+    }
+}
+
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
@@ -71,6 +106,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         LocalDiagnosticLog.append("\(clock.string(from: Date()))  应用启动：上次退出\(wasClean ? "干净" : "非干净（崩溃/被系统杀/强退）")")
         // 1.9.7: report last crash evidence (exception record and/or
         // synchronous microphone step marker), then clear it.
+        if let signalInfo = SignalCapture.consumePrevious() {
+            LocalDiagnosticLog.append("\(clock.string(from: Date()))  上次信号崩溃：\(signalInfo)")
+        }
+        SignalCapture.install()
         if let crash = defaults.string(forKey: "duylCrashInfo"), !crash.isEmpty {
             LocalDiagnosticLog.append("\(clock.string(from: Date()))  上次未捕获异常：\(crash)")
             defaults.removeObject(forKey: "duylCrashInfo")

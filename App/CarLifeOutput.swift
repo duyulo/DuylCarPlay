@@ -55,9 +55,6 @@ final class CarLifeOutput {
     func setCarMicOpen(_ open: Bool) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open) }
     }
-    func noteCarMicHit() {
-        queue.async { [weak self] in self?.session?.noteCarMicHit() }
-    }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
@@ -702,11 +699,9 @@ final class CarLifeSession {
     // window; sustained VR=1 (1.10.6) pinned the cluster in
     // VR-listening, resend/rotation never opened ch5.
     private var carMicOpen = false
-    // 1.10.11: manual scheme, no auto matrix. 0 = A 双席
-    // (65572/65571 type0, VR/MIC always 0); 1 = B Gemini
-    // (type3 + VR=1 module resend window). Read at open,
-    // stored so close matches even if setting flips mid-call.
-    private var carMicScheme = 0
+    // 1.10.14: scheme snapshot at session creation (immutable
+    // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
+    private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 1 ? 1 : 0
     private var carMicFramesSeen = 0
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
@@ -1034,41 +1029,31 @@ final class CarLifeSession {
         deviceSent = true
     }
 
-    /// 1.10.11: car mic two manual schemes (user order, no
-    /// auto test): A 双席反汇编 65572/65571 type0, VR/MIC
-    /// always 0; B Gemini type3 + VR=1 module resend before
-    /// open, VR=0 after close. Setting duylCarMicScheme
-    /// (0=A default, 1=B), read at open, next open applies.
-    /// 12-variant auto matrix (1.10.9) removed.
+    /// 1.10.8: car mic open/close (三方定版). Uplink SETUP
+    /// -> ch1 65572 opens the head-unit mic lane (ch5 PCM
+    /// follows); combo end / switch / stop -> 65571 closes.
+    /// Silent (no ch5) -> resend the open frame once.
+    /// Payload form unconfirmed in Baidu docs: empty payload,
+    /// type 3 via send(); log says so plainly.
     func setCarMicOpen(_ open: Bool) {
+        // 1.10.14 A/B manual schemes on 1.10.8 base.
         if open, carMicOpen {
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572 保活重发（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            log?("车机麦开麦 65572 重发（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         guard open != carMicOpen else { return }
         carMicOpen = open
-        if open {
-            carMicScheme = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 1 ? 1 : 0
-            carMicFramesSeen = 0
-            if carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: true) }
-            let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572（方案\(carMicScheme == 0 ? "A双席 type0，VR/MIC恒0" : "B谷歌 type3+VR=1窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
-        } else {
-            let sent = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
-            if carMicScheme == 1 { sendModuleStatus(force: true) }
-            log?("车机麦关麦 65571（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 type3，VR已回0")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
-        }
-    }
-    /// Called when ch5 PCM peak proves the lane: log scheme.
-    func noteCarMicHit() {
-        log?("车机麦命中：方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")")
+        if open, carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: true) }
+        let sent = send(1, open ? 65572 : 65571, wireType: carMicScheme == 0 ? 0 : nil)
+        if !open, carMicScheme == 1 { sendModuleStatus(force: true) }
+        log?("车机麦\(open ? "开麦 65572" : "关麦 65571")（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 type3+VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
     private func noteCarMicFrame(_ message: CarLifeMessage) {
         carMicFramesSeen += 1
-        if carMicFramesSeen <= 10 {
+        if carMicFramesSeen <= 3 {
             log?("车机麦 ch5 帧 #\(carMicFramesSeen)：id=\(message.id) (0x\(String(message.id, radix: 16))) len=\(message.payload.count) stamp=\(message.stamp) 前16字节=" +
                  message.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
         }
@@ -1077,13 +1062,13 @@ final class CarLifeSession {
     /// (两席定案); navigation (2) and music (3) RUNNING so
     /// the head unit forwards hard keys (1.8.7). No periodic
     /// resend, no variant rotation, VR/MIC never running.
-    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, allRunning: Bool = false) {
+    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
         let modules: [Int64] = [1, 2, 3, 4, 5, 6]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = (allRunning || module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0
+            let status: Int64 = (module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
@@ -1266,13 +1251,14 @@ final class CarLifeSession {
         // AUTHEN_RESULT 65611 -> 2、metadata 65589 -> 0。
         // 媒体通道不动，保留调用方 stamp。
         var wireStamp = stamp
-        if let wireType { wireStamp = wireType } else if channel == 1 {
+        if channel == 1 {
             switch id {
             case 65538, 65611: wireStamp = 2
             case 65617: wireStamp = 1
             case 65589: wireStamp = 0
             default: wireStamp = 3
             }
+            if let wireType { wireStamp = wireType }
         }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: wireStamp), encrypt: true)

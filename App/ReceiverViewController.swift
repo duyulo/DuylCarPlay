@@ -521,9 +521,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
     private static let releasesURL = projectURL.appendingPathComponent("releases")
     private var lines: [String] = []
-    // 1.10.13: log state on its own serial queue, never main.
-    private let logQueue = DispatchQueue(label: "duyl.log", qos: .utility)
-    private var logUIPending = false
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -968,7 +965,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         logToggle.addAction(UIAction { [weak self] _ in
             mainLogView.isHidden.toggle()
             if !mainLogView.isHidden, let self {
-                mainLogView.text = self.logQueue.sync { self.lines.joined(separator: "\n") }
+                mainLogView.text = self.lines.joined(separator: "\n")
                 if !mainLogView.text.isEmpty {
                     mainLogView.scrollRangeToVisible(NSRange(location: mainLogView.text.utf16.count - 1, length: 1))
                 }
@@ -2336,40 +2333,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log("iOS 内存警告 · 投屏运行中 · 前台=\(state == .active)")
     }
 
-    @objc private func copyLog() {
-        let snapshot = logQueue.sync { lines.joined(separator: "\n") }
-        UIPasteboard.general.string = snapshot
-    }
+    @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     private func log(_ message: String) {
         log(message, completion: nil)
     }
     private func log(_ message: String, completion: (() -> Void)?) {
-        // 1.10.13: 1.10.12 serialized every log onto main and
-        // rebuilt logView per line; connect bursts saturated
-        // main and the process died with no exception (log
-        // stops mid-SETUP/handshake, restart ~1.5s later).
-        // Log state lives on logQueue; UI refresh coalesced
-        // to 4/s; file append already async in the store.
-        logQueue.async { [weak self] in
-            guard let self else { completion?(); return }
-            let timestamp = self.logClock.string(from: Date())
-            self.lines.append("\(timestamp)  \(message)")
-            if self.lines.count > 200 { self.lines.removeFirst(self.lines.count - 200) }
-            LocalDiagnosticLog.append("\(timestamp)  \(message)", completion: completion)
-            NSLog("[CarWithin] %@", message)
-            guard !self.logUIPending else { return }
-            self.logUIPending = true
-            self.logQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self else { return }
-                self.logUIPending = false
-                let text = self.lines.joined(separator: "\n")
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.logView.window != nil else { return }
-                    self.logView.text = text
-                    if !text.isEmpty { self.logView.scrollRangeToVisible(NSRange(location: text.utf16.count - 1, length: 1)) }
-                }
-            }
+        let timestamp = logClock.string(from: Date())
+        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        if logView.window != nil {
+            logView.text = lines.joined(separator: "\n")
+            if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
         }
+        LocalDiagnosticLog.append("\(timestamp)  \(message)", completion: completion)
+        NSLog("[CarWithin] %@", message)
     }
 }
 
@@ -2760,26 +2736,30 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("只用车机麦克风（不激活手机录音，无微信占用）；方案手动切换，不自动测。改设置后下次开麦生效。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
                              }),
                     .control(CWL("麦克风来源"), icon: ("mic.circle.fill", .systemRed),
-                             savedChoice("duylMicSource", items: [CWL("车机麦克风")]) { [weak self] _ in
-                                 self?.log(CWL("麦克风来源：车机麦克风"))
+                             savedChoice("duylMicSource", items: [CWL("自动"), CWL("车机麦克风"), CWL("手机麦克风")]) { [weak self] index in
+                                 self?.log(CWL("麦克风来源已选：{1}", [["自动", "车机麦克风", "手机麦克风"][index]]))
                              }),
-                    .control(CWL("车机麦方案"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
+                    .control(CWL("车机麦方案"), icon: ("mic.badge.plus", .systemOrange),
                              savedChoice("duylCarMicScheme", items: [CWL("A 双席 type0"), CWL("B 谷歌 VR窗口")]) { [weak self] index in
-                                 self?.log(index == 0 ? CWL("车机麦方案：A 双席 type0（下次开麦生效）") : CWL("车机麦方案：B 谷歌 VR窗口（下次开麦生效）"))
+                                 self?.log(CWL("车机麦方案：{1}（下次连接生效）", [index == 1 ? "B 谷歌 VR窗口" : "A 双席 type0"]))
                              }),
-                    .page(CWL("手动测试车机麦"), icon: ("play.circle.fill", .systemGreen)) { [unowned self] in
+                    .control(CWL("自动测试轮换"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
+                             savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in
+                                 self?.log(on ? CWL("麦克风自动测试已开启") : CWL("麦克风自动测试已关闭（只用上次成功组合）"))
+                             }),
+                    .page(CWL("开始自动测试"), icon: ("play.circle.fill", .systemGreen)) { [unowned self] in
                         self.micAutoTestPage()
                     },
                     .info(CWL("麦克风状态"), microphoneStatusText),
                     .info(CWL("上次成功组合"), micLastGoodText)
                 ]),
-                SettingsSection(CWL("麦克风因素"), footer: CWL("手动选手机麦克风时用会话模式+输入选择；车机麦方案手动切换，混音/静音保活/车机麦格式/编码因素始终生效。编码由 iPhone 请求决定，优先项仅记录。"), [
+                SettingsSection(CWL("麦克风因素"), footer: CWL("手动选手机麦克风时用会话模式+输入选择；自动测试轮换时模式/输入由组合决定，混音/静音保活/车机麦格式/编码因素始终生效。编码由 iPhone 请求决定，优先项仅记录。"), [
                     .control(CWL("会话模式"), icon: ("waveform", .systemPurple),
                              savedChoice("duylMicSessionMode", items: ["default", "voiceChat"]) { _ in }),
                     .control(CWL("输入选择"), icon: ("mic.and.signal.meter.fill", .systemPurple),
@@ -2810,12 +2790,12 @@ extension ReceiverViewController {
         let label = UILabel()
         label.numberOfLines = 0
         label.font = .preferredFont(forTextStyle: .subheadline)
-        label.text = CWL("手动单次测当前车机麦方案约 3 秒，不自动推进。需已连接车机。点开始后对着车机说话；换方案回上一页切换再测。")
-        return page(CWL("手动测试车机麦")) { [unowned self] in
+        label.text = CWL("逐组合各采集约 3 秒（车机麦→手机麦各因素组合），测真实包数、峰值电平与输入路由，不依赖微信/CarPlay 上行。车机麦组合需已连接车机，未连接明示跳过。点开始后按提示对着手机/车机说话。")
+        return page(CWL("麦克风自动测试")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("通过判据：真实包≥25 且峰值电平≥256/32768。只测当前方案一次，不自动切换。"), [
+                SettingsSection(footer: CWL("通过判据：真实包≥25 且峰值电平≥256/32768。测完汇总推荐组合，可一键设为上次成功/默认，下次语音请求优先用它。"), [
                     .note(label),
-                    .action(CWL("开始手动测试"), icon: ("play.circle.fill", .systemGreen)) { [weak self] in
+                    .action(CWL("开始自动测试"), icon: ("play.circle.fill", .systemGreen)) { [weak self] in
                         guard let self else { return }
                         self.refreshUSBPhysicalState()
                         let tester = MicAutoTester()
@@ -2848,7 +2828,7 @@ extension ReceiverViewController {
     }
 
     private var micLastGoodText: String {
-        let labels = ["车机麦克风"]
+        let labels = ["车机麦克风", "手机麦 default+内置", "手机麦 voiceChat+内置"]
         guard let id = UserDefaults.standard.object(forKey: "duylMicLastGood") as? Int, labels.indices.contains(id) else {
             return CWL("暂无（自动测试命中后记录）")
         }
@@ -3310,7 +3290,7 @@ extension ReceiverViewController {
         }
         logView.constraints.filter { $0.firstAttribute == .height }.forEach { $0.constant = 380 }
         controller.onAppear = { [unowned self] in
-            self.logView.text = self.logQueue.sync { self.lines.joined(separator: "\n") }
+            self.logView.text = self.lines.joined(separator: "\n")
             if !self.logView.text.isEmpty { self.logView.scrollRangeToVisible(NSRange(location: self.logView.text.utf16.count - 1, length: 1)) }
         }
         return controller

@@ -85,9 +85,6 @@ final class WiredCarLifeOutput: NSObject {
     func setCarMicOpen(_ open: Bool) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open) }
     }
-    func noteCarMicHit() {
-        queue.async { [weak self] in self?.session?.noteCarMicHit() }
-    }
 
     func start(width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
