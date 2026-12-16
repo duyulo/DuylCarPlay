@@ -2338,6 +2338,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log(message, completion: nil)
     }
     private func log(_ message: String, completion: (() -> Void)?) {
+        // 1.10.12 crash guard: log() is called from many queues
+        // (EA stream, RTSP, audio); lines append/removeFirst and
+        // logView mutation raced and could corrupt the array /
+        // UIKit state during connect bursts (1.10.11 log died
+        // right after RECORD/modesChanged, no exception info).
+        // Serialize all log state on the main thread.
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.log(message, completion: completion) }
+            return
+        }
         let timestamp = logClock.string(from: Date())
         lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
         if logView.window != nil {

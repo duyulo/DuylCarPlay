@@ -391,6 +391,7 @@ final class NativeReceiver {
             guard state.cipher != nil, state.authenticated, let secret = state.verify?.mediaSecret else {
                 throw ProtocolError.malformed(CWL("在配件会话通过验证前收到 SETUP"))
             }
+            UserDefaults.standard.set("SETUP 处理中", forKey: "duylMicStep")
             if state.media == nil {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
@@ -440,7 +441,8 @@ final class NativeReceiver {
                 currentMedia = media
             }
             do {
-                return RTSPResponse(body: try state.media!.setup(request.body), contentType: "application/x-apple-binary-plist")
+                guard let media = state.media else { throw ProtocolError.malformed(CWL("SETUP 时媒体会话不存在")) }
+                return RTSPResponse(body: try media.setup(request.body), contentType: "application/x-apple-binary-plist")
             } catch let refusal as CarPlayMediaSession.VerifiedMediaStreams.Refusal {
                 log(refusal == .reusedID ? "CarPlay screen: retired stream ID; a fresh video SETUP is required"
                                          : "CarPlay screen: stream ID history full; a new verified control session is required")
@@ -476,6 +478,7 @@ final class NativeReceiver {
             return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0),
                                 contentType: "application/x-apple-binary-plist")
         case ("POST", "/auth-setup"):
+            UserDefaults.standard.set("auth-setup 处理中", forKey: "duylMicStep")
             let body = try MFiSAP.respond(to: request.body, identity: identity)
             state.authenticated = true
             log(CWL("已生成 MFiSAP 响应，正在等待 iPhone 接受"))
