@@ -13,6 +13,7 @@ import PhotosUI
 import ImageIO
 import UniformTypeIdentifiers
 import Security
+import ExternalAccessory
 
 final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
     private let receiver = NativeReceiver()
@@ -193,6 +194,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
+    // 1.8.5 主页实时链路状态：Wi-Fi / USB 分开显示，任一断开清
+    // 「连接成功」。carLifeConnected 只在首帧已发且会话存活时为真。
+    private let wifiLinkLabel = UILabel()
+    private let usbLinkLabel = UILabel()
+    private var carLifeConnected = false
+    private var usbLinkConnected = false
+    private var usbAccessoryName: String?
+    private var lastWiFiCheckResult: WiFiPresetCheck.Result?
     // 1.8.3 自动会话层：stored 3=自动。连不上自动切下一层
     // （百度→OpenXPlay→Crelay，上次成功层优先），全程 App 内停启；
     // 独立标志 allowAutoLayerRestart 做 App 内停启，手动选具体层
@@ -776,7 +785,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPresetRow.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         wifiPresetRow.layer.cornerRadius = 22; wifiPresetRow.layer.cornerCurve = .continuous
         wifiPresetRow.addAction(UIAction { [weak self] _ in self?.revealSettings(wifi: true) }, for: .touchUpInside)
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
+        for label in [wifiLinkLabel, usbLinkLabel] {
+            label.font = .preferredFont(forTextStyle: .subheadline)
+            label.numberOfLines = 0; label.adjustsFontForContentSizeCategory = true
+            label.lineBreakMode = .byWordWrapping
+        }
+        wifiLinkLabel.text = CWL("Wi-Fi：检测中…")
+        usbLinkLabel.text = CWL("USB：未连接")
+        let linkStack = UIStackView(arrangedSubviews: [wifiLinkLabel, usbLinkLabel])
+        linkStack.axis = .vertical; linkStack.spacing = 4
+        linkStack.isLayoutMarginsRelativeArrangement = true
+        linkStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        linkStack.backgroundColor = UIColor.white.withAlphaComponent(0.06)
+        linkStack.layer.cornerRadius = 12; linkStack.layer.cornerCurve = .continuous
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, linkStack, startupHint, connectionHelp, receiverPicker, wifiPresetRow, networkSummary, wifiCheckLabel])
         heroStack.axis = .vertical; heroStack.spacing = 18
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -953,6 +975,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.noteCarLifeFirstFrameForSessionLayer()
             self.showConnectedBanner()
         }
+        // 1.8.5: USB 会话开/关实时更新主页 USB 行并清连接成功。
+        receiver.onCarLifeUSBState = { [weak self] connected, name in
+            guard let self else { return }
+            self.noteUSBState(connected: connected, name: name)
+        }
         pictureInPicture.onLog = { [weak self] in self?.log($0) }
         pictureInPicture.onFailure = { [weak self] in
             guard let self, self.running else { return }
@@ -1014,7 +1041,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.statusLabel.text = message
         }
         wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshNetworkAddresses() }
+            DispatchQueue.main.async {
+                self?.refreshNetworkAddresses()
+                // 1.8.5: 网络变化刷新 Wi-Fi 行（不弹定位授权）。
+                self?.checkWiFiPresetConsistency(requestPermission: false, logResult: false)
+            }
         }
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
         loadIdentity()
@@ -1031,6 +1062,73 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(foregrounded), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        // 1.8.5: USB 行常驻监听配件插拔（运行/未运行都更新）。
+        EAAccessoryManager.shared().registerForLocalNotifications()
+        NotificationCenter.default.addObserver(self, selector: #selector(usbAccessoryChanged(_:)),
+                                               name: .EAAccessoryDidConnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(usbAccessoryChanged(_:)),
+                                               name: .EAAccessoryDidDisconnect, object: nil)
+        refreshUSBPhysicalState()
+        refreshLinkStatusLabels()
+    }
+    @objc private func usbAccessoryChanged(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // 运行中以 EASession 回调为准（流错误时配件还在但会话已断）；
+            // 未运行时按物理配件显示。
+            if !self.running { self.refreshUSBPhysicalState() }
+            else if note.name == .EAAccessoryDidDisconnect { self.noteUSBState(connected: false, name: nil) }
+        }
+    }
+    /// 未运行/启动前：按 connectedAccessories 里有无 CarLife 配件显示 USB 行。
+    private func refreshUSBPhysicalState() {
+        let acc = EAAccessoryManager.shared().connectedAccessories.first {
+            $0.protocolStrings.contains(WiredCarLifeOutput.protocolName)
+        }
+        usbLinkConnected = acc != nil
+        usbAccessoryName = acc?.name
+        refreshLinkStatusLabels()
+    }
+    /// WiredCarLifeOutput 的 EASession 开/关回调（主线程）。
+    private func noteUSBState(connected: Bool, name: String?) {
+        usbLinkConnected = connected
+        if connected { usbAccessoryName = name ?? usbAccessoryName }
+        if !connected { clearConnectedState(reason: CWL("USB 已断开")) }
+        refreshLinkStatusLabels()
+    }
+    /// 断开/停止/切换时清「连接成功」：横幅撤下，状态文案改断开提示。
+    /// 只在曾连接成功时改文案，不覆盖正在连接/切换中的状态。
+    private func clearConnectedState(reason: String) {
+        connectedBanner?.removeFromSuperview(); connectedBanner = nil
+        guard carLifeConnected else { return }
+        carLifeConnected = false
+        statusLabel.text = reason
+        updateCarLifeStatus(reason)
+        log(CWL("连接已断开：{1}，已清除连接成功状态", [reason]))
+    }
+    private func refreshLinkStatusLabels() {
+        switch lastWiFiCheckResult {
+        case let .match(_, current):
+            wifiLinkLabel.text = CWL("Wi-Fi：已连接「{1}」✓", [current])
+            wifiLinkLabel.textColor = .systemGreen
+        case let .mismatch(preset, current):
+            wifiLinkLabel.text = CWL("Wi-Fi：不一致，当前「{1}」，预设「{2}」", [current, preset])
+            wifiLinkLabel.textColor = .systemOrange
+        case let .noPreset(current):
+            wifiLinkLabel.text = current.map { CWL("Wi-Fi：已连接「{1}」（无预设）", [$0]) }
+                ?? CWL("Wi-Fi：未连接")
+            wifiLinkLabel.textColor = current == nil ? .systemOrange : .secondaryLabel
+        case .unknown, nil:
+            wifiLinkLabel.text = CWL("Wi-Fi：无法读取当前网络")
+            wifiLinkLabel.textColor = .secondaryLabel
+        }
+        if usbLinkConnected {
+            usbLinkLabel.text = CWL("USB：已连接{1}", [usbAccessoryName.map { "「\($0)」" } ?? ""])
+            usbLinkLabel.textColor = .systemGreen
+        } else {
+            usbLinkLabel.text = CWL("USB：未连接")
+            usbLinkLabel.textColor = .systemOrange
+        }
     }
     deinit {
         wifiPathMonitor.cancel()
@@ -1041,6 +1139,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 横幅 4 秒自动消失；日志同步记录（CarLifeSession 首帧处）。
     private var connectedBanner: UILabel?
     private func showConnectedBanner() {
+        carLifeConnected = true
+        refreshLinkStatusLabels()
         statusLabel.text = CWL("连接成功，车机正在显示 CarPlay")
         updateCarLifeStatus(CWL("连接成功：首帧已发往车机"))
         log(CWL("连接成功：车机画面已显示（首帧到达）"))
@@ -1496,6 +1596,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPresetRow.isHidden = !needsNetworkDetails
     }
     private func applyWiFiCheckResult(_ result: WiFiPresetCheck.Result, logResult: Bool) {
+        lastWiFiCheckResult = result
+        // 1.8.5: 明确不一致=没连预设 Wi-Fi，清连接成功；
+        // unknown 只是读不到，不误清。
+        if case .mismatch = result { clearConnectedState(reason: CWL("Wi-Fi 已断开或不一致")) }
+        refreshLinkStatusLabels()
         wifiCheckLabel.text = result.summaryText
         wifiCheckSettingsLabel.text = result.summaryText
         let color: UIColor = result.isWarning ? .systemOrange : .secondaryLabel
@@ -1682,6 +1787,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func startReceiverAfterWiFiCheck() {
+        clearConnectedState(reason: CWL("未连接"))
         beginAutoLayerAttemptIfNeeded()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
@@ -1886,6 +1992,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                       allowAutoLayerRestart: Bool = false) {
         // 记录每次停止来源（1.5.8 曾无日志自停，来源无从判读）。
         log(CWL("停止 CarPlay 接收：来源={1}", [reason]))
+        // 1.8.5: 手动停止/自动切换间隙/推流停止都不残留连接成功。
+        clearConnectedState(reason: allowAutoLayerRestart ? CWL("会话层切换中…") : CWL("未连接"))
         if !allowAutoLayerRestart { cancelAutoLayerState() }
         if !preservingProjectionActivity { endProjectionActivity() }
         localStartupID = nil
@@ -1913,6 +2021,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UIApplication.shared.isIdleTimerDisabled = false; setEditing(true)
         modeChanged()
         statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : CWL("已停止")
+        refreshUSBPhysicalState()
+        checkWiFiPresetConsistency(requestPermission: false, logResult: false)
         log(CWL("CarPlay 接收已停止"))
     }
 
@@ -1992,6 +2102,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func becameActive() {
         refreshNetworkAddresses()
+        checkWiFiPresetConsistency(requestPermission: false, logResult: false)
+        if !running { refreshUSBPhysicalState() }
         refreshProjectionActivity()
         runPendingProjectionCommand()
         pictureInPicture.returnedToForeground()

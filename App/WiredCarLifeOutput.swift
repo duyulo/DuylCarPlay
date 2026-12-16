@@ -61,6 +61,12 @@ final class WiredCarLifeOutput: NSObject {
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onConnected: (() -> Void)?
+    /// 1.8.5 USB 实时状态（主线程）：EASession 已开=true+配件名；
+    /// 配件断开/流关闭/停止=false。主页 USB 行与连接成功清状态靠它。
+    var onUSBState: ((Bool, String?) -> Void)?
+    private func emitUSBState(_ connected: Bool, _ name: String? = nil) {
+        DispatchQueue.main.async { [weak self] in self?.onUSBState?(connected, name) }
+    }
     /// 1.8.3 自动会话层判定信号：98305/98313（主线程）。
     var onHandshakeEvent: ((Int) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
@@ -90,6 +96,7 @@ final class WiredCarLifeOutput: NSObject {
             if let found = all.first(where: { $0.protocolStrings.contains(Self.protocolName) }) {
                 self.open(found)
             } else {
+                self.emitUSBState(false)
                 self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
             }
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
@@ -145,6 +152,7 @@ final class WiredCarLifeOutput: NSObject {
         queue.async { [weak self] in
             guard let self, self.accessory?.connectionID == acc.connectionID else { return }
             self.log("CarLife 有线：配件断开 \(acc.name)")
+            self.emitUSBState(false)
             self.closeEA(reason: CWL("USB 已断开"))
             if self.running { self.state(CWL("CarLife 有线：等待 USB 连接车机（左前口）")) }
         }
@@ -163,6 +171,7 @@ final class WiredCarLifeOutput: NSObject {
                       && $0.protocolStrings.contains(Self.protocolName)
               }) ?? connected.first(where: { $0.protocolStrings.contains(Self.protocolName) }) else {
             log("CarLife 有线：无匹配配件（connectedAccessories \(connected.count) 个，无 \(Self.protocolName)），不建 EA 会话，等待 USB 接入")
+            emitUSBState(false)
             state(CWL("CarLife 有线：等待 USB 连接车机（左前口）"))
             return
         }
@@ -235,6 +244,7 @@ final class WiredCarLifeOutput: NSObject {
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 6] { session.attach(EALink(channel: channel, owner: self)) } // Crelay encode channels
+        emitUSBState(true, acc.name)
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
         scheduleOpenCompletedWatchdog()
@@ -348,6 +358,7 @@ final class WiredCarLifeOutput: NSObject {
                 stream?.close()
             }
             lastEACloseAt = Date()
+            emitUSBState(false)
             log("CarLife 有线：EA 会话已释放（双流摘除+关闭，原因：\(reason)）")
         }
         oxMainScheduled = false

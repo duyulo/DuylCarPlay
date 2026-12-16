@@ -41,6 +41,8 @@ final class NativeReceiver {
     var onCarLifeState: ((String) -> Void)?
     /// Main thread: first CarPlay frame sent to the head unit.
     var onCarLifeConnected: (() -> Void)?
+    /// Main thread: wired USB link state (EASession open / closed).
+    var onCarLifeUSBState: ((Bool, String?) -> Void)?
     /// Main thread: 98305/98313 handshake signals for auto session layer.
     var onCarLifeHandshakeEvent: ((Int) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
@@ -66,6 +68,7 @@ final class NativeReceiver {
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
                 self.wiredCarLife.onState = { [weak self] in self?.onCarLifeState?($0) }
                 self.wiredCarLife.onConnected = { [weak self] in self?.onCarLifeConnected?() }
+                self.wiredCarLife.onUSBState = { [weak self] in self?.onCarLifeUSBState?($0, $1) }
                 self.wiredCarLife.onHandshakeEvent = { [weak self] in self?.onCarLifeHandshakeEvent?($0) }
                 self.wiredCarLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
                 self.wiredCarLife.onControl = { [weak self] in self?.press($0) }
