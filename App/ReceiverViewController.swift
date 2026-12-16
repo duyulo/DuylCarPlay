@@ -199,6 +199,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let wifiLinkLabel = UILabel()
     private let usbLinkLabel = UILabel()
     private var carLifeConnected = false
+    /// 1.8.6: 状态横幅警示色（断开=橙色，连接成功/正常=主题绿）。
+    private var statusWarning = false
     private var usbLinkConnected = false
     private var usbAccessoryName: String?
     private var lastWiFiCheckResult: WiFiPresetCheck.Result?
@@ -1074,11 +1076,44 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func usbAccessoryChanged(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // 运行中以 EASession 回调为准（流错误时配件还在但会话已断）；
-            // 未运行时按物理配件显示。
-            if !self.running { self.refreshUSBPhysicalState() }
-            else if note.name == .EAAccessoryDidDisconnect { self.noteUSBState(connected: false, name: nil) }
+            guard note.name == .EAAccessoryDidDisconnect else {
+                // 重新插线只刷新 USB 行，不自动启动（手动点启动习惯不变）。
+                if !self.running { self.refreshUSBPhysicalState() }
+                return
+            }
+            // 1.8.6 物理断开判别：以 connectedAccessories 里是否还有
+            // CarLife 配件为准。流关闭（看门狗重开/创建重试/会话层
+            // 切换间隙）配件仍在，不进这里、绝不误停。
+            let stillConnected = EAAccessoryManager.shared().connectedAccessories.contains {
+                $0.protocolStrings.contains(WiredCarLifeOutput.protocolName)
+            }
+            if stillConnected {
+                if !self.running { self.refreshUSBPhysicalState() }
+                return
+            }
+            self.noteUSBState(connected: false, name: nil)
+            guard self.running, self.modeControl.selectedSegmentIndex == 1,
+                  self.outputMode == .carLifeWired else {
+                if !self.running { self.refreshUSBPhysicalState() }
+                return
+            }
+            // 物理拔线：自动完整停止（与手动点停止等价），按钮变回启动。
+            // 停止函数会取消自动会话层状态，切换重启不会再被触发。
+            self.log(CWL("USB 物理断开，自动停止 CarPlay"))
+            self.stop(reason: "USB 物理断开自动停止")
+            self.statusLabel.text = CWL("USB 已断开")
+            self.applyStatusTone(warning: true)
+            self.updateCarLifeStatus(CWL("USB 已断开，CarPlay 已停止"))
+            self.refreshLinkStatusLabels()
         }
+    }
+    /// 状态横幅配色：断开警示橙色，连接成功/正常主题色。
+    private func applyStatusTone(warning: Bool) {
+        statusWarning = warning
+        let color = warning ? UIColor.systemOrange : accentColor
+        statusLabel.textColor = color
+        statusIconView?.tintColor = color
+        statusRowView?.backgroundColor = color.withAlphaComponent(warning ? 0.16 : 0.12)
     }
     /// 未运行/启动前：按 connectedAccessories 里有无 CarLife 配件显示 USB 行。
     private func refreshUSBPhysicalState() {
@@ -1100,6 +1135,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 只在曾连接成功时改文案，不覆盖正在连接/切换中的状态。
     private func clearConnectedState(reason: String) {
         connectedBanner?.removeFromSuperview(); connectedBanner = nil
+        // 断开类原因橙色警示；未连接/切换中恢复主题色。
+        applyStatusTone(warning: reason.contains(CWL("已断开")) || reason.contains(CWL("不一致")))
         guard carLifeConnected else { return }
         carLifeConnected = false
         statusLabel.text = reason
@@ -1140,6 +1177,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var connectedBanner: UILabel?
     private func showConnectedBanner() {
         carLifeConnected = true
+        applyStatusTone(warning: false)
         refreshLinkStatusLabels()
         statusLabel.text = CWL("连接成功，车机正在显示 CarPlay")
         updateCarLifeStatus(CWL("连接成功：首帧已发往车机"))
@@ -2020,6 +2058,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         modeControl.isEnabled = true
         UIApplication.shared.isIdleTimerDisabled = false; setEditing(true)
         modeChanged()
+        applyStatusTone(warning: false)
         statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : CWL("已停止")
         refreshUSBPhysicalState()
         checkWiFiPresetConsistency(requestPermission: false, logResult: false)
@@ -2716,10 +2755,9 @@ extension ReceiverViewController {
     private func applyPersonalization() {
         let accent = accentColor
         view.backgroundColor = styleBackground
-        statusLabel.textColor = accent
         heroIconView?.tintColor = accent
-        statusIconView?.tintColor = accent
-        statusRowView?.backgroundColor = accent.withAlphaComponent(0.12)
+        // 状态横幅配色跟随警示状态，换风格不冲掉断开橙色。
+        applyStatusTone(warning: statusWarning)
         startButton.configuration?.baseBackgroundColor = accent
         navigationController?.navigationBar.tintColor = accent
         let dim = UserDefaults.standard.object(forKey: Self.wallpaperDimKey) as? Double ?? 0.55
