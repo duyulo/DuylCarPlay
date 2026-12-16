@@ -100,7 +100,7 @@ final class CarPlayAudio {
         microphone.onState = { [weak self] capturing, detail in
             self?.onMicrophoneState?(capturing, detail)
         }
-        DispatchQueue.main.async { microphone.start() }
+        microphone.start() // 1.9.7: serialized on its uplink queue
     }
     let audioType: String
     private var pcmAccumulator = Data()
@@ -168,7 +168,8 @@ final class CarPlayAudio {
                 if session.category != category || session.mode != .default || session.categoryOptions != options {
                     try session.setCategory(category, mode: .default, options: options)
                 }
-                try session.setActive(true)
+                markStep("激活音频会话（\(label)）")
+        try session.setActive(true)
                 if audioRoute == 2 {
                     if session.category != .playAndRecord {
                         try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
@@ -310,7 +311,7 @@ final class CarPlayAudio {
     }
     private func stopOnQueue() {
         guard active else { return }; active = false
-        if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
+        microphone?.stop(); microphone = nil // 1.9.7: stop is queue-serialized
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         if playing {
             playing = false; Self.playingStreams -= 1
@@ -411,12 +412,19 @@ private final class NativeMicrophone {
     private var opusEncoder: NativeOpusEncoder?
     private let slots = DispatchSemaphore(value: 4)
     private var converter: AVAudioConverter?
-    private var active = true
+    // 1.9.7: explicit state machine, all mutations on uplinkQueue.
+    // Real-car crash 2026-12-16: second voice SETUP killed the
+    // process during capture start (log tail lost, async append);
+    // capture start ran synchronously on the main thread with no
+    // re-entry guard across instances and no step markers.
+    private enum State { case idle, starting, capturing, stopped }
+    private var state: State = .idle
+    private var generation = 0
+    private let uplinkQueue = DispatchQueue(label: "TDSCarKit.microphone", qos: .userInteractive)
     private var installedTap = false
     private var pending = Data()
     private var failures = 0
     private var sentPackets = 0
-    private var capturing = false
     private var connectionStarted = false
     private var configurationObserver: NSObjectProtocol?
     private var converterFailures = 0
@@ -434,12 +442,29 @@ private final class NativeMicrophone {
     // attack the loop and its churn; the process also died
     // mid-loop twice with no stop reason (watchdog/jetsam
     // suspect), so per-cycle work must stay cheap.
-    private var silenceTimer: Timer?
+    private var silenceTimer: DispatchSourceTimer?
     private var silencePayload: Data?
     private var silencePackets = 0
     private var lastRealPacketAt = 0.0
     private static var lastCycleLogAt = 0.0
     private static var pendingSessionRestore: DispatchWorkItem?
+    private static var activeCaptures = 0
+    private static let activeCapturesLock = NSLock()
+    private static func changeActiveCaptures(_ delta: Int) {
+        activeCapturesLock.lock(); activeCaptures = max(0, activeCaptures + delta); activeCapturesLock.unlock()
+    }
+    private static var hasActiveCapture: Bool {
+        activeCapturesLock.lock(); defer { activeCapturesLock.unlock() }; return activeCaptures > 0
+    }
+    /// Synchronous step marker: if the process dies mid-start the
+    /// next launch reports the exact step (log append is async
+    /// and its tail is lost on crash).
+    private func markStep(_ step: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(step, forKey: "duylMicStep")
+        defaults.synchronize()
+        onLog?("麦克风启动步骤：\(step)")
+    }
     private static func cycleLogDue() -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastCycleLogAt >= 2 else { return false }
@@ -451,26 +476,37 @@ private final class NativeMicrophone {
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
-        connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
+        connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(rawValue: 9)!, using: .udp)
     }
-    func start() {
-        guard active else { return }
+    func start() { uplinkQueue.async { self.startOnQueue() } }
+    private func startOnQueue() {
+        guard state == .idle else {
+            onLog?("麦克风启动忽略：状态非 idle（防重入）")
+            return
+        }
+        state = .starting
+        generation += 1
+        let gen = generation
+        markStep("SETUP 启动")
         // 1.9.6: uplink socket + silence keepalive start at SETUP,
         // before permission/capture: the phone tore the stream
         // down before the first real packet could ever be sent.
-        if !connectionStarted { connection.start(queue: .main); connectionStarted = true }
+        if !connectionStarted { connection.start(queue: uplinkQueue); connectionStarted = true }
         startSilenceKeepalive()
         #if os(iOS)
+        markStep("请求麦克风权限")
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-            DispatchQueue.main.async {
-                guard let self, self.active else { return }
+            guard let self else { return }
+            self.uplinkQueue.async {
+                guard self.state == .starting, self.generation == gen else { return }
                 if granted {
                     if !Self.permissionLogged { Self.permissionLogged = true; self.onLog?(CWL("手机麦克风权限已授权")) }
                     self.beginCapture()
                 }
                 else {
                     self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用（系统设置→DuylCarPlay→麦克风可重新开启）"))
-                    self.onState?(false, CWL("权限被拒绝"))
+                    DispatchQueue.main.async { self.onState?(false, CWL("权限被拒绝")) }
+                    self.stopOnQueue()
                 }
             }
         }
@@ -480,13 +516,15 @@ private final class NativeMicrophone {
     }
     /// 20 ms silent frames until real capture packets flow (and
     /// whenever capture stalls >40 ms), so the phone always sees
-    /// a live uplink from SETUP onward. Main-thread only, like
-    /// send(); the packetizer counter stays single-threaded.
+    /// a live uplink from SETUP onward. Runs on uplinkQueue,
+    /// serial with send(): encoder/packetizer/socket never race.
     private func startSilenceKeepalive() {
         guard silenceTimer == nil else { return }
         if format.isOpus, opusEncoder == nil { opusEncoder = try? NativeOpusEncoder(rate: rate) }
-        let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
-            guard let self, self.active else { return }
+        let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
+        timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.state == .starting || self.state == .capturing else { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard now - self.lastRealPacketAt >= 0.04 else { return }
             if self.silencePayload == nil {
@@ -509,7 +547,7 @@ private final class NativeMicrophone {
             }
             self.connection.send(content: wire, completion: .contentProcessed { _ in })
         }
-        RunLoop.main.add(timer, forMode: .common)
+        timer.resume()
         silenceTimer = timer
     }
     private static func describe(_ format: AVAudioFormat) -> String {
@@ -520,7 +558,7 @@ private final class NativeMicrophone {
         Self.consecutiveFailures += 1
     }
     private func beginCapture() {
-        guard active, !capturing else { return }
+        guard state == .starting else { return } // on uplinkQueue
         Self.pendingSessionRestore?.cancel(); Self.pendingSessionRestore = nil
         // Backoff: a failing uplink is re-requested every ~200 ms;
         // do not re-run full setup (or flood the log) each time.
@@ -532,15 +570,16 @@ private final class NativeMicrophone {
                 Self.lastBackoffLogAt = now
                 onLog?("手机麦克风启动退避中（连续失败 \(Self.consecutiveFailures) 次，\(String(format: "%.1f", backoff)) 秒内不重复启动）")
             }
-            onState?(false, CWL("启动失败"))
+            DispatchQueue.main.async { self.onState?(false, CWL("启动失败")) }
+            stopOnQueue()
             return
         }
         if format.isOpus, opusEncoder == nil {
             do { opusEncoder = try NativeOpusEncoder(rate: rate) } catch {
                 recordFailure()
                 onLog?("无法启动麦克风：Opus 编码器构造失败（\(rate) Hz，帧长 \(rate / 50)）：\(error.localizedDescription)")
-                onState?(false, CWL("启动失败"))
-                stop()
+                DispatchQueue.main.async { self.onState?(false, CWL("启动失败")) }
+                stopOnQueue()
                 return
             }
         }
@@ -554,21 +593,27 @@ private final class NativeMicrophone {
         // (hardware format), converter built lazily from the
         // first buffer's actual format, fresh engine per attempt,
         // and degrade voiceChat+VP -> voiceChat -> default.
+        // 1.9.7: plain capture first; voice processing (echo
+        // cancellation) is the top crash suspect on the second
+        // start and is demoted to last resort.
         let attempts: [(label: String, voiceChat: Bool, voiceProcessing: Bool)] = [
-            ("voiceChat+回声消除", true, true),
             ("voiceChat普通采集", true, false),
             ("default普通采集", false, false),
+            ("voiceChat+回声消除", true, true),
         ]
         var lastError: Error?
         for attempt in attempts {
             do {
                 try startCaptureAttempt(label: attempt.label, voiceChat: attempt.voiceChat, voiceProcessing: attempt.voiceProcessing)
                 Self.consecutiveFailures = 0
-                capturing = true
+                state = .capturing
+                Self.changeActiveCaptures(1)
+                markStep("采集中（\(attempt.label)）")
                 if Self.cycleLogDue() {
                     onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
                 }
-                onState?(true, CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)]))
+                let detail = CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)])
+                DispatchQueue.main.async { self.onState?(true, detail) }
                 return
             } catch {
                 lastError = error
@@ -578,8 +623,8 @@ private final class NativeMicrophone {
         }
         recordFailure()
         onLog?(CWL("无法启动麦克风：{1}", [String(describing: lastError?.localizedDescription ?? "未知错误")]))
-        onState?(false, CWL("启动失败"))
-        stop()
+        DispatchQueue.main.async { self.onState?(false, CWL("启动失败")) }
+        stopOnQueue()
     }
     private func startCaptureAttempt(label: String, voiceChat: Bool, voiceProcessing: Bool) throws {
         teardownEngine()
@@ -596,6 +641,7 @@ private final class NativeMicrophone {
         // iOS then tears the uplink down and re-SETUPs in a loop.
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .mixWithOthers]
         if route == 2 { options.insert(.defaultToSpeaker) }
+        markStep("设置会话类别（\(label)）")
         try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default, options: options)
         try? session.setPreferredSampleRate(Double(rate))
         try? session.setPreferredIOBufferDuration(0.02)
@@ -611,10 +657,12 @@ private final class NativeMicrophone {
             onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))，可用输入=\(available.map { $0.portType.rawValue }.joined(separator: ","))")
         }
         if voiceProcessing, #available(iOS 13.0, *) {
+            markStep("开启回声消除（\(label)）")
             do { try engine.inputNode.setVoiceProcessingEnabled(true) }
             catch { onLog?(CWL("麦克风回声消除不可用，普通采集：{1}", [String(describing: error.localizedDescription)])) }
         }
         #endif
+        markStep("引擎 prepare（\(label)）")
         engine.prepare()
         let input = engine.inputNode.outputFormat(forBus: 0)
         if Self.cycleLogDue() {
@@ -623,15 +671,19 @@ private final class NativeMicrophone {
         guard input.sampleRate > 0, input.channelCount > 0 else {
             throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(Self.describe(input))"))
         }
-        if !connectionStarted { connection.start(queue: .main); connectionStarted = true }
+        if !connectionStarted { connection.start(queue: uplinkQueue); connectionStarted = true }
+        markStep("安装 tap（\(label)）")
         installTap()
+        markStep("引擎 start（\(label)）")
         try engine.start()
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            DispatchQueue.main.async { self?.handleConfigurationChange() }
+            guard let self else { return }
+            self.uplinkQueue.async { self.handleConfigurationChange() }
         }
     }
     private func installTap() {
+        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         let slots = self.slots
         // format nil = the input node's actual hardware format.
         // Passing the queried format is what produced 'fmt?' on
@@ -647,16 +699,17 @@ private final class NativeMicrophone {
                     dst.copyMemory(from: src, byteCount: Int(source[index].mDataByteSize))
                 }
             }
-            DispatchQueue.main.async { [weak self] in
+            guard let self else { slots.signal(); return }
+            self.uplinkQueue.async {
                 defer { slots.signal() }
-                guard let self, self.active else { return }
+                guard self.state == .capturing else { return }
                 self.send(copy)
             }
         }
         installedTap = true
     }
     private func handleConfigurationChange() {
-        guard active, capturing else { return }
+        guard state == .capturing else { return } // on uplinkQueue
         let input = engine.inputNode.outputFormat(forBus: 0)
         onLog?("麦克风音频配置变化，重装 tap：输入格式 \(Self.describe(input))")
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
@@ -670,8 +723,8 @@ private final class NativeMicrophone {
     }
     private func teardownEngine() {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver); self.configurationObserver = nil }
-        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop()
+        if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         converter = nil
     }
     private func send(_ input: AVAudioPCMBuffer) {
@@ -679,10 +732,10 @@ private final class NativeMicrophone {
         // (and rebuilt if it changes), never from a format queried
         // before voice processing / engine start settled.
         if converter == nil
-            || converter!.inputFormat.sampleRate != input.format.sampleRate
-            || converter!.inputFormat.channelCount != input.format.channelCount
-            || converter!.inputFormat.commonFormat != input.format.commonFormat
-            || converter!.inputFormat.isInterleaved != input.format.isInterleaved {
+            || converter?.inputFormat.sampleRate != input.format.sampleRate
+            || converter?.inputFormat.channelCount != input.format.channelCount
+            || converter?.inputFormat.commonFormat != input.format.commonFormat
+            || converter?.inputFormat.isInterleaved != input.format.isInterleaved {
             guard let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
                   let built = AVAudioConverter(from: input.format, to: output) else {
                 converterFailures += 1
@@ -734,17 +787,22 @@ private final class NativeMicrophone {
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
     }
-    func stop() {
-        guard active else { return }; active = false
-        silenceTimer?.invalidate(); silenceTimer = nil
+    func stop() { uplinkQueue.async { self.stopOnQueue() } }
+    private func stopOnQueue() {
+        guard state != .stopped else { return }
+        let wasCapturing = state == .capturing
+        state = .stopped
+        generation += 1
+        silenceTimer?.cancel(); silenceTimer = nil
         teardownEngine()
         connection.cancel(); pending.removeAll()
-        if capturing {
-            capturing = false
+        markStep("已停止")
+        if wasCapturing {
+            Self.changeActiveCaptures(-1)
             if sentPackets > 0 || Self.cycleLogDue() {
                 onLog?(CWL("手机麦克风已停止，本轮喂回 {1} 包（静音保活 {2} 包）", [String(describing: sentPackets), String(describing: silencePackets)]))
             }
-            onState?(false, CWL("已停止"))
+            DispatchQueue.main.async { self.onState?(false, CWL("已停止")) }
             Self.scheduleSessionRestore(onLog: onLog)
         }
     }
@@ -758,6 +816,7 @@ private final class NativeMicrophone {
         let work = DispatchWorkItem {
             pendingSessionRestore = nil
             #if os(iOS)
+            guard !hasActiveCapture else { return }
             let session = AVAudioSession.sharedInstance()
             guard session.category == .playAndRecord else { return }
             if BackgroundKeepAlive.holdsAudioSession {
@@ -800,10 +859,13 @@ final class NativeOpusEncoder {
             throw ProtocolError.malformed(CWL("Opus 麦克风帧大小"))
         }
         input.frameLength = AVAudioFrameCount(frames)
+        guard let channel = input.floatChannelData?[0] else {
+            throw ProtocolError.malformed(CWL("Opus 麦克风缓冲区"))
+        }
         bigEndianPCM.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             for index in 0..<frames {
-                input.floatChannelData![0][index] = Float(Int16(bitPattern: UInt16(bytes[index * 2]) << 8 | UInt16(bytes[index * 2 + 1]))) / 32768
+                channel[index] = Float(Int16(bitPattern: UInt16(bytes[index * 2]) << 8 | UInt16(bytes[index * 2 + 1]))) / 32768
             }
         }
         let packet = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: 4096)

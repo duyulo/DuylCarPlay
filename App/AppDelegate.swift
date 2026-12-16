@@ -69,7 +69,26 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let wasClean = defaults.object(forKey: "duylCleanExit") as? Bool ?? true
         let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss.SSS"
         LocalDiagnosticLog.append("\(clock.string(from: Date()))  应用启动：上次退出\(wasClean ? "干净" : "非干净（崩溃/被系统杀/强退）")")
+        // 1.9.7: report last crash evidence (exception record and/or
+        // synchronous microphone step marker), then clear it.
+        if let crash = defaults.string(forKey: "duylCrashInfo"), !crash.isEmpty {
+            LocalDiagnosticLog.append("\(clock.string(from: Date()))  上次未捕获异常：\(crash)")
+            defaults.removeObject(forKey: "duylCrashInfo")
+        }
+        if !wasClean, let step = defaults.string(forKey: "duylMicStep"), !step.isEmpty {
+            LocalDiagnosticLog.append("\(clock.string(from: Date()))  上次退出时麦克风最后步骤：\(step)")
+        }
+        defaults.removeObject(forKey: "duylMicStep")
         defaults.set(false, forKey: "duylCleanExit")
+        // Record uncaught exceptions synchronously; signal crashes
+        // still leave the step marker above.
+        NSSetUncaughtExceptionHandler { exception in
+            let stack = exception.callStackSymbols.prefix(8).joined(separator: " | ")
+            let info = "\(exception.name.rawValue)：\(exception.reason ?? "无原因")；栈：\(stack)"
+            let store = UserDefaults.standard
+            store.set(info, forKey: "duylCrashInfo")
+            store.synchronize()
+        }
         return true
     }
     func applicationWillTerminate(_ application: UIApplication) {

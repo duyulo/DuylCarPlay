@@ -24,6 +24,10 @@
 15. **只借规格、不抄代码**：底座 CarWithin 为 AGPL-3.0-only，私有自测可以，对外分发/网络服务须提供对应源码。OpenXPlay/Crelay/百度实现只作规格对照。
 16. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.9.7（build 80）· 2026-12-16
+
+- 发微信语音应用崩溃修复（1.9.6 实车：画面已恢复，首次语音 SETUP 静音保活正常不再循环拆流，第二次 SETUP 启动采集后日志戛然而止、重启打「上次退出非干净」，屏幕断开）：崩溃点未确证（日志异步落盘、崩溃丢尾段），嫌疑分级——①采集启动全程在主线程同步执行（setCategory/setActive/engine.prepare/start），后台被微信唤起时阻塞或异常；②回声消除档（setVoiceProcessingEnabled）首选；③旧/新麦克风实例无状态机防重入，旧实例会话恢复可能干扰新实例；④静音保活定时器与真实包分处不同队列。修复防崩优先：①NativeMicrophone 显式状态机 idle→starting→capturing→stopped + generation，全部状态变更串行到专用 uplinkQueue，start/stop/权限回调/tap/配置变化/静音保活/真实包同队列，防重入、旧回调按 generation 丢弃；②采集启动移出主线程；③普通采集档优先（voiceChat普通→default普通→voiceChat+回声消除最后）；④每步同步写 UserDefaults 步骤标记 duylMicStep 并打日志，下次启动非干净退出时打出最后步骤；⑤NSSetUncaughtExceptionHandler 同步记录异常名/原因/调用栈前 8 行，下次启动打出；⑥会话恢复仅在无活跃采集时执行；⑦麦克风路径 force unwrap 清除（端口/converter/Opus 缓冲），tap 重装前先移除旧 tap，引擎先停再拆 tap。握手/type/触屏/硬键/音频下行/状态显示未动，仪表保持去除。
+
 ## 1.9.6（build 79）· 2026-12-16
 
 - 麦克风上行被 iPhone 立即 TEARDOWN 循环 + 微信语音被占用 + 经常断开修复（1.9.5 实车日志：SETUP type100 speechrecognition/telephony Opus 24k 后 0–200ms 即 TEARDOWN streams=[100]、约每 200ms 重新 SETUP、每轮喂回 0 包；微信发语音报「语音被其他应用占用」；进程在循环中途两次消失、无 stop 原因，身份重载后用户手动重启）：根因链——我方 playAndRecord 激活未带 mixWithOthers，打断了请求语音的微信本身，iOS 随即拆上行流并重试；采集输入路由=CarAudio（虚拟配件输入、即我方自己）而非手机麦克风本体；首个真实包永远赶不上拆流。修复：①静音保活——SETUP 即开上行 socket 并每 20ms 喂静音帧（Opus 静音编码帧、真实包 40ms 内让路），采集就绪前上行不空转；②采集与本地播放会话恒带 mixWithOthers，不打断请求语音的应用；③显式 setPreferredInput 内置麦克风并打可用输入/实际路由日志；④上行结束 1.5 秒后会话降回播放（后台保持继续）或 deactivate 通知其他应用，下一轮采集取消降级防类别每 200ms 翻转；⑤循环日志限频（采集中/会话/输入格式/停止行 2 秒一条，喂回包数>0 必打）降每轮开销；⑥SETUP 请求字段全量日志（input/dataPort/controlPort 形态）供判别；⑦干净退出标记 duylCleanExit，启动日志明示上次退出干净/非干净（崩溃/被杀/强退），判别经常断开是进程死还是会话停。SETUP 应答字段核对规格（Redline/DiPlay 已证形态：type/dataPort/controlPort/streamConnectionID，麦克风由请求 dataPort 标示），未改。仪表功能保持去除。
