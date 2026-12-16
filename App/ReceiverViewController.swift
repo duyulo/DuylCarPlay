@@ -521,6 +521,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
     private static let releasesURL = projectURL.appendingPathComponent("releases")
     private var lines: [String] = []
+    // 1.10.13: log state on its own serial queue, never main.
+    private let logQueue = DispatchQueue(label: "duyl.log", qos: .utility)
+    private var logUIPending = false
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -965,7 +968,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         logToggle.addAction(UIAction { [weak self] _ in
             mainLogView.isHidden.toggle()
             if !mainLogView.isHidden, let self {
-                mainLogView.text = self.lines.joined(separator: "\n")
+                mainLogView.text = self.logQueue.sync { self.lines.joined(separator: "\n") }
                 if !mainLogView.text.isEmpty {
                     mainLogView.scrollRangeToVisible(NSRange(location: mainLogView.text.utf16.count - 1, length: 1))
                 }
@@ -2333,29 +2336,40 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log("iOS 内存警告 · 投屏运行中 · 前台=\(state == .active)")
     }
 
-    @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
+    @objc private func copyLog() {
+        let snapshot = logQueue.sync { lines.joined(separator: "\n") }
+        UIPasteboard.general.string = snapshot
+    }
     private func log(_ message: String) {
         log(message, completion: nil)
     }
     private func log(_ message: String, completion: (() -> Void)?) {
-        // 1.10.12 crash guard: log() is called from many queues
-        // (EA stream, RTSP, audio); lines append/removeFirst and
-        // logView mutation raced and could corrupt the array /
-        // UIKit state during connect bursts (1.10.11 log died
-        // right after RECORD/modesChanged, no exception info).
-        // Serialize all log state on the main thread.
-        if !Thread.isMainThread {
-            DispatchQueue.main.async { [weak self] in self?.log(message, completion: completion) }
-            return
+        // 1.10.13: 1.10.12 serialized every log onto main and
+        // rebuilt logView per line; connect bursts saturated
+        // main and the process died with no exception (log
+        // stops mid-SETUP/handshake, restart ~1.5s later).
+        // Log state lives on logQueue; UI refresh coalesced
+        // to 4/s; file append already async in the store.
+        logQueue.async { [weak self] in
+            guard let self else { completion?(); return }
+            let timestamp = self.logClock.string(from: Date())
+            self.lines.append("\(timestamp)  \(message)")
+            if self.lines.count > 200 { self.lines.removeFirst(self.lines.count - 200) }
+            LocalDiagnosticLog.append("\(timestamp)  \(message)", completion: completion)
+            NSLog("[CarWithin] %@", message)
+            guard !self.logUIPending else { return }
+            self.logUIPending = true
+            self.logQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                self.logUIPending = false
+                let text = self.lines.joined(separator: "\n")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.logView.window != nil else { return }
+                    self.logView.text = text
+                    if !text.isEmpty { self.logView.scrollRangeToVisible(NSRange(location: text.utf16.count - 1, length: 1)) }
+                }
+            }
         }
-        let timestamp = logClock.string(from: Date())
-        lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
-        if logView.window != nil {
-            logView.text = lines.joined(separator: "\n")
-            if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }
-        }
-        LocalDiagnosticLog.append("\(timestamp)  \(message)", completion: completion)
-        NSLog("[CarWithin] %@", message)
     }
 }
 
@@ -3296,7 +3310,7 @@ extension ReceiverViewController {
         }
         logView.constraints.filter { $0.firstAttribute == .height }.forEach { $0.constant = 380 }
         controller.onAppear = { [unowned self] in
-            self.logView.text = self.lines.joined(separator: "\n")
+            self.logView.text = self.logQueue.sync { self.lines.joined(separator: "\n") }
             if !self.logView.text.isEmpty { self.logView.scrollRangeToVisible(NSRange(location: self.logView.text.utf16.count - 1, length: 1)) }
         }
         return controller

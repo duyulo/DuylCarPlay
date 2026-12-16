@@ -25,6 +25,10 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.13（build 96）· 2026-12-16
+
+- 修 1.10.12 SETUP 闪退：日志死在 GET /info 后/握手批中途、无异常、约1.5秒后重启。1.10.12 把全部日志串行到主线程且每条全量重建 logView，连接爆发期主线程饱和被系统杀。日志改独立串行队列（logQueue），UI 刷新合并为 4 次/秒，lines 只在该队列访问、复制日志同步快照；SETUP/GET /info/RECORD 分段步进标记。A type0/B VR窗口开关保留。
+
 ## 1.10.12（build 95）· 2026-12-16
 
 - 修 1.10.11 两模式连接闪退：日志多次非干净退出、死在 RECORD/modesChanged 后未到开麦、无异常记录。1.10.11 差异本身（方案开关/删矩阵）无崩溃点，定位为连接爆发期日志竞态——log() 被 EA 流/RTSP/音频多队列并发调用，lines 数组 append/removeFirst 与 logView 修改无串行保护。log 全量串行到主线程；SETUP 去 state.media 强解包改 guard；auth-setup/SETUP 加步进标记，下次闪退能定位最后一步。A type0/B VR窗口手动开关保留。

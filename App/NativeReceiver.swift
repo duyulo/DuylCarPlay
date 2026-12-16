@@ -449,6 +449,7 @@ final class NativeReceiver {
                 return RTSPResponse(status: 455, reason: "Method Not Valid in This State")
             }
         case ("RECORD", _):
+            UserDefaults.standard.set("RECORD 处理中", forKey: "duylMicStep")
             guard state.media != nil else { throw ProtocolError.malformed(CWL("在 SETUP 前收到 RECORD")) }
             log(CWL("已接受 CarPlay RECORD，正在等待视频"))
             return RTSPResponse()
@@ -474,6 +475,7 @@ final class NativeReceiver {
             guard state.cipher == nil, let verify = state.verify else { throw ProtocolError.malformed(CWL("pair-verify 不可用")) }
             return RTSPResponse(body: try verify.handle(request.body), contentType: "application/pairing+tlv8")
         case ("GET", "/info"), ("POST", "/info"):
+            UserDefaults.standard.set("GET /info 处理中", forKey: "duylMicStep")
             let info = CarPlayInfo.build(configuration)
             return RTSPResponse(body: try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0),
                                 contentType: "application/x-apple-binary-plist")
