@@ -2736,7 +2736,7 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置→voiceChat+回声消除→default+系统输入），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
@@ -2757,7 +2757,7 @@ extension ReceiverViewController {
                 ]),
                 SettingsSection(CWL("麦克风因素"), footer: CWL("手动选手机麦克风时用会话模式+输入选择；自动测试轮换时模式/输入由组合决定，混音/静音保活/车机麦格式/编码因素始终生效。编码由 iPhone 请求决定，优先项仅记录。"), [
                     .control(CWL("会话模式"), icon: ("waveform", .systemPurple),
-                             savedChoice("duylMicSessionMode", items: ["default", "voiceChat", CWL("voiceChat+回声消除")]) { _ in }),
+                             savedChoice("duylMicSessionMode", items: ["default", "voiceChat"]) { _ in }),
                     .control(CWL("输入选择"), icon: ("mic.and.signal.meter.fill", .systemPurple),
                              savedChoice("duylMicInput", items: [CWL("内置麦克风"), CWL("系统默认")]) { _ in }),
                     .control(CWL("混音 mixWithOthers"), icon: ("speaker.wave.2.circle.fill", .systemPurple),
@@ -2826,7 +2826,7 @@ extension ReceiverViewController {
     }
 
     private var micLastGoodText: String {
-        let labels = ["车机麦克风", "手机麦 default+内置", "手机麦 voiceChat+内置", "手机麦 voiceChat+回声消除", "手机麦 default+系统输入"]
+        let labels = ["车机麦克风", "手机麦 default+内置", "手机麦 voiceChat+内置"]
         guard let id = UserDefaults.standard.object(forKey: "duylMicLastGood") as? Int, labels.indices.contains(id) else {
             return CWL("暂无（自动测试命中后记录）")
         }

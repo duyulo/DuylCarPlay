@@ -433,8 +433,8 @@ struct MicSettings {
     var sourceLabel: String { ["自动", "车机麦克风", "手机麦克风"][min(2, max(0, source))] }
     var effectiveCarRate: Int { carRate == 0 ? 16000 : carRate }
     var effectiveCarChannels: Int { carChannels == 0 ? 1 : carChannels }
-    static let carTriggerLabels = ["VR运行+MIC车机", "VR运行+MIC AEC左", "全部模块运行", "VR运行+MIC AEC右", "不触发（旧）"]
-    var carTriggerLabel: String { Self.carTriggerLabels[min(4, max(0, carTrigger))] }
+    static let carTriggerLabels = ["VR运行+MIC车机", "VR运行+MIC AEC左", "全部模块运行", "VR运行+MIC AEC右", "不触发（旧）", "含模块0全表", "headswap七模块", "VR首位+MIC手机"]
+    var carTriggerLabel: String { Self.carTriggerLabels[min(7, max(0, carTrigger))] }
 }
 
 /// One auto-test combination. Canonical order (evidence-based):
@@ -452,8 +452,6 @@ struct MicCombo: Equatable {
         MicCombo(id: 0, label: "车机麦克风", isCar: true, voiceChat: false, voiceProcessing: false, builtInInput: false),
         MicCombo(id: 1, label: "手机麦 default+内置", isCar: false, voiceChat: false, voiceProcessing: false, builtInInput: true),
         MicCombo(id: 2, label: "手机麦 voiceChat+内置", isCar: false, voiceChat: true, voiceProcessing: false, builtInInput: true),
-        MicCombo(id: 3, label: "手机麦 voiceChat+回声消除", isCar: false, voiceChat: true, voiceProcessing: true, builtInInput: true),
-        MicCombo(id: 4, label: "手机麦 default+系统输入", isCar: false, voiceChat: false, voiceProcessing: false, builtInInput: false),
     ]
     static func manualPhone(_ settings: MicSettings) -> MicCombo {
         let modeLabel = ["default", "voiceChat", "voiceChat+回声消除"][min(2, max(0, settings.sessionMode))]
@@ -476,6 +474,12 @@ struct MicCombo: Equatable {
                 if defaults.object(forKey: "duylMicLastGood") as? Int == 4 {
                     defaults.removeObject(forKey: "duylMicLastGood")
                 }
+            }
+            // 1.10.7: combos trimmed to three (car / default+built-in /
+            // voiceChat+built-in); clear last-good pointing at the
+            // deleted echo-cancel (3) / system-input (4) combos.
+            if let stale = defaults.object(forKey: "duylMicLastGood") as? Int, stale == 3 || stale == 4 {
+                defaults.removeObject(forKey: "duylMicLastGood")
             }
             let lastGood = defaults.object(forKey: "duylMicLastGood") as? Int
             var list = canonical
@@ -591,13 +595,13 @@ final class NativeMicrophone {
         guard rotating else { return settings.carTrigger }
         let d = UserDefaults.standard
         let cursor = d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? 0
-        return min(4, max(0, cursor))
+        return min(7, max(0, cursor))
     }
     private func advanceCarTriggerVariant() {
         guard rotating else { return }
         let d = UserDefaults.standard
         let cursor = d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? 0
-        d.set((cursor + 1) % 5, forKey: "duylMicCarTriggerCursor")
+        d.set((cursor + 1) % 8, forKey: "duylMicCarTriggerCursor")
     }
     private static let rotationLock = NSLock()
     private var combo: MicCombo { combos[min(comboIndex, max(0, combos.count - 1))] }
@@ -704,7 +708,7 @@ final class NativeMicrophone {
         guard silenceTimer == nil else { return }
         if format.isOpus, opusEncoder == nil { opusEncoder = try? NativeOpusEncoder(rate: rate) }
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
-        timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
+        timer.schedule(deadline: .now(), repeating: 0.02)
         timer.setEventHandler { [weak self] in
             guard let self, self.state == .starting || self.state == .capturing else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -1676,7 +1680,7 @@ final class MicAutoTester {
             let d = UserDefaults.standard
             let variant = min(4, max(0, d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? self.settings.carTrigger))
             Self.carMicTrigger?(variant, true)
-            self.onLog?("麦克风自动测试车机麦：已发 MODULE_STATUS 触发变体\(variant)「\(MicSettings.carTriggerLabels[variant])」，下次试变体\((variant + 1) % 5)")
+            self.onLog?("麦克风自动测试车机麦：已发 MODULE_STATUS 触发变体\(variant)「\(MicSettings.carTriggerLabels[variant])」，下次试变体\((variant + 1) % 8)")
             queue.asyncAfter(deadline: .now() + 3) {
                 Self.carMicTrigger?(variant, false)
                 if self.peak < 256 {

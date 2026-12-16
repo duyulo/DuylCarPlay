@@ -701,8 +701,13 @@ final class CarLifeSession {
     // VR=0 until a voice message, then VR=1 briefly; the head
     // unit never opened the ch5 mic lane (zero ch5 frames in
     // every log). Variant 4 keeps the old VR-idle behaviour.
-    private var moduleVRStatus: Int64 = 1
+    private var moduleVRStatus: Int64 = 0
     private var moduleMICStatus: Int64 = 0
+    /// 1.10.7: module table variant (0 eight / 1 incl module 0 /
+    /// 2 headswap seven / 3 VR-first order). OpenXPlay strings show
+    /// supportsModuleZero + moduleOrder experiments, so table
+    /// composition/order is a live factor, rotated per attempt.
+    private var moduleTableVariant = 0
     private var moduleAllRunning = false
     private var lastModuleResendAt: DispatchTime?
     private var moduleResendCount = 0
@@ -1044,17 +1049,23 @@ final class CarLifeSession {
     /// strings). Variant: 0 VR运行+MIC车机 / 1 VR运行+MIC AEC左 /
     /// 2 全部模块运行 / 3 VR运行+MIC AEC右 / 4 不触发(旧VR空闲).
     func requestCarMicTrigger(variant: Int, active: Bool) {
-        // 1.10.6: trigger updates the sustained module table;
-        // releasing a voice probe no longer drops VR to idle
-        // (OpenXPlay keeps all module states sent). Only the
-        // explicit variant 4 restores VR idle.
-        if active || variant == 4 {
+        // 1.10.7: VR running only during the uplink SETUP window.
+        // 1.10.6 sustained VR=1 put the Civic cluster into a
+        // permanent VR-listening state (mic icon + cancel button
+        // never cleared, user photo 2026-12-16). ch5 may only
+        // flow inside that listening window, so the probe is
+        // aligned with SETUP and released right after.
+        if active {
             moduleVRStatus = variant == 4 ? 0 : 1
-            moduleMICStatus = variant == 1 ? 3 : variant == 3 ? 4 : 0
+            moduleMICStatus = variant == 1 ? 3 : variant == 3 ? 4 : variant == 7 ? 1 : 0
             moduleAllRunning = variant == 2
+            moduleTableVariant = variant == 5 ? 1 : variant == 6 ? 2 : variant == 7 ? 3 : 0
+        } else {
+            moduleVRStatus = 0
+            moduleAllRunning = false
         }
         sendModuleStatus(force: true)
-        log?("车机麦触发：变体\(variant) active=\(active) MODULE_STATUS VR=\(moduleVRStatus) MIC=\(moduleMICStatus)\(moduleAllRunning ? " 全部运行" : "")（常驻，不随语音结束释放）")
+        log?("车机麦触发：变体\(variant) active=\(active) MODULE_STATUS VR=\(moduleVRStatus) MIC=\(moduleMICStatus)\(moduleAllRunning ? " 全部运行" : "")（VR 仅上行窗口运行，结束释放回空闲）")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
@@ -1084,7 +1095,10 @@ final class CarLifeSession {
         // Baidu layer previously sent 7 modules all-zero (music IDLE),
         // which can make the head unit keep hard keys to itself.
         _ = oxPayload
-        let modules: [Int64] = [1, 2, 3, 4, 5, 6, 8, 9]
+        let modules: [Int64] = moduleTableVariant == 1 ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+            : moduleTableVariant == 2 ? [1, 2, 3, 4, 6, 8, 9]
+            : moduleTableVariant == 3 ? [4, 6, 1, 2, 3, 5, 8, 9]
+            : [1, 2, 3, 4, 5, 6, 8, 9]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
             let status: Int64 = allRunning ? 1

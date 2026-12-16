@@ -25,6 +25,13 @@
 16. **车机麦靠常驻模块状态开通道**：OpenXPlay 从握手起全模块状态常驻（VR 运行）+ 周期重发，只在发语音时短暂 VR=1 车机不送 ch5（1.10.2–1.10.5 零 ch5 帧实测）。不要把 VR 改回空闲默认（变体 4 除外）。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.7（build 90）· 2026-12-16
+
+- 车机麦通道深挖：对照 OpenXPlay build461 strings 新增模块表变体轮换——变体 5 含模块 0 全表 [0–9]（supportsModuleZero 线索）、变体 6 headswap 七模块 [1,2,3,4,6,8,9]、变体 7 VR 首位顺序+MIC=手机（moduleOrder 线索），与原变体 0–4 共 8 变体自动轮换，常驻+周期重发不变。MD_INFO 字段与百度 packPhoneInfo 对照无确证缺项（token/device 字段号无证据，不编造）。
+- 麦克风组合精简为三组（用户令）：车机麦、手机麦 default+内置、手机麦 voiceChat+内置；删除回声消除与系统输入两组，自动测试/轮换/设置同步，旧 lastGood 指向已删组合迁移清除。
+- 手机麦静音保活首包改为 SETUP 即发（原延迟 20ms），防 iPhone 在首包前拆流。
+- VR 改回仅上行 SETUP 窗口置运行、结束释放回空闲：1.10.6 常驻 VR=1 把仪表置于语音识别聆听态（图标+「取消」不消失，用户实车照片）；ch5 若只在聆听窗口送数据，探测与 SETUP 对齐。模块表常驻发送与周期重发保留（VR 空闲态）。
+
 ## 1.10.6（build 89）· 2026-12-16
 
 - 车机麦按 OpenXPlay build461 规格移植（只借规格）：全模块状态从握手起常驻发送（initialModules/all_modules，VR=运行、MIC=车机），不再只在发语音时短暂触发 800ms 后释放；认证后每 3 秒周期重发模块表（activeModulesResend 对齐，节奏为我方选择、OpenXPlay 字符串无数值）；触发变体只改常驻表，变体 4 才恢复 VR 空闲。ch5 任意 id 都按 PCM 消费（原只认列举 id），首 3 帧打 id/len/stamp/帧头判别；车机小 id 0x26 模块状态查询应答常驻模块表。车机麦无声时打 OpenXPlay 同款提示（断开车机蓝牙重试），每会话一次。含 1.10.5 全部修复。
