@@ -81,6 +81,16 @@ final class CarPlayMediaSession {
                     let phoneMicEnabled = UserDefaults.standard.object(forKey: "duylPhoneMicrophone") as? Bool ?? true
                     let microphonePort = requestsMicrophone && phoneMicEnabled ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
                     if requestsMicrophone {
+                        // 1.9.6: full request shape for TEARDOWN
+                        // diagnosis (input flag vs dataPort only).
+                        let shape = stream.keys.sorted().map { key -> String in
+                            let value = stream[key]
+                            if let number = value as? NSNumber { return "\(key)=\(number)" }
+                            if let text = value as? String { return "\(key)=\(text)" }
+                            if let flag = value as? Bool { return "\(key)=\(flag)" }
+                            return key
+                        }.joined(separator: ", ")
+                        onLog?("麦克风上行 SETUP 字段：\(shape)")
                         onLog?(CWL("iPhone 请求麦克风上行：{1} {2} {3} Hz，手机麦克风{4}",
                                    [audioType, String(describing: format.name), String(describing: format.sampleRate),
                                     phoneMicEnabled ? CWL("已开启，启动采集") : CWL("开关已关，不采集")]))

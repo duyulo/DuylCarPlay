@@ -160,7 +160,10 @@ final class CarPlayAudio {
                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || audioRoute == 2
                 var options: AVAudioSession.CategoryOptions = (Self.hasSpeakerOverride || audioRoute == 2) ? [.defaultToSpeaker] : []
                 if audioRoute != 2 { options.insert(.allowBluetoothA2DP) }
-                if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+                // 1.9.6: never interrupt the app that asked for
+                // speech (WeChat voice occupied) — mix always when
+                // a microphone uplink exists or keep-alive holds.
+                if BackgroundKeepAlive.holdsAudioSession || microphone != nil { options.insert(.mixWithOthers) }
                 let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
                 if session.category != category || session.mode != .default || session.categoryOptions != options {
                     try session.setCategory(category, mode: .default, options: options)
@@ -424,6 +427,25 @@ private final class NativeMicrophone {
     private static var consecutiveFailures = 0
     private static var lastBackoffLogAt = 0.0
     private static var permissionLogged = false
+    // 1.9.6: the iPhone tears the uplink down ~0-200 ms after
+    // SETUP and re-SETUPs in a loop (real-car log 2026-12-16:
+    // every cycle fed 0 packets). Silence keepalive from SETUP,
+    // log rate limiting, and a delayed session restore below
+    // attack the loop and its churn; the process also died
+    // mid-loop twice with no stop reason (watchdog/jetsam
+    // suspect), so per-cycle work must stay cheap.
+    private var silenceTimer: Timer?
+    private var silencePayload: Data?
+    private var silencePackets = 0
+    private var lastRealPacketAt = 0.0
+    private static var lastCycleLogAt = 0.0
+    private static var pendingSessionRestore: DispatchWorkItem?
+    private static func cycleLogDue() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastCycleLogAt >= 2 else { return false }
+        lastCycleLogAt = now
+        return true
+    }
     var onLog: ((String) -> Void)?
     var onState: ((Bool, String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
@@ -433,6 +455,11 @@ private final class NativeMicrophone {
     }
     func start() {
         guard active else { return }
+        // 1.9.6: uplink socket + silence keepalive start at SETUP,
+        // before permission/capture: the phone tore the stream
+        // down before the first real packet could ever be sent.
+        if !connectionStarted { connection.start(queue: .main); connectionStarted = true }
+        startSilenceKeepalive()
         #if os(iOS)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
@@ -451,6 +478,40 @@ private final class NativeMicrophone {
         onLog?(CWL("麦克风采集需要使用 iPhone/iPad 目标"))
         #endif
     }
+    /// 20 ms silent frames until real capture packets flow (and
+    /// whenever capture stalls >40 ms), so the phone always sees
+    /// a live uplink from SETUP onward. Main-thread only, like
+    /// send(); the packetizer counter stays single-threaded.
+    private func startSilenceKeepalive() {
+        guard silenceTimer == nil else { return }
+        if format.isOpus, opusEncoder == nil { opusEncoder = try? NativeOpusEncoder(rate: rate) }
+        let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
+            guard let self, self.active else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastRealPacketAt >= 0.04 else { return }
+            if self.silencePayload == nil {
+                let silencePCM = Data(count: self.rate / 50 * 2)
+                if self.format.isOpus {
+                    // Never send raw PCM on an Opus stream; retry
+                    // next tick while the encoder primes.
+                    guard let encoder = self.opusEncoder,
+                          let encoded = try? encoder.encode(silencePCM) else { return }
+                    self.silencePayload = encoded
+                } else {
+                    self.silencePayload = silencePCM
+                }
+            }
+            guard let payload = self.silencePayload,
+                  let wire = try? self.packetizer.seal(payload, frames: UInt32(self.rate / 50)) else { return }
+            self.silencePackets += 1
+            if self.silencePackets == 1 {
+                self.onLog?("手机麦克风静音保活已开始（采集就绪前先喂静音包，防 iPhone 立即拆流）")
+            }
+            self.connection.send(content: wire, completion: .contentProcessed { _ in })
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        silenceTimer = timer
+    }
     private static func describe(_ format: AVAudioFormat) -> String {
         "\(Int(format.sampleRate))Hz \(format.channelCount)ch common=\(format.commonFormat.rawValue) interleaved=\(format.isInterleaved)"
     }
@@ -460,6 +521,7 @@ private final class NativeMicrophone {
     }
     private func beginCapture() {
         guard active, !capturing else { return }
+        Self.pendingSessionRestore?.cancel(); Self.pendingSessionRestore = nil
         // Backoff: a failing uplink is re-requested every ~200 ms;
         // do not re-run full setup (or flood the log) each time.
         // The next SETUP after the window retries for real.
@@ -503,7 +565,9 @@ private final class NativeMicrophone {
                 try startCaptureAttempt(label: attempt.label, voiceChat: attempt.voiceChat, voiceProcessing: attempt.voiceProcessing)
                 Self.consecutiveFailures = 0
                 capturing = true
-                onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
+                if Self.cycleLogDue() {
+                    onLog?(CWL("手机麦克风采集中：{1} {2} Hz 单声道，20ms/包喂回 CarPlay 会话", [String(describing: format.name), String(describing: rate)]))
+                }
                 onState?(true, CWL("{1} {2} Hz", [String(describing: format.name), String(describing: rate)]))
                 return
             } catch {
@@ -526,14 +590,26 @@ private final class NativeMicrophone {
         // playAndRecord.
         let session = AVAudioSession.sharedInstance()
         let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+        // 1.9.6: mixWithOthers always. Without it our
+        // playAndRecord activation interrupts the very app that
+        // asked for speech (WeChat: 「语音被其他应用占用」) and
+        // iOS then tears the uplink down and re-SETUPs in a loop.
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .mixWithOthers]
         if route == 2 { options.insert(.defaultToSpeaker) }
-        if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
         try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default, options: options)
         try? session.setPreferredSampleRate(Double(rate))
         try? session.setPreferredIOBufferDuration(0.02)
+        // Capture the phone's own microphone, not the virtual
+        // CarAudio accessory input (real-car log: 输入路由=
+        // CarAudio, i.e. ourselves — a loop with no real mic).
+        let available = session.availableInputs ?? []
+        if let builtIn = available.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtIn)
+        }
         try session.setActive(true)
-        onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
+        if Self.cycleLogDue() {
+            onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))，可用输入=\(available.map { $0.portType.rawValue }.joined(separator: ","))")
+        }
         if voiceProcessing, #available(iOS 13.0, *) {
             do { try engine.inputNode.setVoiceProcessingEnabled(true) }
             catch { onLog?(CWL("麦克风回声消除不可用，普通采集：{1}", [String(describing: error.localizedDescription)])) }
@@ -541,7 +617,9 @@ private final class NativeMicrophone {
         #endif
         engine.prepare()
         let input = engine.inputNode.outputFormat(forBus: 0)
-        onLog?("麦克风输入格式（档位 \(label)）：\(Self.describe(input))")
+        if Self.cycleLogDue() {
+            onLog?("麦克风输入格式（档位 \(label)）：\(Self.describe(input))")
+        }
         guard input.sampleRate > 0, input.channelCount > 0 else {
             throw ProtocolError.malformed(CWL("麦克风输入格式无效 \(Self.describe(input))"))
         }
@@ -643,6 +721,7 @@ private final class NativeMicrophone {
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
                 sentPackets += 1
+                lastRealPacketAt = ProcessInfo.processInfo.systemUptime
                 if sentPackets == 1 || sentPackets % 250 == 0 {
                     onLog?(CWL("手机麦克风已喂回 {1} 包（{2} Hz {3}）", [String(describing: sentPackets), String(describing: rate), String(describing: format.name)]))
                 }
@@ -657,13 +736,43 @@ private final class NativeMicrophone {
     }
     func stop() {
         guard active else { return }; active = false
+        silenceTimer?.invalidate(); silenceTimer = nil
         teardownEngine()
         connection.cancel(); pending.removeAll()
         if capturing {
             capturing = false
-            onLog?(CWL("手机麦克风已停止，本轮喂回 {1} 包", [String(describing: sentPackets)]))
+            if sentPackets > 0 || Self.cycleLogDue() {
+                onLog?(CWL("手机麦克风已停止，本轮喂回 {1} 包（静音保活 {2} 包）", [String(describing: sentPackets), String(describing: silencePackets)]))
+            }
             onState?(false, CWL("已停止"))
+            Self.scheduleSessionRestore(onLog: onLog)
         }
+    }
+    /// 1.9.6: after the uplink ends, hand the audio session back
+    /// (playback+mix for the keep-alive, or deactivate notifying
+    /// others) so WeChat etc. can record again. Delayed 1.5 s
+    /// and cancelled by the next capture, so the SETUP/TEARDOWN
+    /// loop does not flip the category every 200 ms.
+    private static func scheduleSessionRestore(onLog: ((String) -> Void)?) {
+        pendingSessionRestore?.cancel()
+        let work = DispatchWorkItem {
+            pendingSessionRestore = nil
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            guard session.category == .playAndRecord else { return }
+            if BackgroundKeepAlive.holdsAudioSession {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? session.setActive(true)
+                onLog?("麦克风会话已降回播放（后台保持继续），不再占用麦克风")
+            } else {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                onLog?("麦克风会话已释放并通知其他应用")
+            }
+            #endif
+        }
+        pendingSessionRestore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 }
 

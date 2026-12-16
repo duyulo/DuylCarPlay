@@ -59,6 +59,22 @@ struct CarWithinShortcuts: AppShortcutsProvider {
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // 1.9.6: clean-exit marker. The process died mid
+        // mic SETUP/TEARDOWN loop twice with no stop reason in
+        // the log; this distinguishes crash/kill from a normal
+        // stop on the next launch.
+        let defaults = UserDefaults.standard
+        let wasClean = defaults.object(forKey: "duylCleanExit") as? Bool ?? true
+        let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss.SSS"
+        LocalDiagnosticLog.append("\(clock.string(from: Date()))  应用启动：上次退出\(wasClean ? "干净" : "非干净（崩溃/被系统杀/强退）")")
+        defaults.set(false, forKey: "duylCleanExit")
+        return true
+    }
+    func applicationWillTerminate(_ application: UIApplication) {
+        UserDefaults.standard.set(true, forKey: "duylCleanExit")
+    }
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let configuration = UISceneConfiguration(name: "Receiver", sessionRole: connectingSceneSession.role)
