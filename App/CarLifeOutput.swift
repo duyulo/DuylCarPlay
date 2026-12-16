@@ -52,8 +52,8 @@ final class CarLifeOutput {
     /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
-    func requestCarMicTrigger(variant: Int, active: Bool) {
-        queue.async { [weak self] in self?.session?.requestCarMicTrigger(variant: variant, active: active) }
+    func setCarMicOpen(_ open: Bool) {
+        queue.async { [weak self] in self?.session?.setCarMicOpen(open) }
     }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
@@ -693,24 +693,12 @@ final class CarLifeSession {
     private var lastPromptAt: DispatchTime?
     private var audioFramesSent = 0, audioDropped = 0
     private var lastHeartbeatAt: DispatchTime?
-    // 1.10.6 OpenXPlay 车机麦规格: all module states from the
-    // handshake onward (initialModules/all_modules, "Automatic:
-    // currently sending all module states"), VR running sustained
-    // instead of only during an 800 ms voice probe, plus periodic
-    // active-module resend (activeModulesResend). Ours reported
-    // VR=0 until a voice message, then VR=1 briefly; the head
-    // unit never opened the ch5 mic lane (zero ch5 frames in
-    // every log). Variant 4 keeps the old VR-idle behaviour.
-    private var moduleVRStatus: Int64 = 0
-    private var moduleMICStatus: Int64 = 0
-    /// 1.10.7: module table variant (0 eight / 1 incl module 0 /
-    /// 2 headswap seven / 3 VR-first order). OpenXPlay strings show
-    /// supportsModuleZero + moduleOrder experiments, so table
-    /// composition/order is a live factor, rotated per attempt.
-    private var moduleTableVariant = 0
-    private var moduleAllRunning = false
-    private var lastModuleResendAt: DispatchTime?
-    private var moduleResendCount = 0
+    // 1.10.8 (三方分析定版): MODULE_STATUS is only the navi
+    // module table 1..6 with 4/5 = 0. The car mic lane opens
+    // via ch1 65572 / closes via 65571 around the uplink
+    // window; sustained VR=1 (1.10.6) pinned the cluster in
+    // VR-listening, resend/rotation never opened ch5.
+    private var carMicOpen = false
     private var carMicFramesSeen = 0
     // Crelay 会话层等 CarPlay 推流后再答 MATCH：streamReady = 首帧
     // 已到；pendingHandshake 挂起握手直到推流到达。
@@ -946,12 +934,11 @@ final class CarLifeSession {
             noteCarMicFrame(message)
             onCarMicPCM?(message.payload, message.channel, message.id)
         case 0x26:
-            // Small-id module-status space: answer with the
-            // sustained module table (OpenXPlay
-            // replyWithSupportedModule). Log payload for spec.
+            // Small-id module-status space: reply supported only
+            // (OpenXPlay replyWithSupportedModule).
             log?("车机模块状态查询 0x26 len=\(message.payload.count) payload=" +
                  message.payload.prefix(32).map { String(format: "%02x", $0) }.joined() +
-                 "，应答 MODULE_STATUS VR=\(moduleVRStatus) MIC=\(moduleMICStatus)")
+                 "，应答 MODULE_STATUS（supported，模块表 1..6，4/5=0）")
             sendModuleStatus(force: true)
         default:
             if message.channel == 5 {
@@ -1039,33 +1026,23 @@ final class CarLifeSession {
         deviceSent = true
     }
 
-    /// 1.10.2: car-mic trigger. Baidu constants (apollo-DuerOS):
-    /// VR module 4 status 0 idle / 1 running(recording) / 2 mic
-    /// not supported; MIC module 6 status 0 use vehicle mic /
-    /// 1 use mobile mic / 2 not supported / 3 vehicle AEC mic
-    /// left / 4 AEC right. We always reported VR=0 idle, so the
-    /// head unit never sent ch5 PCM (1.10.0 log: 3 s no ch5).
-    /// OpenXPlay resends active module states (activeModulesResend
-    /// strings). Variant: 0 VR运行+MIC车机 / 1 VR运行+MIC AEC左 /
-    /// 2 全部模块运行 / 3 VR运行+MIC AEC右 / 4 不触发(旧VR空闲).
-    func requestCarMicTrigger(variant: Int, active: Bool) {
-        // 1.10.7: VR running only during the uplink SETUP window.
-        // 1.10.6 sustained VR=1 put the Civic cluster into a
-        // permanent VR-listening state (mic icon + cancel button
-        // never cleared, user photo 2026-12-16). ch5 may only
-        // flow inside that listening window, so the probe is
-        // aligned with SETUP and released right after.
-        if active {
-            moduleVRStatus = variant == 4 ? 0 : 1
-            moduleMICStatus = variant == 1 ? 3 : variant == 3 ? 4 : variant == 7 ? 1 : 0
-            moduleAllRunning = variant == 2
-            moduleTableVariant = variant == 5 ? 1 : variant == 6 ? 2 : variant == 7 ? 3 : 0
-        } else {
-            moduleVRStatus = 0
-            moduleAllRunning = false
+    /// 1.10.8: car mic open/close (三方定版). Uplink SETUP
+    /// -> ch1 65572 opens the head-unit mic lane (ch5 PCM
+    /// follows); combo end / switch / stop -> 65571 closes.
+    /// Silent (no ch5) -> resend the open frame once.
+    /// Payload form unconfirmed in Baidu docs: empty payload,
+    /// type 3 via send(); log says so plainly.
+    func setCarMicOpen(_ open: Bool) {
+        if open, carMicOpen {
+            // Silent retry: resend open frame (两席定案).
+            let sent = send(1, 65572)
+            log?("车机麦开麦 65572 重发（silent 重试）：ch1 空载荷 type3，发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            return
         }
-        sendModuleStatus(force: true)
-        log?("车机麦触发：变体\(variant) active=\(active) MODULE_STATUS VR=\(moduleVRStatus) MIC=\(moduleMICStatus)\(moduleAllRunning ? " 全部运行" : "")（VR 仅上行窗口运行，结束释放回空闲）")
+        guard open != carMicOpen else { return }
+        carMicOpen = open
+        let sent = send(1, open ? 65572 : 65571)
+        log?("车机麦\(open ? "开麦 65572" : "关麦 65571")：ch1 空载荷 type3（载荷形态无确证），发送\(sent ? "成功" : "失败（无 ch1 通道）")")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
@@ -1076,35 +1053,17 @@ final class CarLifeSession {
                  message.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
         }
     }
-    /// MODULE_STATUS 0x10026: cnt=7, (moduleID,statusID) pairs per headswap
-    /// CarLife 2.0 handshake doc (major>=2); 44-byte body.
-    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false,
-                                  vrStatus: Int64? = nil, micStatus: Int64? = nil,
-                                  allRunning: Bool? = nil) {
-        let vrStatus = vrStatus ?? moduleVRStatus
-        let micStatus = micStatus ?? moduleMICStatus
-        let allRunning = allRunning ?? moduleAllRunning
+    /// MODULE_STATUS 0x10026: module table 1..6, 4/5 = 0
+    /// (两席定案); navigation (2) and music (3) RUNNING so
+    /// the head unit forwards hard keys (1.8.7). No periodic
+    /// resend, no variant rotation, VR/MIC never running.
+    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false) {
         guard active, force || profile != nil else { return }
-        // 1.6.4 A: OpenXPlay 8 modules [1,2,3,4,5,6,8,9], dynamic status
-        // (module 1 = direction, 2/3 = booleans; exact values unconfirmed,
-        // 1 = active assumed). Ours: 7 modules all-zero, no module 5.
-        // 1.8.7: report the full 8-module set on every layer with
-        // navigation (2) and music (3) RUNNING. Baidu module states:
-        // 1 phone, 2 navi, 3 music, 4 VR, 5 connect, 6 mic, 8 cruise,
-        // 9 cruise-follow; status 1 = running for navi/music. The
-        // Baidu layer previously sent 7 modules all-zero (music IDLE),
-        // which can make the head unit keep hard keys to itself.
         _ = oxPayload
-        let modules: [Int64] = moduleTableVariant == 1 ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-            : moduleTableVariant == 2 ? [1, 2, 3, 4, 6, 8, 9]
-            : moduleTableVariant == 3 ? [4, 6, 1, 2, 3, 5, 8, 9]
-            : [1, 2, 3, 4, 5, 6, 8, 9]
+        let modules: [Int64] = [1, 2, 3, 4, 5, 6]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = allRunning ? 1
-                : module == 4 ? vrStatus
-                : module == 6 ? micStatus
-                : (module == 2 || module == 3) ? 1 : 0
+            let status: Int64 = (module == 2 || module == 3) ? 1 : 0
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
@@ -1262,21 +1221,6 @@ final class CarLifeSession {
             promptInitSent = false; lastPromptAt = nil
             send(4, 262146)
             log?(CWL("有线音频：提示音静默 0.8 秒，NAV_TTS_END 关闭提示通道"))
-        }
-        // 1.10.6 activeModulesResend: re-send the sustained
-        // module table every 3 s once authenticated, so a head
-        // unit that missed the handshake batch still opens the
-        // VR mic lane. Cadence is ours (OpenXPlay's is not in
-        // strings); log first + every 10th to avoid spam.
-        if authenticated,
-           lastModuleResendAt == nil
-            || now - lastModuleResendAt!.uptimeNanoseconds >= 3_000_000_000 {
-            lastModuleResendAt = DispatchTime.now()
-            moduleResendCount += 1
-            sendModuleStatus(force: true)
-            if moduleResendCount == 1 || moduleResendCount % 10 == 0 {
-                log?("模块状态周期重发 #\(moduleResendCount)：VR=\(moduleVRStatus) MIC=\(moduleMICStatus)\(moduleAllRunning ? " 全部运行" : "")（activeModulesResend 对齐）")
-            }
         }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }

@@ -418,7 +418,6 @@ struct MicSettings {
     var carRate: Int // 0 自动(16k) / 16000 / 24000 / 48000
     var carChannels: Int // 0 自动(单) / 1 / 2
     var encoding: Int // 0 按 iPhone 请求 / 1 优先 Opus / 2 优先 PCM（请求决定，见日志）
-    var carTrigger: Int // 1.10.2 车机麦触发变体 0 VR运行+MIC车机/1 AEC左/2 全部运行/3 AEC右/4 不触发
     static func load() -> MicSettings {
         let d = UserDefaults.standard
         func int(_ key: String, _ fallback: Int) -> Int { d.object(forKey: key) as? Int ?? fallback }
@@ -427,14 +426,21 @@ struct MicSettings {
                            sessionMode: int("duylMicSessionMode", 0), input: int("duylMicInput", 0),
                            mixWithOthers: bool("duylMicMix", true), silenceKeepalive: bool("duylMicSilence", true),
                            carRate: int("duylMicCarRate", 0), carChannels: int("duylMicCarChannels", 0),
-                           encoding: int("duylMicEncoding", 0),
-                           carTrigger: int("duylMicCarTrigger", 0))
+                           encoding: int("duylMicEncoding", 0))
     }
     var sourceLabel: String { ["自动", "车机麦克风", "手机麦克风"][min(2, max(0, source))] }
-    var effectiveCarRate: Int { carRate == 0 ? 16000 : carRate }
-    var effectiveCarChannels: Int { carChannels == 0 ? 1 : carChannels }
-    static let carTriggerLabels = ["VR运行+MIC车机", "VR运行+MIC AEC左", "全部模块运行", "VR运行+MIC AEC右", "不触发（旧）", "含模块0全表", "headswap七模块", "VR首位+MIC手机"]
-    var carTriggerLabel: String { Self.carTriggerLabels[min(7, max(0, carTrigger))] }
+    // 1.10.8: variant = rate x channels, persisted once a
+    // car-mic hit proves the format (嬴政); explicit setting wins.
+    var effectiveCarRate: Int {
+        if carRate != 0 { return carRate }
+        let detected = UserDefaults.standard.object(forKey: "duylMicCarDetectedRate") as? Int ?? 0
+        return detected > 0 ? detected : 16000
+    }
+    var effectiveCarChannels: Int {
+        if carChannels != 0 { return carChannels }
+        let detected = UserDefaults.standard.object(forKey: "duylMicCarDetectedChannels") as? Int ?? 0
+        return detected > 0 ? detected : 1
+    }
 }
 
 /// One auto-test combination. Canonical order (evidence-based):
@@ -580,29 +586,15 @@ final class NativeMicrophone {
     // (last-good first). The old index cursor overrode the
     // last-good ordering, so every round re-paid failed combos.
     private static var rotationCursorID: Int?
-    /// Trigger variants confirmed no-ch5 this app session:
-    /// never wait on them again (800 ms probe only once).
-    private static var confirmedNoCh5Variants: Set<Int> = []
+    /// Car mic confirmed silent this app session: probe
+    /// once (800 ms), then skip the wait on later rounds.
+    private static var carMicConfirmedSilent = false
     private static var carMicSilentHintLogged = false
-    /// 1.10.2: set by NativeReceiver; sends MODULE_STATUS
-    /// VR-running trigger so the head unit streams ch5 mic PCM.
-    static var carMicTrigger: ((Int, Bool) -> Void)?
-    private var carTriggerVariant = 0
-    private var carTriggerActive = false
-    /// Variant for this car attempt: auto-test rotates variants
-    /// across attempts (persisted cursor); manual uses setting.
-    private func nextCarTriggerVariant() -> Int {
-        guard rotating else { return settings.carTrigger }
-        let d = UserDefaults.standard
-        let cursor = d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? 0
-        return min(7, max(0, cursor))
-    }
-    private func advanceCarTriggerVariant() {
-        guard rotating else { return }
-        let d = UserDefaults.standard
-        let cursor = d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? 0
-        d.set((cursor + 1) % 8, forKey: "duylMicCarTriggerCursor")
-    }
+    /// 1.10.8: set by NativeReceiver; ch1 65572 open /
+    /// 65571 close around the uplink window (三方定版).
+    static var carMicOpen: ((Bool) -> Void)?
+    private var carMicIsOpen = false
+    private var carMicResent = false
     private static let rotationLock = NSLock()
     private var combo: MicCombo { combos[min(comboIndex, max(0, combos.count - 1))] }
     private static var activeCaptures = 0
@@ -673,10 +665,10 @@ final class NativeMicrophone {
         if combo.isCar {
             state = .capturing
             markStep("车机麦等待 ch5 数据")
-            carTriggerVariant = nextCarTriggerVariant()
-            carTriggerActive = true
-            Self.carMicTrigger?(carTriggerVariant, true)
-            onLog?("车机麦克风：已发 MODULE_STATUS 触发变体\(carTriggerVariant)「\(MicSettings.carTriggerLabels[carTriggerVariant])」（VR=运行），不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），800ms 无 ch5 数据判失败切手机组合（触发保持后台监听，迟到 ch5 切回）")
+            carMicIsOpen = true
+            carMicResent = false
+            Self.carMicOpen?(true)
+            onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），800ms 无 ch5 数据重发开麦帧并切手机组合")
             return
         }
         #if os(iOS)
@@ -795,6 +787,12 @@ final class NativeMicrophone {
                 if (0...4).contains(self.combo.id) {
                     UserDefaults.standard.set(self.combo.id, forKey: "duylMicLastGood")
                 }
+                if self.combo.isCar {
+                    // Variant proven: persist rate x channels.
+                    UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
+                    UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")
+                    Self.carMicConfirmedSilent = false
+                }
                 Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
                 self.onLog?("麦克风自动测试命中组合：「\(self.combo.label)」（真实包 \(real)，峰值电平 \(peak)/32768，已记为上次成功组合）")
                 let detail = "「\(self.combo.label)」已喂回 \(self.sentPackets) 包"
@@ -808,11 +806,11 @@ final class NativeMicrophone {
             // a variant already confirmed no-ch5 this session
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
-            let carProbe = Self.confirmedNoCh5Variants.contains(self.carTriggerVariant) ? 0.0 : 0.8
+            let carProbe = Self.carMicConfirmedSilent ? 0.0 : 0.8
             let limit = self.combo.isCar && real == 0 ? carProbe : (real >= 25 && peak < Self.hitPeakThreshold ? 1.2 : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
-                    ? "800ms 无 ch5 数据（车机未送/未触发 VR，触发保持后台监听）"
+                    ? "800ms 无 ch5 数据（车机未送，已重发开麦帧）"
                     : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "1.2 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
                 self.advanceCombo(reason: reason)
             }
@@ -824,23 +822,21 @@ final class NativeMicrophone {
     /// capture is torn down first; car combo never held a session.
     private func advanceCombo(reason: String) {
         guard state != .stopped else { return }
-        if carTriggerActive, combo.isCar, carFrames == 0 {
-            // 1.10.3: keep VR trigger on in background; late ch5
-            // switches back to car combo. Variant confirmed
-            // no-ch5 this session, never waited on again.
-            Self.confirmedNoCh5Variants.insert(carTriggerVariant)
-            advanceCarTriggerVariant()
-            onLog?("车机麦触发变体\(carTriggerVariant) 本会话确认无 ch5，后续不再等待，下次车机尝试试变体\(nextCarTriggerVariant())「\(MicSettings.carTriggerLabels[nextCarTriggerVariant()])」；触发保持后台监听")
-            // 1.10.6 OpenXPlay silent-mic hint: car mic silent
-            // can mean the iPhone is still on the car's
-            // Bluetooth; surface it once per session.
+        if carMicIsOpen, combo.isCar, carFrames == 0 {
+            // Silent: resend open frame + Bluetooth HFP hint
+            // (两席定案), then close before switching combo.
+            Self.carMicConfirmedSilent = true
+            if !carMicResent { carMicResent = true; Self.carMicOpen?(true) }
+            onLog?("车机麦本会话确认无 ch5，后续不再等待探测")
             if !Self.carMicSilentHintLogged {
                 Self.carMicSilentHintLogged = true
-                onLog?("车机麦克风无声提示（OpenXPlay 同款判别）：若连发语音仍无 ch5 数据，断开 iPhone 与车机蓝牙后重试")
+                onLog?("车机麦克风无声提示：蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
             }
-        } else if carTriggerActive {
-            Self.carMicTrigger?(carTriggerVariant, false)
-            carTriggerActive = false
+            Self.carMicOpen?(false)
+            carMicIsOpen = false
+        } else if carMicIsOpen {
+            Self.carMicOpen?(false)
+            carMicIsOpen = false
         }
         onLog?("麦克风组合「\(combo.label)」结束判别：真实包 \(sentPackets - packetsAtComboStart)，峰值电平 \(comboPeak)/32768，tap buffer \(tapBuffers)（丢弃 \(tapDropped)），转换输出 \(converterOutFrames) 帧")
         teardownEngine()
@@ -900,11 +896,31 @@ final class NativeMicrophone {
         }
         if settings.silenceKeepalive { state = .capturing } else { stopOnQueue() }
     }
-    /// 1.9.9: head-unit mic PCM (CarLife ch5 VR / 0x24). Payload
-    /// assumed s16le at the configured rate/channels (auto =
-    /// 16 kHz mono, Baidu VR form); downmix + linear resample to
-    /// the uplink rate, 20 ms packets. Counted/logged even when
-    /// the current combo is phone, so a car test shows data.
+    /// Lane fold (嬴政): interleaved stereo may carry signal
+    /// on one lane only (AEC reference on the other); averaging
+    /// halves it. Pick the louder lane per frame instead.
+    static func foldLanes(_ data: Data, channels: Int) -> [Int16] {
+        let frameBytes = channels * 2
+        guard channels > 0, data.count >= frameBytes else { return [] }
+        var mono: [Int16] = []
+        mono.reserveCapacity(data.count / frameBytes)
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for frame in 0..<(data.count / frameBytes) {
+                var best = 0
+                for ch in 0..<channels {
+                    let i = frame * frameBytes + ch * 2
+                    let value = Int(Int16(bitPattern: UInt16(bytes[i]) | UInt16(bytes[i + 1]) << 8))
+                    if abs(value) > abs(best) { best = value }
+                }
+                mono.append(Int16(clamping: best))
+            }
+        }
+        return mono
+    }
+    /// 1.9.9: head-unit mic PCM (CarLife ch5 / 0x24), s16le at
+    /// the configured/detected rate+channels; lane fold +
+    /// linear resample to the uplink rate, 20 ms packets.
     func feedCarPCM(_ data: Data, channel: Int, id: Int) {
         uplinkQueue.async { [weak self] in
             guard let self else { return }
@@ -912,21 +928,10 @@ final class NativeMicrophone {
             let channels = self.settings.effectiveCarChannels
             let frameBytes = channels * 2
             guard data.count >= frameBytes else { return }
-            var mono: [Int16] = []
-            mono.reserveCapacity(data.count / frameBytes)
-            data.withUnsafeBytes { raw in
-                let bytes = raw.bindMemory(to: UInt8.self)
-                for frame in 0..<(data.count / frameBytes) {
-                    var sum = 0
-                    for ch in 0..<channels {
-                        let i = frame * frameBytes + ch * 2
-                        sum += Int(Int16(bitPattern: UInt16(bytes[i]) | UInt16(bytes[i + 1]) << 8))
-                    }
-                    let value = sum / channels
-                    mono.append(Int16(clamping: value))
-                    self.carPeak = max(self.carPeak, abs(value))
-                    if self.combo.isCar { self.comboPeak = max(self.comboPeak, abs(value)) }
-                }
+            let mono = Self.foldLanes(data, channels: channels)
+            for sample in mono {
+                self.carPeak = max(self.carPeak, abs(Int(sample)))
+                if self.combo.isCar { self.comboPeak = max(self.comboPeak, abs(Int(sample))) }
             }
             let now = ProcessInfo.processInfo.systemUptime
             if self.carFrames == 1 || now - self.carLoggedAt >= 2 {
@@ -934,9 +939,8 @@ final class NativeMicrophone {
                 self.onLog?("车机麦克风数据：ch\(channel) id=\(id) 累计 \(self.carFrames) 帧 \(self.carBytes) 字节，峰值电平 \(self.carPeak)/32768\(self.carPeak == 0 ? "（静音）" : "")，当前组合「\(self.combo.label)」")
                 self.carPeak = 0
             }
-            // 1.10.3: late ch5 while a phone combo runs (trigger
-            // kept on in background) switches back to car combo.
-            if self.state == .capturing, !self.combo.isCar, self.carTriggerActive,
+            // Late ch5 while a phone combo runs switches back.
+            if self.state == .capturing, !self.combo.isCar, self.carMicIsOpen,
                self.rotating, self.carPeak > 0,
                let carIndex = self.combos.firstIndex(where: { $0.isCar }) {
                 self.onLog?("车机麦 ch5 迟到数据（峰值 \(self.carPeak)/32768），切回车机麦克风组合")
@@ -1473,10 +1477,9 @@ final class NativeMicrophone {
             Self.rotationLock.lock(); Self.rotationCursorID = nil; Self.rotationLock.unlock()
             onLog?("麦克风上行被拆（全部组合已试完未命中），下轮 SETUP 从头再试")
         }
-        if carTriggerActive {
-            Self.carMicTrigger?(carTriggerVariant, false)
-            if carFrames == 0 { advanceCarTriggerVariant() }
-            carTriggerActive = false
+        if carMicIsOpen {
+            Self.carMicOpen?(false)
+            carMicIsOpen = false
         }
         state = .stopped
         generation += 1
@@ -1587,8 +1590,8 @@ final class MicAutoTester {
         let reason: String
     }
     static weak var active: MicAutoTester?
-    /// 1.10.2: same MODULE_STATUS trigger as live uplink.
-    static var carMicTrigger: ((Int, Bool) -> Void)?
+    /// 1.10.8: same 65572/65571 open/close as live uplink.
+    static var carMicOpen: ((Bool) -> Void)?
     var onUpdate: ((String) -> Void)?
     var onFinish: (([Result], MicCombo?) -> Void)?
     var onLog: ((String) -> Void)?
@@ -1635,17 +1638,9 @@ final class MicAutoTester {
             guard data.count >= frameBytes else { return }
             self.buffers += 1
             self.sampleRate = self.settings.effectiveCarRate
-            data.withUnsafeBytes { raw in
-                let bytes = raw.bindMemory(to: UInt8.self)
-                for frame in 0..<(data.count / frameBytes) {
-                    var sum = 0
-                    for ch in 0..<channels {
-                        let i = frame * frameBytes + ch * 2
-                        sum += Int(Int16(bitPattern: UInt16(bytes[i]) | UInt16(bytes[i + 1]) << 8))
-                    }
-                    self.peak = max(self.peak, abs(sum / channels))
-                    self.frames += 1
-                }
+            for sample in NativeMicrophone.foldLanes(data, channels: channels) {
+                self.peak = max(self.peak, abs(Int(sample)))
+                self.frames += 1
             }
         }
     }
@@ -1674,17 +1669,20 @@ final class MicAutoTester {
                 next(gen: gen)
                 return
             }
-            // 1.10.5: rotate trigger variants across tests via
-            // the shared cursor (was fixed setting, variant0
-            // retested forever, 16:21-16:22 log x3).
-            let d = UserDefaults.standard
-            let variant = min(4, max(0, d.object(forKey: "duylMicCarTriggerCursor") as? Int ?? self.settings.carTrigger))
-            Self.carMicTrigger?(variant, true)
-            self.onLog?("麦克风自动测试车机麦：已发 MODULE_STATUS 触发变体\(variant)「\(MicSettings.carTriggerLabels[variant])」，下次试变体\((variant + 1) % 8)")
-            queue.asyncAfter(deadline: .now() + 3) {
-                Self.carMicTrigger?(variant, false)
+            Self.carMicOpen?(true)
+            self.onLog?("麦克风自动测试车机麦：已发开麦 65572，等待 ch5 PCM")
+            queue.asyncAfter(deadline: .now() + 1.5) {
+                // Silent at halfway: resend open + BT hint.
                 if self.peak < 256 {
-                    d.set((variant + 1) % 5, forKey: "duylMicCarTriggerCursor")
+                    Self.carMicOpen?(true)
+                    self.onLog?("车机麦克风无声提示：已重发开麦帧；蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
+                }
+            }
+            queue.asyncAfter(deadline: .now() + 3) {
+                Self.carMicOpen?(false)
+                if self.peak >= 256 {
+                    UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
+                    UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")
                 }
                 self.finishCombo(gen: gen, route: "CarLife ch5")
             }

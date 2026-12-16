@@ -2768,8 +2768,6 @@ extension ReceiverViewController {
                              savedChoice("duylMicCarRate", items: [CWL("自动（16k）"), "16 kHz", "24 kHz", "48 kHz"], values: [0, 16000, 24000, 48000]) { _ in }),
                     .control(CWL("车机麦声道"), icon: ("speaker.wave.3.fill", .systemOrange),
                              savedChoice("duylMicCarChannels", items: [CWL("自动（单声道）"), CWL("单声道"), CWL("双声道")], values: [0, 1, 2]) { _ in }),
-                    .control(CWL("车机麦触发"), icon: ("antenna.radiowaves.left.and.right", .systemOrange),
-                             savedChoice("duylMicCarTrigger", items: [CWL("VR运行+MIC车机"), CWL("VR运行+MIC AEC左"), CWL("全部模块运行"), CWL("VR运行+MIC AEC右"), CWL("不触发（旧）")]) { _ in }),
                     .control(CWL("上行编码"), icon: ("doc.zipper", .systemOrange),
                              savedChoice("duylMicEncoding", items: [CWL("按 iPhone 请求"), CWL("优先 Opus"), CWL("优先 PCM")]) { _ in })
                 ]),
