@@ -501,11 +501,11 @@ final class NativeReceiver {
                 }
                 if type == "modesChanged", let params = command["params"] as? [String: Any] {
                     for resource in params["resources"] as? [[String: Any]] ?? [] {
-                        let fields = ["resourceID", "entity", "permanentEntity"].compactMap { key -> String? in
+                        let fields = ["resourceID", "entity", "permanentEntity", "transferType", "transferPriority", "takeConstraint", "borrowConstraint", "unborrowConstraint"] // 1.10.20 modesChanged通话实体判别日志.compactMap { key -> String? in
                             guard let value = resource[key] as? NSNumber else { return nil }
                             return "\(key)=\(value)"
                         }
-                        log(CWL("CarPlay 资源：{1}", [String(describing: fields.joined(separator: ", "))]))
+                        log(CWL("[CALL-STATE] modesChanged 资源：{1}", [String(describing: fields.joined(separator: ", "))]))
                     }
                 }
 

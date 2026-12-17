@@ -2334,10 +2334,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         heading.attributedText = headingText
         explanation.text = remote ? CWL("选择一台 iPad，把这台 iPhone 的 CarPlay 投送到它的屏幕。")
-            : local ? CWL("无需外接盒子，直接在这台 iPhone 上启动并显示 CarPlay。") : CWL("接收另一台 iPhone 的导航、音乐和触控画面。")
+            : local ? nil : CWL("接收另一台 iPhone 的导航、音乐和触控画面。") // 1.10.20 首页删没用说明
         connectionHelp.text = remote
             ? CWL("让 iPhone 和 iPad 连接同一个 Wi-Fi。")
-            : local ? CWL("先在系统设置连接 Wi-Fi，再在 DuylCarPlay 选择对应预设。")
+            : local ? nil
             : CWL("先启动此接收屏，再从另一台 iPhone 发起连接。")
         refreshNetworkSummary()
         refreshOutputSummary()
@@ -2717,7 +2717,7 @@ extension ReceiverViewController {
     fileprivate func rootSettingsPage() -> SettingsPageController {
         page(CWL("设置")) { [unowned self] in
             [
-                SettingsSection(CWL("连接"), [
+                SettingsSection(CWL("连接"), footer: CWL("自动连接：插线稳定2秒后自动启动，手动停止后不自启。Wi-Fi预设须与手机当前Wi-Fi同名。"), [
                     .page(CWL("Wi-Fi 预设"), icon: ("wifi", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() },
                     .control(CWL("自动连接"), icon: ("bolt.fill", .systemGreen), autoConnectSwitch),
                     .control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput),
@@ -2903,7 +2903,7 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("默认 OpenXPlay 配置：语音车机麦克风（B 谷歌 VR窗口，无声自动切手机麦克风兜底），通话双帧延后开麦、强制车机麦克风。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("语音用车机麦克风，无声自动切手机麦克风；通话用车机麦克风。关总开关后语音/通话对方听不到，下次请求生效。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))

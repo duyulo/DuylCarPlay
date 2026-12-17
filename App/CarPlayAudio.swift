@@ -763,7 +763,7 @@ final class NativeMicrophone {
                 // 嬴政: telephony open deferred to first downlink.
                 carOpenDeferred = true
                 carMicIsOpen = false
-                onLog?("[CALL-TX] 通话时机=延后首下行包（嬴政）：SETUP 不开麦，等首个下行包再发双帧+65572")
+                onLog?("[CALL-TX] SETUP立即静音保活采集，双帧延后首下行包只发一次（状态锁存），等首个下行包再发双帧+65572")
             } else {
                 openCarMicNow()
             }
@@ -953,10 +953,13 @@ final class NativeMicrophone {
             if self.hitMarked, self.rotating, !self.deferredAdvance,
                self.comboIndex + 1 < self.combos.count {
                 let now = ProcessInfo.processInfo.systemUptime
-                if now - self.windowStartedAt >= 1.2 {
+                // 1.10.20 GPT排序: cancel 1.2s silence death for
+                // calls (video VoIP cold start >1.2s), tolerate >=5s.
+                let silenceLimit = self.isCall ? 5.0 : 1.2
+                if now - self.windowStartedAt >= silenceLimit {
                     if self.windowPeak < Self.hitPeakThreshold {
                         self.hitMarked = false
-                        self.advanceCombo(reason: "命中后 1.2 秒无声（通话上行静音），自动切下一组合兜底")
+                        self.advanceCombo(reason: "命中后 \(silenceLimit) 秒无声（通话上行静音），自动切下一组合兜底")
                         return
                     }
                     self.windowPeak = 0; self.windowStartedAt = now
@@ -965,9 +968,10 @@ final class NativeMicrophone {
             if self.isCall, !self.hitMarked, self.combo.isCar, real == 0, !self.carOpenDeferred {
                 let elapsedCall = ProcessInfo.processInfo.systemUptime - self.comboStartedAt
                 if elapsedCall >= Double(self.carProbeMs) / 1000, !self.carMicResent {
+                    // 1.10.20 GPT排序: dual frames once per session,
+                    // no 800ms resend (resets head-unit audio pipe).
                     self.carMicResent = true
-                    Self.carMicOpen?(true, true)
-                    self.onLog?("[CALL-TX] 通话探测 \(self.carProbeMs)ms 无 ch5，重发开麦帧（禁手机回退，保持车机通道）")
+                    self.onLog?("[CALL-TX] 通话探测 \(self.carProbeMs)ms 无 ch5，双帧同会话只发一次不重发，保持车机通道等 ch5（本地兜底 4s 后判）")
                 }
                 return
             }
@@ -979,11 +983,11 @@ final class NativeMicrophone {
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
             let carProbe = Self.carMicConfirmedSilent && !self.isCall ? 0.0 : Double(self.carProbeMs) / 1000
-            let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? 1.2 : 3.0)
+            let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? (self.isCall ? 5.0 : 1.2) : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
                     ? "\(self.carProbeMs)ms 无 ch5 数据（车机未送，已重发开麦帧）"
-                    : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "1.2 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
+                    : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "\(self.isCall ? 5.0 : 1.2) 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
                 self.advanceCombo(reason: reason)
             }
         }
@@ -998,7 +1002,7 @@ final class NativeMicrophone {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
             Self.carMicConfirmedSilent = true
-            if !carMicResent { carMicResent = true; Self.carMicOpen?(true, isCall) }
+            if !carMicResent { carMicResent = true; if !isCall { Self.carMicOpen?(true, isCall) } } // 1.10.20 call dual frames once
             onLog?("车机麦本会话确认无 ch5，后续不再等待探测")
             if !Self.carMicSilentHintLogged {
                 Self.carMicSilentHintLogged = true

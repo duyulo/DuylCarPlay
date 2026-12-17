@@ -25,6 +25,14 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.20（build 103）· 2026-12-17
+
+- 视频通话无声修复（1.10.19 实测语音/语音电话通、视频电话无声；先经谷歌方案 gemini-3.8-flash，再按 GPT 排序+两席收敛实现，冲突不照抄：双帧顺序冻结 65560 type0+MODULE单项(1,1)、不用编造帧）。
+- GPT①取消 1.2s 静音判死：通话命中后无声容忍 1.2s→5s、静音包判失败通话 5s（语音保持 1.2s）。GPT②SETUP 立即静音保活采集（首包同步+20ms定时前导，状态锁存）。GPT③移除 800ms 重发双帧：同会话双帧只发一次，探测无 ch5 只打判别日志保持车机通道，本地兜底 4s 后判。两席：状态锁存/禁用1.2s/角色保复用，modesChanged 通话实体字段判别日志 `[CALL-STATE]`（transferType/priority/constraint 全打）。
+- 首页删没用使用说明（explanation/connectionHelp 本机置空）；设置说明补齐（连接组 footer、麦克风 footer 改用户话）。
+- 改动文件：`App/CarPlayAudio.swift`、`App/NativeReceiver.swift`、`App/ReceiverViewController.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`。
+- 结果：模拟 1181/1181 PASS（group 95 新增 6 项）；GPT 质检 gpt-6-luna（Sol 级余额不足逐个试后最高可用）通过、无阻断；未推 GitHub，实车待验视频通话双向声音。
+
 ## 1.10.19（build 102）· 2026-12-17
 
 - GPT 质检（gpt-6-luna，Sol 级中转站余额不足）不通过后改阻断，用户令先经谷歌要方案再实现（gemini-3.8-flash，首次 503 重试成功；与已证冲突处不照抄：通话双帧顺序冻结、静音帧不用 0xF8 构造）。
