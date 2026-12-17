@@ -694,7 +694,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 旧版残留诊断值，避免旧实验值影响默认连接；之后用户在
         // 设置里改的值不再被覆盖。
         UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
-                                                  "duylSessionLayer": 3, "duylCarMicScheme": 1])
+                                                  "duylSessionLayer": 3, "duylCarMicScheme": 1,
+                                                  "duylCallTiming": 1])
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV180DefaultsReset")
@@ -2756,48 +2757,36 @@ extension ReceiverViewController {
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("自动：按组合顺序自动测试（车机麦→手机麦 default+内置→voiceChat+内置），3 秒无真实包或被拆流自动切下一组合，命中记为上次成功下次优先。车机麦克风不激活手机录音（无微信占用）；手机麦克风用下方因素。改设置后下次语音请求生效。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("语音默认车机麦克风（B 谷歌 VR窗口），无声自动切手机麦克风兜底；选手机则直接用手机麦克风。通话强制车机麦克风禁手机回退，通话方案/时机与语音探测手动切换测试。改设置后下次语音/通话生效。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
                              }),
-                    .control(CWL("麦克风来源"), icon: ("mic.circle.fill", .systemRed),
-                             savedChoice("duylMicSource", items: [CWL("自动"), CWL("车机麦克风"), CWL("手机麦克风")]) { [weak self] index in
-                                 self?.log(CWL("麦克风来源已选：{1}", [["自动", "车机麦克风", "手机麦克风"][index]]))
-                             }),
-                    .control(CWL("车机麦方案"), icon: ("mic.badge.plus", .systemOrange),
-                             savedChoice("duylCarMicScheme", items: [CWL("A 双席 type0"), CWL("B 谷歌 VR窗口")]) { [weak self] index in
-                                 self?.log(CWL("车机麦方案：{1}（下次连接生效）", [index == 1 ? "B 谷歌 VR窗口" : "A 双席 type0"]))
+                    .control(CWL("语音方案"), icon: ("mic.circle.fill", .systemOrange),
+                             savedChoice("duylVoiceScheme", items: [CWL("车机麦克风（推荐）"), CWL("手机麦克风")]) { [weak self] index in
+                                 let d = UserDefaults.standard
+                                 if index == 0 {
+                                     d.set(0, forKey: "duylMicSource")
+                                     d.set(1, forKey: "duylCarMicScheme")
+                                     d.set(true, forKey: "duylMicAutoTest")
+                                 } else {
+                                     d.set(2, forKey: "duylMicSource")
+                                 }
+                                 self?.log(CWL("语音方案：{1}（下次语音生效）", [index == 0 ? "车机麦克风 B 谷歌 VR窗口，手机兜底" : "手机麦克风"]))
                              }),
                     .control(CWL("通话方案"), icon: ("phone.fill", .systemGreen),
                              savedChoice("duylCallScheme", items: [CWL("A 助理双帧"), CWL("B 谷歌协商")]) { [weak self] index in
                                  self?.log(CWL("通话方案：{1}（下次通话生效）", [index == 1 ? "B 谷歌协商" : "A 助理双帧"]))
                              }),
-                    .control(CWL("自动测试轮换"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
-                             savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in
-                                 self?.log(on ? CWL("麦克风自动测试已开启") : CWL("麦克风自动测试已关闭（只用上次成功组合）"))
+                    .control(CWL("通话时机"), icon: ("timer", .systemIndigo),
+                             savedChoice("duylCallTiming", items: [CWL("SETUP 立即开麦"), CWL("首下行包后开麦")]) { [weak self] index in
+                                 self?.log(CWL("通话时机：{1}（下次通话生效）", [index == 1 ? "首下行包后开麦（嬴政）" : "SETUP 立即开麦（商鞅）"]))
                              }),
-                    .page(CWL("开始自动测试"), icon: ("play.circle.fill", .systemGreen)) { [unowned self] in
-                        self.micAutoTestPage()
-                    },
-                    .info(CWL("麦克风状态"), microphoneStatusText),
-                    .info(CWL("上次成功组合"), micLastGoodText)
-                ]),
-                SettingsSection(CWL("麦克风因素"), footer: CWL("手动选手机麦克风时用会话模式+输入选择；自动测试轮换时模式/输入由组合决定，混音/静音保活/车机麦格式/编码因素始终生效。编码由 iPhone 请求决定，优先项仅记录。"), [
-                    .control(CWL("会话模式"), icon: ("waveform", .systemPurple),
-                             savedChoice("duylMicSessionMode", items: ["default", "voiceChat"]) { _ in }),
-                    .control(CWL("输入选择"), icon: ("mic.and.signal.meter.fill", .systemPurple),
-                             savedChoice("duylMicInput", items: [CWL("内置麦克风"), CWL("系统默认")]) { _ in }),
-                    .control(CWL("混音 mixWithOthers"), icon: ("speaker.wave.2.circle.fill", .systemPurple),
-                             savedSwitch("duylMicMix", defaultValue: true) { _ in }),
-                    .control(CWL("静音保活"), icon: ("waveform.path", .systemPurple),
-                             savedSwitch("duylMicSilence", defaultValue: true) { _ in }),
-                    .control(CWL("车机麦采样率"), icon: ("gauge.with.dots.needle.33percent", .systemOrange),
-                             savedChoice("duylMicCarRate", items: [CWL("自动（16k）"), "16 kHz", "24 kHz", "48 kHz"], values: [0, 16000, 24000, 48000]) { _ in }),
-                    .control(CWL("车机麦声道"), icon: ("speaker.wave.3.fill", .systemOrange),
-                             savedChoice("duylMicCarChannels", items: [CWL("自动（单声道）"), CWL("单声道"), CWL("双声道")], values: [0, 1, 2]) { _ in }),
-                    .control(CWL("上行编码"), icon: ("doc.zipper", .systemOrange),
-                             savedChoice("duylMicEncoding", items: [CWL("按 iPhone 请求"), CWL("优先 Opus"), CWL("优先 PCM")]) { _ in })
+                    .control(CWL("语音探测"), icon: ("waveform", .systemTeal),
+                             savedChoice("duylCarProbe", items: [CWL("800ms"), CWL("1400ms")]) { [weak self] index in
+                                 self?.log(CWL("语音探测：{1}（下次语音生效）", [index == 1 ? "1400ms（谷歌）" : "800ms（已证默认）"]))
+                             }),
+                    .info(CWL("麦克风状态"), microphoneStatusText)
                 ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
                     .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),
