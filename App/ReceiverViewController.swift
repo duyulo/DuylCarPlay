@@ -750,6 +750,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             d.set(1, forKey: "duylCarMicScheme")
             applyConcreteSessionLayerFactors(1)
         }
+        // 1.10.16: mic auto default (car B -> two phone mics),
+        // one-time; manual source choice persists after.
+        if !UserDefaults.standard.bool(forKey: "duylV11016MicAuto") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV11016MicAuto")
+            d.set(0, forKey: "duylMicSource")
+            d.set(1, forKey: "duylCarMicScheme")
+            d.set(true, forKey: "duylMicAutoTest")
+        }
         title = "DuylCarPlay"
         navigationItem.largeTitleDisplayMode = .never
         overrideUserInterfaceStyle = .dark
@@ -2759,6 +2768,10 @@ extension ReceiverViewController {
                     .control(CWL("车机麦方案"), icon: ("mic.badge.plus", .systemOrange),
                              savedChoice("duylCarMicScheme", items: [CWL("A 双席 type0"), CWL("B 谷歌 VR窗口")]) { [weak self] index in
                                  self?.log(CWL("车机麦方案：{1}（下次连接生效）", [index == 1 ? "B 谷歌 VR窗口" : "A 双席 type0"]))
+                             }),
+                    .control(CWL("通话方案"), icon: ("phone.fill", .systemGreen),
+                             savedChoice("duylCallScheme", items: [CWL("A 助理双帧"), CWL("B 谷歌协商")]) { [weak self] index in
+                                 self?.log(CWL("通话方案：{1}（下次通话生效）", [index == 1 ? "B 谷歌协商" : "A 助理双帧"]))
                              }),
                     .control(CWL("自动测试轮换"), icon: ("arrow.triangle.2.circlepath", .systemTeal),
                              savedSwitch("duylMicAutoTest", defaultValue: true) { [weak self] on in

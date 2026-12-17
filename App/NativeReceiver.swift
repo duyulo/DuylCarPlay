@@ -61,13 +61,13 @@ final class NativeReceiver {
     var onFailure: (() -> Void)?
 
     /// 1.10.8: route car mic open/close to both outputs.
-    func setCarMicOpen(_ open: Bool) {
-        wiredCarLife.setCarMicOpen(open)
-        carLife.setCarMicOpen(open)
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
+        wiredCarLife.setCarMicOpen(open, isCall: isCall)
+        carLife.setCarMicOpen(open, isCall: isCall)
     }
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true) {
-        NativeMicrophone.carMicOpen = { [weak self] open in
-            self?.setCarMicOpen(open)
+        NativeMicrophone.carMicOpen = { [weak self] open, isCall in
+            self?.setCarMicOpen(open, isCall: isCall)
         }
         MicAutoTester.carMicOpen = NativeMicrophone.carMicOpen
         let listening = onListening

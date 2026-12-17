@@ -113,6 +113,9 @@ final class CarPlayMediaSession {
                     hadAudio = true
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
+                    if audioType == "telephony" {
+                        onLog?("通话 SETUP 响应判别：type=\(type.intValue) dataPort=\(output.dataPort) controlPort=\(output.controlPort) audioType=telephony format=\(format.name) \(format.sampleRate)Hz \(format.channels)声道 input=\(String(describing: stream["input"])) audioLatencyMs=\(String(describing: stream["audioLatencyMs"]))")
+                    }
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
                     continue
                 }

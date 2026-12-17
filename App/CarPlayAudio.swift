@@ -126,7 +126,7 @@ final class CarPlayAudio {
         control = try AudioDatagramPort(queue: Self.renderQueue, peerAddress: peerAddress)
         dataPort = data.port; controlPort = control.port
         if let microphonePort, !format.isAAC, format.channels == 1 {
-            microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format)
+            microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format, audioType: audioType)
         }
         data.onPacket = { [weak self] in self?.receive($0) }
     }
@@ -492,7 +492,10 @@ struct MicCombo: Equatable {
             if let lastGood, let hit = canonical.first(where: { $0.id == lastGood }) {
                 list = [hit] + canonical.filter { $0.id != lastGood }
             }
-            return settings.autoTest ? (list, true) : ([list[0]], false)
+            // 1.10.16: auto source always rotates car(B) -> phone
+            // default+built-in -> phone voiceChat+built-in (call
+            // uplink had no sound when stuck on one combo).
+            return (list, true)
         }
     }
 }
@@ -505,6 +508,8 @@ final class NativeMicrophone {
     private let connection: NWConnection
     private let rate: Int
     private let format: ReceiverAudioFormat
+    private let audioType: String
+    private var isCall: Bool { audioType == "telephony" }
     private var opusEncoder: NativeOpusEncoder?
     private let slots = DispatchSemaphore(value: 4)
     private var converter: AVAudioConverter?
@@ -566,6 +571,8 @@ final class NativeMicrophone {
     // 1.10.0: hit requires audible level, not packet count alone
     // (1.9.9 false hit: CarAudio loop fed 2500 silent packets).
     private var comboPeak = 0
+    private var windowPeak = 0
+    private var windowStartedAt = 0.0
     private static let hitPeakThreshold = 256 // ~-42 dBFS, quiet speech
     private var tapBuffers = 0
     private var tapDropped = 0
@@ -592,9 +599,56 @@ final class NativeMicrophone {
     private static var carMicSilentHintLogged = false
     /// 1.10.8: set by NativeReceiver; ch1 65572 open /
     /// 65571 close around the uplink window (三方定版).
-    static var carMicOpen: ((Bool) -> Void)?
+    static var carMicOpen: ((Bool, Bool) -> Void)?  // (open, isCall)
     private var carMicIsOpen = false
     private var carMicResent = false
+    // 1.10.16 telephony fix: the iPhone tore the telephony
+    // uplink down ~40 ms after SETUP (real-car log 22:17:51,
+    // Opus 48k, 0 real packets) while speechRecognition 24k
+    // hit at peak 4383. Closing the car mic on every TEARDOWN
+    // forces the head unit to restart the ch5 lane each retry
+    // and it never gets streaming inside 40 ms. Hold the lane
+    // open 2 s past TEARDOWN; a re-SETUP inside the window
+    // reuses it without resending 65572.
+    private static var carMicHeldOpen = false
+    private static var carMicHeldIsCall = false
+    private static var carMicPendingClose: DispatchWorkItem?
+    private static let carMicHoldLock = NSLock()
+    /// Claim the car-mic lane. Returns true when an already
+    /// open lane is reused (no 65572 resend needed).
+    private static func claimCarMicLane(isCall: Bool) -> Bool {
+        carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
+        carMicPendingClose?.cancel(); carMicPendingClose = nil
+        let reused = carMicHeldOpen
+        carMicHeldOpen = true; carMicHeldIsCall = isCall
+        return reused
+    }
+    /// TEARDOWN: keep the lane open 2 s for the re-SETUP.
+    private static func releaseCarMicLaneDelayed(onLog: ((String) -> Void)?) {
+        carMicHoldLock.lock()
+        carMicPendingClose?.cancel()
+        let work = DispatchWorkItem {
+            carMicHoldLock.lock()
+            carMicHeldOpen = false; carMicPendingClose = nil
+            let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
+            carMicHoldLock.unlock()
+            carMicOpen?(false, wasCall)
+            onLog?("车机麦保持开麦 2 秒到期，已发关麦 65571")
+        }
+        carMicPendingClose = work
+        carMicHoldLock.unlock()
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 2.0, execute: work)
+        onLog?("车机麦 TEARDOWN 后保持开麦 2 秒，重 SETUP 复用不重开")
+    }
+    /// Combo switch / silent: close now, drop the hold.
+    private static func closeCarMicLaneNow() {
+        carMicHoldLock.lock()
+        carMicPendingClose?.cancel(); carMicPendingClose = nil
+        carMicHeldOpen = false
+        let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
+        carMicHoldLock.unlock()
+        carMicOpen?(false, wasCall)
+    }
     private static let rotationLock = NSLock()
     private var combo: MicCombo { combos[min(comboIndex, max(0, combos.count - 1))] }
     private static var activeCaptures = 0
@@ -622,8 +676,8 @@ final class NativeMicrophone {
     }
     var onLog: ((String) -> Void)?
     var onState: ((Bool, String) -> Void)?
-    init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
-        self.rate = format.sampleRate; self.format = format
+    init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat, audioType: String = "") {
+        self.rate = format.sampleRate; self.format = format; self.audioType = audioType
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(rawValue: 9)!, using: .udp)
     }
@@ -658,7 +712,7 @@ final class NativeMicrophone {
         comboStartedAt = ProcessInfo.processInfo.systemUptime
         packetsAtComboStart = sentPackets
         hitMarked = false
-        comboPeak = 0; tapBuffers = 0; tapDropped = 0; converterOutFrames = 0
+        comboPeak = 0; windowPeak = 0; windowStartedAt = ProcessInfo.processInfo.systemUptime; tapBuffers = 0; tapDropped = 0; converterOutFrames = 0
         markStep("组合开始（\(combo.label)）")
         onLog?("麦克风组合开始：「\(combo.label)」（\(comboIndex + 1)/\(combos.count)）")
         DispatchQueue.main.async { self.onState?(false, "组合「\(self.combo.label)」测试中") }
@@ -667,7 +721,12 @@ final class NativeMicrophone {
             markStep("车机麦等待 ch5 数据")
             carMicIsOpen = true
             carMicResent = false
-            Self.carMicOpen?(true)
+            let reusedLane = Self.claimCarMicLane(isCall: isCall)
+            if reusedLane {
+                onLog?("车机麦克风：复用保持开麦的 ch5 通道，不重发 65572，等待 CarLife ch5 PCM")
+            } else {
+                Self.carMicOpen?(true, isCall)
+            }
             onLog?("车机麦克风：已发开麦 65572，不激活手机录音会话，等待 CarLife ch5 PCM（假定 s16le \(settings.effectiveCarRate)Hz \(settings.effectiveCarChannels)声道），800ms 无 ch5 数据重发开麦帧并切手机组合")
             return
         }
@@ -699,34 +758,53 @@ final class NativeMicrophone {
     private func startSilenceKeepalive() {
         guard silenceTimer == nil else { return }
         if format.isOpus, opusEncoder == nil { opusEncoder = try? NativeOpusEncoder(rate: rate) }
+        // 1.10.16 telephony fix: first silence packet goes out
+        // synchronously inside SETUP handling, not on the first
+        // timer tick. Telephony (Opus 48k) was torn down ~40 ms
+        // after SETUP with 0 real packets; every ms of uplink
+        // silence at SETUP counts. 48k check: frame = 48000/50
+        // = 960 samples = 1920 B PCM, encoder frames 960,
+        // seal frames 960 — same 20 ms cadence as 24k/480.
+        sendSilencePacket()
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
-        timer.schedule(deadline: .now(), repeating: 0.02)
+        timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
         timer.setEventHandler { [weak self] in
             guard let self, self.state == .starting || self.state == .capturing else { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard now - self.lastRealPacketAt >= 0.04 else { return }
-            if self.silencePayload == nil {
-                let silencePCM = Data(count: self.rate / 50 * 2)
-                if self.format.isOpus {
-                    // Never send raw PCM on an Opus stream; retry
-                    // next tick while the encoder primes.
-                    guard let encoder = self.opusEncoder,
-                          let encoded = try? encoder.encode(silencePCM) else { return }
-                    self.silencePayload = encoded
-                } else {
-                    self.silencePayload = silencePCM
-                }
-            }
-            guard let payload = self.silencePayload,
-                  let wire = try? self.packetizer.seal(payload, frames: UInt32(self.rate / 50)) else { return }
-            self.silencePackets += 1
-            if self.silencePackets == 1 {
-                self.onLog?("麦克风静音保活已开始（组合「\(self.combo.label)」，防 iPhone 立即拆流）")
-            }
-            self.connection.send(content: wire, completion: .contentProcessed { _ in })
+            self.sendSilencePacket()
         }
         timer.resume()
         silenceTimer = timer
+    }
+    /// One 20 ms silence packet; on uplinkQueue only.
+    private func sendSilencePacket() {
+        if silencePayload == nil {
+            let silencePCM = Data(count: rate / 50 * 2)
+            if format.isOpus {
+                // Never send raw PCM on an Opus stream; retry
+                // next tick while the encoder primes.
+                guard let encoder = opusEncoder,
+                      let encoded = try? encoder.encode(silencePCM) else { return }
+                silencePayload = encoded
+            } else {
+                silencePayload = silencePCM
+            }
+        }
+        guard let payload = silencePayload,
+              let wire = try? packetizer.seal(payload, frames: UInt32(rate / 50)) else { return }
+        silencePackets += 1
+        if silencePackets == 1 {
+            onLog?("麦克风静音保活首包已发（组合「\(combo.label)」，\(rate) Hz \(format.name)，帧长 \(rate / 50)，防 iPhone 立即拆流）")
+            if isCall {
+                // 1.10.16 call scheme B (谷歌协商): no dual
+                // frames; log negotiation facts instead.
+                // RTP ts step = frames = rate/50 (48k -> 960).
+                let scheme = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int == 1 ? 1 : 0
+                onLog?("通话方案\(scheme == 0 ? "A助理双帧" : "B谷歌协商")：telephony \(rate) Hz \(format.name)，RTP时间戳步进 \(rate / 50)，静音载荷 \(payload.count) 字节 前8=\(payload.prefix(8).map { String(format: "%02x", $0) }.joined())，线包 \(wire.count) 字节")
+            }
+        }
+        connection.send(content: wire, completion: .contentProcessed { _ in })
     }
     static func describeForTest(_ format: AVAudioFormat) -> String { describe(format) }
     static func discardParkedForTest() { discardParked(); tapSink = nil }
@@ -799,6 +877,21 @@ final class NativeMicrophone {
                 DispatchQueue.main.async { self.onState?(true, detail) }
                 return
             }
+            // 1.10.16: hit then silent (WeChat call: voice hit
+            // but call uplink silent) -> fall to next combo
+            // within 1.2 s of no audible window.
+            if self.hitMarked, self.rotating, !self.deferredAdvance,
+               self.comboIndex + 1 < self.combos.count {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.windowStartedAt >= 1.2 {
+                    if self.windowPeak < Self.hitPeakThreshold {
+                        self.hitMarked = false
+                        self.advanceCombo(reason: "命中后 1.2 秒无声（通话上行静音），自动切下一组合兜底")
+                        return
+                    }
+                    self.windowPeak = 0; self.windowStartedAt = now
+                }
+            }
             guard self.rotating, !self.hitMarked, !self.deferredAdvance else { return }
             let elapsed = ProcessInfo.processInfo.systemUptime - self.comboStartedAt
             // 1.10.3: car probe is 800 ms, not 3 s (first voice
@@ -807,7 +900,7 @@ final class NativeMicrophone {
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
             let carProbe = Self.carMicConfirmedSilent ? 0.0 : 0.8
-            let limit = self.combo.isCar && real == 0 ? carProbe : (real >= 25 && peak < Self.hitPeakThreshold ? 1.2 : 3.0)
+            let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? 1.2 : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
                     ? "800ms 无 ch5 数据（车机未送，已重发开麦帧）"
@@ -826,16 +919,16 @@ final class NativeMicrophone {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
             Self.carMicConfirmedSilent = true
-            if !carMicResent { carMicResent = true; Self.carMicOpen?(true) }
+            if !carMicResent { carMicResent = true; Self.carMicOpen?(true, isCall) }
             onLog?("车机麦本会话确认无 ch5，后续不再等待探测")
             if !Self.carMicSilentHintLogged {
                 Self.carMicSilentHintLogged = true
                 onLog?("车机麦克风无声提示：蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
             }
-            Self.carMicOpen?(false)
+            Self.closeCarMicLaneNow()
             carMicIsOpen = false
         } else if carMicIsOpen {
-            Self.carMicOpen?(false)
+            Self.closeCarMicLaneNow()
             carMicIsOpen = false
         }
         onLog?("麦克风组合「\(combo.label)」结束判别：真实包 \(sentPackets - packetsAtComboStart)，峰值电平 \(comboPeak)/32768，tap buffer \(tapBuffers)（丢弃 \(tapDropped)），转换输出 \(converterOutFrames) 帧")
@@ -931,7 +1024,7 @@ final class NativeMicrophone {
             let mono = Self.foldLanes(data, channels: channels)
             for sample in mono {
                 self.carPeak = max(self.carPeak, abs(Int(sample)))
-                if self.combo.isCar { self.comboPeak = max(self.comboPeak, abs(Int(sample))) }
+                if self.combo.isCar { self.comboPeak = max(self.comboPeak, abs(Int(sample))); self.windowPeak = max(self.windowPeak, abs(Int(sample))) }
             }
             let now = ProcessInfo.processInfo.systemUptime
             if self.carFrames == 1 || now - self.carLoggedAt >= 2 {
@@ -950,7 +1043,7 @@ final class NativeMicrophone {
                 self.comboStartedAt = ProcessInfo.processInfo.systemUptime
                 self.packetsAtComboStart = self.sentPackets
                 self.hitMarked = false
-                self.comboPeak = self.carPeak
+                self.comboPeak = self.carPeak; self.windowPeak = max(self.windowPeak, self.carPeak)
                 self.tapBuffers = 0; self.tapDropped = 0; self.converterOutFrames = 0
                 Self.rotationLock.lock(); Self.rotationCursorID = self.combos[carIndex].id; Self.rotationLock.unlock()
             }
@@ -1451,7 +1544,7 @@ final class NativeMicrophone {
             converterOutFrames += Int(output.frameLength)
             for index in 0..<Int(output.frameLength) {
                 let scaled = samples[index].isFinite ? max(-32768, min(32767, samples[index] * 32768)) : 0
-                comboPeak = max(comboPeak, Int(abs(scaled)))
+                comboPeak = max(comboPeak, Int(abs(scaled))); windowPeak = max(windowPeak, Int(abs(scaled)))
                 let sample = UInt16(bitPattern: Int16(scaled))
                 pending.append(UInt8(truncatingIfNeeded: sample >> 8)); pending.append(UInt8(truncatingIfNeeded: sample))
             }
@@ -1468,7 +1561,18 @@ final class NativeMicrophone {
         // TEARDOWN before a level-verified hit counts as combo
         // failure (silent packets included): next SETUP tries
         // the next combo.
-        if rotating, !hitMarked, deferredAdvance {
+        // 1.10.16 telephony: car combo torn down in <500 ms
+        // with 0 real packets at 48k is the ~40 ms telephony
+        // teardown, not a car-mic failure — keep the cursor on
+        // the car combo so the re-SETUP reuses the held lane
+        // instead of burning the round on phone fallback.
+        let telephonyFastTeardown = combo.isCar && rate == 48000
+            && sentPackets == packetsAtComboStart
+            && ProcessInfo.processInfo.systemUptime - comboStartedAt < 0.5
+        if telephonyFastTeardown {
+            Self.rotationLock.lock(); Self.rotationCursorID = combo.id; Self.rotationLock.unlock()
+            onLog?("麦克风上行被拆（telephony 48k 快速拆流，真实包 0），游标保持车机组合，重 SETUP 复用保持开麦通道")
+        } else if rotating, !hitMarked, deferredAdvance {
             onLog?("麦克风上行被拆（本轮启动失败已推进游标），下次 SETUP 试下一组合或从头再试")
         } else if rotating, !hitMarked, comboIndex + 1 < combos.count {
             Self.rotationLock.lock(); Self.rotationCursorID = combos[comboIndex + 1].id; Self.rotationLock.unlock()
@@ -1478,7 +1582,10 @@ final class NativeMicrophone {
             onLog?("麦克风上行被拆（全部组合已试完未命中），下轮 SETUP 从头再试")
         }
         if carMicIsOpen {
-            Self.carMicOpen?(false)
+            // 1.10.16: TEARDOWN keeps the car lane open 2 s;
+            // telephony re-SETUP reuses it instead of paying
+            // head-unit lane restart inside a ~40 ms window.
+            Self.releaseCarMicLaneDelayed(onLog: onLog)
             carMicIsOpen = false
         }
         state = .stopped
@@ -1591,7 +1698,7 @@ final class MicAutoTester {
     }
     static weak var active: MicAutoTester?
     /// 1.10.8: same 65572/65571 open/close as live uplink.
-    static var carMicOpen: ((Bool) -> Void)?
+    static var carMicOpen: ((Bool, Bool) -> Void)?
     var onUpdate: ((String) -> Void)?
     var onFinish: (([Result], MicCombo?) -> Void)?
     var onLog: ((String) -> Void)?
@@ -1669,17 +1776,17 @@ final class MicAutoTester {
                 next(gen: gen)
                 return
             }
-            Self.carMicOpen?(true)
+            Self.carMicOpen?(true, false)
             self.onLog?("麦克风自动测试车机麦：已发开麦 65572，等待 ch5 PCM")
             queue.asyncAfter(deadline: .now() + 1.5) {
                 // Silent at halfway: resend open + BT hint.
                 if self.peak < 256 {
-                    Self.carMicOpen?(true)
+                    Self.carMicOpen?(true, false)
                     self.onLog?("车机麦克风无声提示：已重发开麦帧；蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
                 }
             }
             queue.asyncAfter(deadline: .now() + 3) {
-                Self.carMicOpen?(false)
+                Self.carMicOpen?(false, false)
                 if self.peak >= 256 {
                     UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
                     UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")

@@ -52,8 +52,8 @@ final class CarLifeOutput {
     /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
-    func setCarMicOpen(_ open: Bool) {
-        queue.async { [weak self] in self?.session?.setCarMicOpen(open) }
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
+        queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall) }
     }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
@@ -990,7 +990,7 @@ final class CarLifeSession {
             sendDevice()
             send(1, 65563)
             if !authenticated, profile == .legacy { established(reason: CWL("FOREGROUND已发")) }
-            let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true) }
+            let finishBaidu: () -> Void = { [weak self] in self?.sendModuleStatus(force: true, baiduPayload: true) }
             if let scheduleAfter { scheduleAfter(0.5, finishBaidu) } else { finishBaidu() }
             log?(CWL("百度会话层：MATCH→MD_INFO→FOREGROUND，MODULE+500ms，单缓冲写"))
             return
@@ -1035,7 +1035,22 @@ final class CarLifeSession {
     /// Silent (no ch5) -> resend the open frame once.
     /// Payload form unconfirmed in Baidu docs: empty payload,
     /// type 3 via send(); log says so plainly.
-    func setCarMicOpen(_ open: Bool) {
+    /// 1.10.16 call scheme A (助理双帧, OpenXPlay
+    /// MyLifePhoneCalls): before opening the mic on a
+    /// telephony uplink send 65560 type0 + MODULE_STATUS
+    /// single (1,1) (商鞅 8B payload 08 01 12 04 08 01
+    /// 10 01); on close 65557 type3 + single (1,0).
+    /// Scheme B (谷歌协商) sends neither; negotiation
+    /// facts are logged on the uplink instead.
+    private func sendCallState(_ state: Int64) {
+        if state == 1 { send(1, 65560, wireType: 0) } else { send(1, 65557) }
+        let payload = CarLifeProtoWriter().number(1, 1)
+            .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, state).data).data
+        send(1, 65574, payload)
+        log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B")
+    }
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
+        let callSchemeA = isCall && (UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1)
         // 1.10.14 A/B manual schemes on 1.10.8 base.
         if open, carMicOpen {
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
@@ -1044,8 +1059,10 @@ final class CarLifeSession {
         }
         guard open != carMicOpen else { return }
         carMicOpen = open
+        if open, callSchemeA { sendCallState(1) }
         if open, carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: true) }
         let sent = send(1, open ? 65572 : 65571, wireType: carMicScheme == 0 ? 0 : nil)
+        if !open, callSchemeA { sendCallState(0) }
         if !open, carMicScheme == 1 { sendModuleStatus(force: true) }
         log?("车机麦\(open ? "开麦 65572" : "关麦 65571")（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 type3+VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
     }
@@ -1062,13 +1079,17 @@ final class CarLifeSession {
     /// (两席定案); navigation (2) and music (3) RUNNING so
     /// the head unit forwards hard keys (1.8.7). No periodic
     /// resend, no variant rotation, VR/MIC never running.
-    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false) {
+    private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, baiduPayload: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
-        let modules: [Int64] = [1, 2, 3, 4, 5, 6]
+        // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
+        // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)
+        // stalled Baidu handshake (98371 then no 98313).
+        // OpenXPlay layer / scheme B untouched.
+        let modules: [Int64] = baiduPayload ? [1, 2, 3, 4, 6, 8, 9] : [1, 2, 3, 4, 5, 6]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = (module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0
+            let status: Int64 = baiduPayload ? 0 : ((module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0)
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
