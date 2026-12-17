@@ -183,6 +183,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     // 1.10.18 六项：自动连接 / 音量记忆 / 触摸校正（设置简洁，默认即用）
     private let autoConnectSwitch = UISwitch()
     private var autoConnectTask: DispatchWorkItem?
+    private var autoConnectStableSince: TimeInterval?
+    private var autoConnectManualSuppressed = false
     private let volumeSlider = UISlider()
     private let volumeValueLabel = UILabel()
     private let touchOffsetXSlider = UISlider()
@@ -1204,24 +1206,34 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshUSBPhysicalState()
         refreshLinkStatusLabels()
     }
-    /// 自动连接（默认开）：配件接入防抖 0.5 秒后启动，避免拔插抖动误触发。
-    /// 只在前台、未运行、有线输出且配件仍在时启动；手动停止后不自动重连
-    /// （只响应接入事件）。Wi-Fi 不一致仍走原启动拦截。
+    /// 自动连接（默认开）：1.10.19 GPT质检阻断修复（谷歌方案）防抖加严——
+    /// 配件稳定满2秒+前台才启动；2秒内断开取消重计；后台稳定则挂起，
+    /// 回前台再判；手动停止抑制自动启动，物理拔线才解除。Wi-Fi拦截不变。
     private func scheduleAutoConnect() {
         guard UserDefaults.standard.object(forKey: "duylAutoConnect") as? Bool ?? true else { return }
-        autoConnectTask?.cancel()
-        let task = DispatchWorkItem { [weak self] in
-            guard let self, !self.running, !self.waitingForNetwork,
-                  UIApplication.shared.applicationState == .active,
-                  self.outputMode == .carLifeWired,
-                  EAAccessoryManager.shared().connectedAccessories.contains(where: {
-                      $0.protocolStrings.contains(WiredCarLifeOutput.protocolName)
-                  }) else { return }
-            self.log(CWL("自动连接：检测到车机 USB，自动启动 CarPlay"))
-            self.toggleReceiver()
+        if autoConnectStableSince == nil {
+            autoConnectStableSince = ProcessInfo.processInfo.systemUptime
         }
+        autoConnectTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in self?.evaluateAutoConnect() }
         autoConnectTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: task)
+    }
+    private func evaluateAutoConnect() {
+        guard UserDefaults.standard.object(forKey: "duylAutoConnect") as? Bool ?? true,
+              !running, !waitingForNetwork, !autoConnectManualSuppressed,
+              outputMode == .carLifeWired,
+              let since = autoConnectStableSince,
+              ProcessInfo.processInfo.systemUptime - since >= 2.0,
+              EAAccessoryManager.shared().connectedAccessories.contains(where: {
+                  $0.protocolStrings.contains(WiredCarLifeOutput.protocolName)
+              }) else { return }
+        guard UIApplication.shared.applicationState == .active else {
+            log(CWL("自动连接：车机已稳定2秒但应用在后台，回前台再启动"))
+            return
+        }
+        log(CWL("自动连接：车机 USB 稳定2秒且在前台，自动启动 CarPlay"))
+        toggleReceiver()
     }
     @objc private func autoConnectChanged() {
         UserDefaults.standard.set(autoConnectSwitch.isOn, forKey: "duylAutoConnect")
@@ -1292,6 +1304,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 return
             }
             self.autoConnectTask?.cancel(); self.autoConnectTask = nil
+            self.autoConnectStableSince = nil
             // 1.8.6 物理断开判别：以 connectedAccessories 里是否还有
             // CarLife 配件为准。流关闭（看门狗重开/创建重试/会话层
             // 切换间隙）配件仍在，不进这里、绝不误停。
@@ -1302,6 +1315,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 if !self.running { self.refreshUSBPhysicalState() }
                 return
             }
+            self.autoConnectManualSuppressed = false
             self.noteUSBState(connected: false, name: nil)
             guard self.running, self.modeControl.selectedSegmentIndex == 1,
                   self.outputMode == .carLifeWired else {
@@ -2008,6 +2022,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func toggleReceiverButton() { toggleReceiver(manual: true) }
     private func toggleReceiver(manual: Bool = false) {
         if running || waitingForNetwork {
+            if manual { autoConnectManualSuppressed = true }
             stop(reason: manual ? "手动点按停止按钮" : "程序化 toggleReceiver 停止", manual: manual)
             return
         }
@@ -2351,6 +2366,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.awaitAutomaticStart()
     }
     @objc private func becameActive() {
+        evaluateAutoConnect()
         refreshNetworkAddresses()
         checkWiFiPresetConsistency(requestPermission: false, logResult: false)
         if !running { refreshUSBPhysicalState() }

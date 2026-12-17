@@ -564,6 +564,7 @@ final class NativeMicrophone {
     private var silenceTimer: DispatchSourceTimer?
     private var silencePayload: Data?
     private var silencePackets = 0
+    private var leadPaddingRemaining = 0
     private var lastRealPacketAt = 0.0
     private static var lastCycleLogAt = 0.0
     private static var pendingSessionRestore: DispatchWorkItem?
@@ -823,18 +824,24 @@ final class NativeMicrophone {
         // silence at SETUP counts. 48k check: frame = 48000/50
         // = 960 samples = 1920 B PCM, encoder frames 960,
         // seal frames 960 — same 20 ms cadence as 24k/480.
-        // 1.10.18 lead padding (OpenXPlay leadPadding/
-        // silencePadding default): burst 5 silence packets
-        // (100 ms) at SETUP to prime the iPhone jitter buffer
-        // / decoder before real audio, so the first ~200 ms
-        // of speech is not clipped while the car lane opens.
-        for _ in 0..<5 { sendSilencePacket() }
-        onLog?("\(isCall ? "[CALL-RTP]" : "[SPEECH-CH5]") 静音前导填充：SETUP 已发 5 包/100ms（OpenXPlay 默认）")
+        // 1.10.19 GPT质检阻断修复（谷歌方案）：静音前导禁burst。
+        // 首包SETUP同步发防40ms拆流，其余4包由20ms定时器逐包发，
+        // 共5包/100ms垫抖动缓冲。静音载荷由现有Opus编码器编码
+        // 全零PCM（同encoder同参数，sendSilencePacket内），seq/ts
+        // 由packetizer连续递增，真实包继承不重置。
+        leadPaddingRemaining = 4
+        sendSilencePacket()
+        onLog?("\(isCall ? "[CALL-RTP]" : "[SPEECH-CH5]") 静音前导填充：首包同步+定时20ms间隔共5包（禁burst，Opus全零编码）")
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
         timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
         timer.setEventHandler { [weak self] in
             guard let self, self.state == .starting || self.state == .capturing else { return }
             let now = ProcessInfo.processInfo.systemUptime
+            if self.leadPaddingRemaining > 0 {
+                self.leadPaddingRemaining -= 1
+                self.sendSilencePacket()
+                return
+            }
             guard now - self.lastRealPacketAt >= 0.04 else { return }
             self.sendSilencePacket()
         }

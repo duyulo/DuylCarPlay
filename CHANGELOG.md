@@ -25,6 +25,14 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.19（build 102）· 2026-12-17
+
+- GPT 质检（gpt-6-luna，Sol 级中转站余额不足）不通过后改阻断，用户令先经谷歌要方案再实现（gemini-3.8-flash，首次 503 重试成功；与已证冲突处不照抄：通话双帧顺序冻结、静音帧不用 0xF8 构造）。
+- 阻断①静音前导禁 burst：原 SETUP 同步突发 5 包改首包同步发（防 40ms 拆流，1.10.16 已证）+ 其余 4 包由 20ms 定时器逐包发，共 5 包/100ms；静音载荷由现有 Opus 编码器编码全零 PCM（同 encoder 同参数），seq/ts 由 packetizer 连续递增、真实包继承不重置。改动 `App/CarPlayAudio.swift`（leadPaddingRemaining）。
+- 阻断②自动连接防抖加严：配件接入 0.5 秒改稳定满 2 秒+前台才启动；2 秒内断开取消重计；后台稳定挂起、回前台再判；手动停止抑制自动启动、物理拔线才解除。改动 `App/ReceiverViewController.swift`（scheduleAutoConnect/evaluateAutoConnect）。
+- 其余六项与 OpenXPlay 默认保留不变（触摸校正/昼夜/连接诊断/小组件/音量记忆/ducking/无请求丢包、车机麦+通话双帧延后）。
+- 结果：本地模拟 1175/1175 PASS（group 94 新增 7 项）；未推 GitHub，Actions 编译与实车待验——语音首字、通话双向、插线 2 秒自动启动、手动停止不自启。
+
 ## 1.10.18（build 101）· 2026-12-17
 
 - 按 OpenXPlay 默认（用户令「给他的设置成默认」；最新版 build464 用户实测语音/视频通话均正常）：一次性迁移 `duylV11018OpenXPlayDefaults` 切语音车机麦（B 谷歌 VR窗口+手机兜底）、通话 A 助理双帧+延后首下行包开麦、强制车机禁手机回退；之后手动值不再覆盖（设置已无手动行，见下）。
