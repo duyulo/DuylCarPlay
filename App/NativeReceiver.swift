@@ -215,10 +215,18 @@ final class NativeReceiver {
             guard let self, let size = self.displaySize else { return }
             let report = self.touchSlots.update(source: source, points: points)
             guard !report.isEmpty else { return }
+            // 1.10.18 触摸校正：偏移 ±5%、缩放 95%–105%，归一化钳位防越界。
+            let d = UserDefaults.standard
+            let scale = min(1.05, max(0.95, d.object(forKey: "duylTouchScale") as? Double ?? 1))
+            let offX = min(0.05, max(-0.05, d.object(forKey: "duylTouchOffsetX") as? Double ?? 0))
+            let offY = min(0.05, max(-0.05, d.object(forKey: "duylTouchOffsetY") as? Double ?? 0))
+            func calibrated(_ v: Double, _ off: Double) -> Double {
+                min(max((v - 0.5) * scale + 0.5 + off, 0), 1)
+            }
             let contacts = report.map { entry in
                 CarPlayInfo.TouchContact(slot: entry.slot,
-                    x: UInt16(clamping: Int((min(max(entry.x, 0), 1) * Double(max(size.width - 1, 0))).rounded())),
-                    y: UInt16(clamping: Int((min(max(entry.y, 0), 1) * Double(max(size.height - 1, 0))).rounded())),
+                    x: UInt16(clamping: Int((calibrated(entry.x, offX) * Double(max(size.width - 1, 0))).rounded())),
+                    y: UInt16(clamping: Int((calibrated(entry.y, offY) * Double(max(size.height - 1, 0))).rounded())),
                     down: entry.down)
             }
             self.activeMedia?.touch(contacts)

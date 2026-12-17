@@ -43,6 +43,9 @@ private final class AudioDatagramPort {
 }
 
 final class CarPlayAudio {
+    /// 1.10.18 音量记忆：车机有线音量 0–1，设置滑杆写入、启动恢复。
+    static var wiredVolume: Float = Float(min(1, max(0,
+        UserDefaults.standard.object(forKey: "duylWiredVolume") as? Double ?? 1)))
     let dataPort: UInt16
     let controlPort: UInt16
     let format: ReceiverAudioFormat
@@ -77,6 +80,11 @@ final class CarPlayAudio {
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
+    // 1.10.18 ducking (OpenXPlay default): prompt/navigation
+    // PCM ducks music PCM to 30% while prompt is active.
+    // All streams share renderQueue, so no lock needed.
+    private static var promptDuckUntil = 0.0
+    private static var duckLogged = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -260,13 +268,26 @@ final class CarPlayAudio {
         let inFrames = Int(buffer.frameLength)
         let inRate = format.sampleRate
         let outFrames = max(1, inFrames * 48000 / max(1, inRate))
+        let promptStream = ["alert", "navigation", "prompt"].contains(audioType)
+        let nowDuck = ProcessInfo.processInfo.systemUptime
+        if promptStream {
+            Self.promptDuckUntil = nowDuck + 0.3
+        }
+        let ducking = !promptStream && nowDuck < Self.promptDuckUntil
+        if ducking, !Self.duckLogged {
+            Self.duckLogged = true
+            onLog?("声音 ducking：提示音/导航播报期间音乐压到 30%（OpenXPlay 默认）")
+        } else if !ducking, nowDuck >= Self.promptDuckUntil {
+            Self.duckLogged = false
+        }
+        let gain: Float = Self.wiredVolume * (ducking ? 0.3 : 1.0)
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
             for channel in 0..<2 {
                 let plane = planes[min(channel, format.channels - 1)]
                 let value = plane[src].isFinite ? max(-1, min(1, plane[src])) : 0
-                let sample = UInt16(bitPattern: Int16(value * 32767))
+                let sample = UInt16(bitPattern: Int16(value * gain * 32767))
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }
@@ -565,6 +586,7 @@ final class NativeMicrophone {
     private var carBytes = 0
     private var carPeak = 0
     private var carLoggedAt = 0.0
+    private var droppedWithoutRequest = 0
     // 1.10.0: hit requires audible level, not packet count alone
     // (1.9.9 false hit: CarAudio loop fed 2500 silent packets).
     private var comboPeak = 0
@@ -801,7 +823,13 @@ final class NativeMicrophone {
         // silence at SETUP counts. 48k check: frame = 48000/50
         // = 960 samples = 1920 B PCM, encoder frames 960,
         // seal frames 960 — same 20 ms cadence as 24k/480.
-        sendSilencePacket()
+        // 1.10.18 lead padding (OpenXPlay leadPadding/
+        // silencePadding default): burst 5 silence packets
+        // (100 ms) at SETUP to prime the iPhone jitter buffer
+        // / decoder before real audio, so the first ~200 ms
+        // of speech is not clipped while the car lane opens.
+        for _ in 0..<5 { sendSilencePacket() }
+        onLog?("\(isCall ? "[CALL-RTP]" : "[SPEECH-CH5]") 静音前导填充：SETUP 已发 5 包/100ms（OpenXPlay 默认）")
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
         timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
         timer.setEventHandler { [weak self] in
@@ -1061,6 +1089,18 @@ final class NativeMicrophone {
     func feedCarPCM(_ data: Data, channel: Int, id: Int) {
         uplinkQueue.async { [weak self] in
             guard let self else { return }
+            // 1.10.18 micBytesDroppedWithoutRequest (OpenXPlay
+            // default): ch5 PCM arriving with no live uplink
+            // request (idle/stopped, or car lane not open) is
+            // dropped, never buffered into the next uplink.
+            guard self.state == .capturing || self.state == .starting,
+                  self.carMicIsOpen, !self.combos.isEmpty else {
+                self.droppedWithoutRequest += 1
+                if self.droppedWithoutRequest == 1 || self.droppedWithoutRequest % 100 == 0 {
+                    self.onLog?("车机麦无请求丢包：累计丢弃 \(self.droppedWithoutRequest) 帧 ch5（无上行请求/车机通道未开，OpenXPlay 默认）")
+                }
+                return
+            }
             self.carFrames += 1; self.carBytes += data.count
             let channels = self.settings.effectiveCarChannels
             let frameBytes = channels * 2

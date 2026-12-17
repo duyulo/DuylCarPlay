@@ -180,6 +180,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 0 = normal, 1 = 30 FPS, 2 = also at most 720p. Raised by CWL("自动重启") when a browser keeps hitching.
     private var pendingRestartReason: String?
     private let appearanceControl = ChoiceMenu(items: ReceiverConfiguration.Appearance.allCases.map(\.title))
+    // 1.10.18 六项：自动连接 / 音量记忆 / 触摸校正（设置简洁，默认即用）
+    private let autoConnectSwitch = UISwitch()
+    private var autoConnectTask: DispatchWorkItem?
+    private let volumeSlider = UISlider()
+    private let volumeValueLabel = UILabel()
+    private let touchOffsetXSlider = UISlider()
+    private let touchOffsetYSlider = UISlider()
+    private let touchScaleSlider = UISlider()
+    private let touchOffsetXLabel = UILabel()
+    private let touchOffsetYLabel = UILabel()
+    private let touchScaleLabel = UILabel()
     /// CarPlay keys under the inline video.
     private let controlBar = UIStackView()
     private let carLifeCard = UIStackView()
@@ -695,7 +706,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 设置里改的值不再被覆盖。
         UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
                                                   "duylSessionLayer": 3, "duylCarMicScheme": 1,
-                                                  "duylCallTiming": 1])
+                                                  "duylCallTiming": 1,
+                                                  "duylVoiceScheme": 0, "duylCallScheme": 0])
+        // 1.10.18 OpenXPlay defaults (user: set his as
+        // default; build464 voice/video call proven): car
+        // mic voice, call A dual-frame deferred open.
+        // One-time migration, manual choices persist after.
+        if !UserDefaults.standard.bool(forKey: "duylV11018OpenXPlayDefaults") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV11018OpenXPlayDefaults")
+            d.set(0, forKey: "duylVoiceScheme")
+            d.set(0, forKey: "duylMicSource")
+            d.set(1, forKey: "duylCarMicScheme")
+            d.set(0, forKey: "duylCallScheme")
+            d.set(1, forKey: "duylCallTiming")
+            d.set(true, forKey: "duylMicAutoTest")
+        }
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV180DefaultsReset")
@@ -1178,14 +1204,94 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshUSBPhysicalState()
         refreshLinkStatusLabels()
     }
+    /// 自动连接（默认开）：配件接入防抖 0.5 秒后启动，避免拔插抖动误触发。
+    /// 只在前台、未运行、有线输出且配件仍在时启动；手动停止后不自动重连
+    /// （只响应接入事件）。Wi-Fi 不一致仍走原启动拦截。
+    private func scheduleAutoConnect() {
+        guard UserDefaults.standard.object(forKey: "duylAutoConnect") as? Bool ?? true else { return }
+        autoConnectTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, !self.running, !self.waitingForNetwork,
+                  UIApplication.shared.applicationState == .active,
+                  self.outputMode == .carLifeWired,
+                  EAAccessoryManager.shared().connectedAccessories.contains(where: {
+                      $0.protocolStrings.contains(WiredCarLifeOutput.protocolName)
+                  }) else { return }
+            self.log(CWL("自动连接：检测到车机 USB，自动启动 CarPlay"))
+            self.toggleReceiver()
+        }
+        autoConnectTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
+    }
+    @objc private func autoConnectChanged() {
+        UserDefaults.standard.set(autoConnectSwitch.isOn, forKey: "duylAutoConnect")
+        if !autoConnectSwitch.isOn { autoConnectTask?.cancel(); autoConnectTask = nil }
+        log(autoConnectSwitch.isOn ? CWL("自动连接已开启：插线自动启动") : CWL("自动连接已关闭：插线后手动启动"))
+    }
+    @objc private func volumeChanged() {
+        let value = min(1, max(0, volumeSlider.value))
+        UserDefaults.standard.set(Double(value), forKey: "duylWiredVolume")
+        CarPlayAudio.wiredVolume = value
+        volumeValueLabel.text = "\(Int((value * 100).rounded()))%"
+    }
+    @objc private func touchCalibrationChanged() {
+        let d = UserDefaults.standard
+        d.set(Double(touchOffsetXSlider.value), forKey: "duylTouchOffsetX")
+        d.set(Double(touchOffsetYSlider.value), forKey: "duylTouchOffsetY")
+        d.set(Double(touchScaleSlider.value), forKey: "duylTouchScale")
+        refreshTouchCalibrationLabels()
+    }
+    private func refreshTouchCalibrationLabels() {
+        touchOffsetXLabel.text = String(format: "%+.0f%%", touchOffsetXSlider.value * 100)
+        touchOffsetYLabel.text = String(format: "%+.0f%%", touchOffsetYSlider.value * 100)
+        touchScaleLabel.text = String(format: "%.0f%%", touchScaleSlider.value * 100)
+    }
+    private func sliderRow(icon: String, color: UIColor, title: String,
+                           slider: UISlider, value: UILabel) -> SettingsRow {
+        let image = UIImageView(image: SettingsIcon.image(icon, color))
+        image.setContentHuggingPriority(.required, for: .horizontal)
+        let label = UILabel(); label.text = title
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        slider.minimumTrackTintColor = color
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        value.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        value.textColor = .secondaryLabel; value.textAlignment = .right
+        value.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        value.setContentHuggingPriority(.required, for: .horizontal)
+        let stack = UIStackView(arrangedSubviews: [image, label, slider, value])
+        stack.axis = .horizontal; stack.spacing = 12; stack.alignment = .center
+        stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 29).isActive = true
+        return .view(stack)
+    }
+    private func touchCalibrationPage() -> SettingsPageController {
+        page(CWL("触摸校正")) { [unowned self] in
+            [
+                SettingsSection(footer: CWL("车机触摸点偏了才调：左右/上下偏移 ±5%，缩放 95%–105%。默认 0 / 0 / 100% 即不校正，立即生效。"), [
+                    self.sliderRow(icon: "arrow.left.and.right", color: .systemBlue, title: CWL("左右偏移"),
+                                   slider: self.touchOffsetXSlider, value: self.touchOffsetXLabel),
+                    self.sliderRow(icon: "arrow.up.and.down", color: .systemBlue, title: CWL("上下偏移"),
+                                   slider: self.touchOffsetYSlider, value: self.touchOffsetYLabel),
+                    self.sliderRow(icon: "arrow.up.left.and.arrow.down.right", color: .systemBlue, title: CWL("触摸缩放"),
+                                   slider: self.touchScaleSlider, value: self.touchScaleLabel),
+                    .action(CWL("恢复默认"), icon: ("arrow.counterclockwise", .systemGray)) { [unowned self] in
+                        self.touchOffsetXSlider.value = 0; self.touchOffsetYSlider.value = 0
+                        self.touchScaleSlider.value = 1; self.touchCalibrationChanged()
+                        self.log(CWL("触摸校正已恢复默认"))
+                    }
+                ])
+            ]
+        }
+    }
     @objc private func usbAccessoryChanged(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard note.name == .EAAccessoryDidDisconnect else {
-                // 重新插线只刷新 USB 行，不自动启动（手动点启动习惯不变）。
                 if !self.running { self.refreshUSBPhysicalState() }
+                self.scheduleAutoConnect()
                 return
             }
+            self.autoConnectTask?.cancel(); self.autoConnectTask = nil
             // 1.8.6 物理断开判别：以 connectedAccessories 里是否还有
             // CarLife 配件为准。流关闭（看门狗重开/创建重试/会话层
             // 切换间隙）配件仍在，不进这里、绝不误停。
@@ -2433,6 +2539,22 @@ extension ReceiverViewController {
         displayControls.forEach { $0.addTarget(self, action: #selector(displaySettingChanged), for: .valueChanged) }
         appearanceControl.selectedSegmentIndex = defaults.integer(forKey: "carPlayAppearance")
         appearanceControl.addTarget(self, action: #selector(appearanceChanged), for: .valueChanged)
+        autoConnectSwitch.isOn = defaults.object(forKey: "duylAutoConnect") as? Bool ?? true
+        autoConnectSwitch.addTarget(self, action: #selector(autoConnectChanged), for: .valueChanged)
+        volumeSlider.minimumValue = 0; volumeSlider.maximumValue = 1
+        volumeSlider.value = Float(min(1, max(0, defaults.object(forKey: "duylWiredVolume") as? Double ?? 1)))
+        CarPlayAudio.wiredVolume = volumeSlider.value
+        volumeValueLabel.text = "\(Int((volumeSlider.value * 100).rounded()))%"
+        volumeSlider.addTarget(self, action: #selector(volumeChanged), for: .valueChanged)
+        for (slider, key, fallback, lo, hi) in [
+            (touchOffsetXSlider, "duylTouchOffsetX", 0.0, Float(-0.05), Float(0.05)),
+            (touchOffsetYSlider, "duylTouchOffsetY", 0.0, Float(-0.05), Float(0.05)),
+            (touchScaleSlider, "duylTouchScale", 1.0, Float(0.95), Float(1.05))] {
+            slider.minimumValue = lo; slider.maximumValue = hi
+            slider.value = min(hi, max(lo, Float(defaults.object(forKey: key) as? Double ?? fallback)))
+            slider.addTarget(self, action: #selector(touchCalibrationChanged), for: .valueChanged)
+        }
+        refreshTouchCalibrationLabels()
         passwordField.isSecureTextEntry = true
         passwordField.textContentType = .password
         ipField.keyboardType = .decimalPad
@@ -2578,33 +2700,39 @@ extension ReceiverViewController {
 
     fileprivate func rootSettingsPage() -> SettingsPageController {
         page(CWL("设置")) { [unowned self] in
-            var connection: [SettingsRow] = [
-                .page(CWL("使用说明"), icon: ("book.fill", .systemOrange)) { [unowned self] in self.usagePage() }
-            ]
-            connection.append(.page(CWL("Wi-Fi 预设"), icon: ("wifi", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
-            connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
-            connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
-            return [
-                SettingsSection(CWL("连接与输出"), connection),
-                SettingsSection("CarPlay", [
+            [
+                SettingsSection(CWL("连接"), [
+                    .page(CWL("Wi-Fi 预设"), icon: ("wifi", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() },
+                    .control(CWL("自动连接"), icon: ("bolt.fill", .systemGreen), autoConnectSwitch),
+                    .control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput),
+                    .page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() },
+                ]),
+                SettingsSection(CWL("显示与声音"), [
                     .page(CWL("画面"), icon: ("rectangle.on.rectangle", .systemGreen), detail: { [unowned self] in
                         self.followsCarScreen ? CWL("跟随车机") : self.resolutionControl.selectedTitle.components(separatedBy: "（").first
                     }) { [unowned self] in self.displayPage() },
-                    .control(CWL("CarPlay 外观"), icon: ("circle.lefthalf.filled", .systemBlue), appearanceControl),
+                    .control(CWL("昼夜模式"), icon: ("circle.lefthalf.filled", .systemBlue), appearanceControl),
+                    .page(CWL("触摸校正"), icon: ("hand.tap.fill", .systemBlue), detail: { [unowned self] in
+                        (self.touchOffsetXSlider.value == 0 && self.touchOffsetYSlider.value == 0
+                         && self.touchScaleSlider.value == 1) ? CWL("默认") : CWL("已校正")
+                    }) { [unowned self] in self.touchCalibrationPage() },
                     .page(CWL("声音"), icon: ("speaker.wave.2.fill", .systemOrange), detail: { [unowned self] in
-                        self.soundOutput == .carWithin ? CWL("接收设备播放") : CWL("iPhone 输出")
+                        "\(Int((self.volumeSlider.value * 100).rounded()))%"
                     }) { [unowned self] in self.soundPage() },
-                    .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("方向盘按键"), icon: ("steeringwheel", .systemTeal)) { [unowned self] in self.steeringPage() },
+                    .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
+                ]),
+                SettingsSection(CWL("个性化与车辆"), [
                     .page(CWL("个性化"), icon: ("paintpalette.fill", .systemPink)) { [unowned self] in self.personalizationPage() },
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                 ]),
-                SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › DuylCarPlay」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
+                SettingsSection(CWL("后台与小组件"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › DuylCarPlay」中打开「锁定时允许 CarPlay」。桌面小组件点按即可打开 App 启动。"), [
                     .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
                     .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
                 ] + projectionActivitySettingsRow()),
                 SettingsSection(CWL("支持"), [
-                    .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
+                    .page(CWL("使用说明"), icon: ("book.fill", .systemOrange)) { [unowned self] in self.usagePage() },
+                    .page(CWL("连接诊断"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
                     }) { [unowned self] in self.diagnosticsPage() }
                 ])
@@ -2752,39 +2880,17 @@ extension ReceiverViewController {
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("自动：CarLife 连接时优先有线发声，无需蓝牙。MyLife（有线）：声音经 USB 发给车机。车机蓝牙需先配对并选中车机蓝牙。改出口后下次连接生效。"), [
+                SettingsSection(footer: CWL("自动：CarLife 连接时优先有线发声，无需蓝牙。MyLife（有线）：声音经 USB 发给车机。车机蓝牙需先配对并选中车机蓝牙。改出口后下次连接生效。车机音量自动记忆，下次连接恢复。"), [
                     .control(CWL("声音出口"), icon: ("speaker.wave.2.fill", .systemOrange), audioRouteControl),
+                    self.sliderRow(icon: "speaker.wave.3.fill", color: .systemOrange, title: CWL("车机音量"),
+                                   slider: self.volumeSlider, value: self.volumeValueLabel),
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
                 ]),
-                SettingsSection(CWL("麦克风"), footer: CWL("语音默认车机麦克风（B 谷歌 VR窗口），无声自动切手机麦克风兜底；选手机则直接用手机麦克风。通话强制车机麦克风禁手机回退，通话方案/时机与语音探测手动切换测试。改设置后下次语音/通话生效。"), [
+                SettingsSection(CWL("麦克风"), footer: CWL("默认 OpenXPlay 配置：语音车机麦克风（B 谷歌 VR窗口，无声自动切手机麦克风兜底），通话双帧延后开麦、强制车机麦克风。"), [
                     .control(CWL("麦克风总开关"), icon: ("mic.fill", .systemRed),
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
-                             }),
-                    .control(CWL("语音方案"), icon: ("mic.circle.fill", .systemOrange),
-                             savedChoice("duylVoiceScheme", items: [CWL("车机麦克风（推荐）"), CWL("手机麦克风")]) { [weak self] index in
-                                 let d = UserDefaults.standard
-                                 if index == 0 {
-                                     d.set(0, forKey: "duylMicSource")
-                                     d.set(1, forKey: "duylCarMicScheme")
-                                     d.set(true, forKey: "duylMicAutoTest")
-                                 } else {
-                                     d.set(2, forKey: "duylMicSource")
-                                 }
-                                 self?.log(CWL("语音方案：{1}（下次语音生效）", [index == 0 ? "车机麦克风 B 谷歌 VR窗口，手机兜底" : "手机麦克风"]))
-                             }),
-                    .control(CWL("通话方案"), icon: ("phone.fill", .systemGreen),
-                             savedChoice("duylCallScheme", items: [CWL("A 助理双帧"), CWL("B 谷歌协商")]) { [weak self] index in
-                                 self?.log(CWL("通话方案：{1}（下次通话生效）", [index == 1 ? "B 谷歌协商" : "A 助理双帧"]))
-                             }),
-                    .control(CWL("通话时机"), icon: ("timer", .systemIndigo),
-                             savedChoice("duylCallTiming", items: [CWL("SETUP 立即开麦"), CWL("首下行包后开麦")]) { [weak self] index in
-                                 self?.log(CWL("通话时机：{1}（下次通话生效）", [index == 1 ? "首下行包后开麦（嬴政）" : "SETUP 立即开麦（商鞅）"]))
-                             }),
-                    .control(CWL("语音探测"), icon: ("waveform", .systemTeal),
-                             savedChoice("duylCarProbe", items: [CWL("800ms"), CWL("1400ms")]) { [weak self] index in
-                                 self?.log(CWL("语音探测：{1}（下次语音生效）", [index == 1 ? "1400ms（谷歌）" : "800ms（已证默认）"]))
                              }),
                     .info(CWL("麦克风状态"), microphoneStatusText)
                 ]),
@@ -2875,7 +2981,7 @@ extension ReceiverViewController {
     private func projectionActivitySettingsRow() -> [SettingsRow] {
         #if os(iOS) && !targetEnvironment(macCatalyst)
         if #available(iOS 16.2, *) {
-            return [.page(CWL("灵动岛与实时活动"), icon: ("capsule.fill", .systemIndigo)) { [unowned self] in
+            return [.page(CWL("小组件与实时活动"), icon: ("capsule.fill", .systemIndigo)) { [unowned self] in
                 self.projectionActivitySettingsPage()
             }]
         }
@@ -2884,7 +2990,7 @@ extension ReceiverViewController {
     }
 
     private func projectionActivitySettingsPage() -> SettingsPageController {
-        page(CWL("灵动岛与实时活动")) { [unowned self] in
+        page(CWL("小组件与实时活动")) { [unowned self] in
             let enabled = savedSwitch(projectionActivityEnabledKey, defaultValue: projectionActivityDefaultEnabled) { [weak self] active in
                 guard let self else { return }
                 if active { self.refreshProjectionActivity(force: true) }
@@ -3444,13 +3550,19 @@ extension ReceiverViewController {
             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() }
         ]
         rows += [
+            .info(CWL("USB 车机"), usbLinkConnected ? (usbAccessoryName ?? CWL("已连接")) : CWL("未连接")),
+            .info("Wi-Fi", wifiLinkLabel.text ?? CWL("检测中…")),
+            .info(CWL("CarPlay"), carLifeConnected ? CWL("已连接，车机显示中") : (running ? CWL("连接中") : CWL("未启动"))),
+            .info(CWL("自动连接"), (UserDefaults.standard.object(forKey: "duylAutoConnect") as? Bool ?? true) ? CWL("已开启") : CWL("已关闭")),
+            .info(CWL("车机音量"), "\(Int((volumeSlider.value * 100).rounded()))%"),
+            .info(CWL("麦克风"), microphoneStatusText),
             .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
         ]
         return SettingsSection(CWL("诊断信息"), rows)
     }
 
     private func diagnosticsPage() -> SettingsPageController {
-        page(CWL("诊断与实验")) { [unowned self] in
+        page(CWL("连接诊断")) { [unowned self] in
             experimentSections() + [diagnosticsSection()]
         }
     }

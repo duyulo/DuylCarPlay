@@ -3,7 +3,6 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 
-@main
 struct ProjectionWidget: Widget {
     private func label(_ phase: ProjectionActivity.Phase) -> LocalizedStringKey {
         switch phase {
@@ -74,5 +73,45 @@ import WidgetKit
 @main
 struct ProjectionWidget: Widget {
     var body: some WidgetConfiguration { EmptyWidgetConfiguration() }
+}
+#endif
+
+#if os(iOS) && !targetEnvironment(macCatalyst)
+/// 1.10.18 桌面小组件：点按打开 App 并启动 CarPlay（duylcarplay://start）。
+/// 无 App Group，不读共享状态，静态时间线零刷新成本。
+struct DuylCarPlayHomeWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "DuylCarPlayHomeWidget",
+                            provider: HomeWidgetProvider()) { _ in
+            VStack(spacing: 6) {
+                Image(systemName: "car.side.fill")
+                    .font(.title2)
+                Text("DuylCarPlay").font(.headline)
+                Text("点按启动 CarPlay").font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .widgetURL(URL(string: "duylcarplay://start"))
+        }
+        .configurationDisplayName("DuylCarPlay")
+        .description("点按打开并启动 CarPlay")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+private struct HomeWidgetEntry: TimelineEntry { let date = Date() }
+private struct HomeWidgetProvider: TimelineProvider {
+    func placeholder(in context: Context) -> HomeWidgetEntry { HomeWidgetEntry() }
+    func getSnapshot(in context: Context, completion: @escaping (HomeWidgetEntry) -> Void) {
+        completion(HomeWidgetEntry())
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<HomeWidgetEntry>) -> Void) {
+        completion(Timeline(entries: [HomeWidgetEntry()], policy: .never))
+    }
+}
+@main
+struct DuylCarPlayWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        ProjectionWidget()
+        DuylCarPlayHomeWidget()
+    }
 }
 #endif

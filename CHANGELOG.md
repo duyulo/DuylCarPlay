@@ -25,6 +25,14 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.18（build 101）· 2026-12-17
+
+- 按 OpenXPlay 默认（用户令「给他的设置成默认」；最新版 build464 用户实测语音/视频通话均正常）：一次性迁移 `duylV11018OpenXPlayDefaults` 切语音车机麦（B 谷歌 VR窗口+手机兜底）、通话 A 助理双帧+延后首下行包开麦、强制车机禁手机回退；之后手动值不再覆盖（设置已无手动行，见下）。
+- 搬 OpenXPlay 三项（谷歌排序 P1–P3，只借规格不抄代码）：①静音前导填充（leadPadding/silencePadding）——上行 SETUP 同步突发 5 包/100ms 静音帧垫抖动缓冲/解码器，防车机通道拉起期前约 200ms 语音被剪；②无请求丢麦包（micBytesDroppedWithoutRequest）——无上行请求或车机通道未开时到达的 ch5 PCM 直接丢弃计数、不缓冲进下一条上行（顺带堵住 combos 未建时喂入的越界风险）；③声音 ducking——提示音/导航播报 PCM 活跃期（每块续 300ms）音乐 PCM 压到 30%，播报结束自动恢复，全流共享 renderQueue 无锁。改动文件：`App/CarPlayAudio.swift`（forwardPCM ducking、startSilenceKeepalive 前导填充、feedCarPCM 无请求丢包）、`App/ReceiverViewController.swift`（默认迁移+设置简化）。
+- 设置再简化（用户令移除测试按钮）：设置→声音→麦克风只留总开关+状态两行，删语音方案/通话方案/通话时机/语音探测全部手动测试行，底层默认即 OpenXPlay 配置。**不搬**（用户/谷歌定）：方向盘返回键（用户令不用）、仪表导航（1.9.4 曾致画面不显示）、超跑声浪（无 CAN）、停车视频（高危）。
+- 结果：本地模拟全 PASS（见回报），实车待验——语音连发三条看首字是否被剪、微信通话/视频通话两边声音、导航播报时音乐是否自动压低。
+- 并入六项小功能（用户令，谷歌方案先行、只借规格；UI 优化设置简洁好看）：①触摸校正——左右/上下偏移 ±5%、缩放 95%–105% 三滑杆+恢复默认，`NativeReceiver.touches` 归一化变换钳位，默认不校正；②昼夜模式——沿用 CarPlay 外观跟随系统/浅/深（键 `carPlayAppearance` 不变），设置行改名「昼夜模式」；③连接诊断——诊断页改名并加 USB/Wi-Fi/CarPlay/自动连接/音量/麦克风状态行（只读，不动仪表通道）；④小组件——新增桌面小组件点按 `duylcarplay://start` 启动，WidgetBundle 与实时活动并存，静态时间线；⑤自动连接——默认开，配件接入防抖 0.5 秒自动启动，手动停止不重连，Wi-Fi 拦截不变；⑥音量记忆——声音页车机音量滑杆 0–100%（默认 100%，键 `duylWiredVolume`），PCM 增益乘 ducking，自动恢复。设置首页重组为连接/显示与声音/个性化与车辆/后台与小组件/支持五组。改动文件：`App/ReceiverViewController.swift`、`App/NativeReceiver.swift`、`App/CarPlayAudio.swift`、`ProjectionWidget/ProjectionWidget.swift`。结果：本地模拟全 PASS（见回报），实车待验——插线自动启动、音量记忆恢复、触摸校正手感、小组件点按启动。
+
 ## 1.10.17（build 100）· 2026-12-17
 
 - 简化麦克风设置（用户令：选择太多看不懂、没找到语音/通话切换）：设置→声音→麦克风只留总开关、语音方案（车机麦克风推荐=B 谷歌 VR窗口+手机自动兜底 / 手机麦克风）、通话方案（A 助理双帧 / B 谷歌协商）两个显眼选择与状态行；删来源/车机麦方案/自动测试轮换/开始自动测试/上次成功组合及麦克风因素整组 UI（会话模式/输入/mix/保活/采样率/声道/编码），底层默认值与自动兜底保留不变。
