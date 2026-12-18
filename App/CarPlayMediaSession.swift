@@ -53,6 +53,8 @@ final class CarPlayMediaSession {
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
     /// Consumers opt in; existing output transports keep their current stop policies.
     var onVideoSourceState: ((UUID, Bool) -> Void)?
+    /// 1.10.22: event channel (HID + forceKeyFrame) closed mid-session.
+    var onEventChannelClosed: (() -> Void)?
     init(queue: DispatchQueue, secret: SymmetricKey, peerAddress: String, audioEnabled: Bool, hevc: Bool,
          verifiedStreams: VerifiedMediaStreams? = nil) {
         self.queue = queue; self.secret = secret; self.peerAddress = peerAddress
@@ -275,6 +277,7 @@ final class CarPlayMediaSession {
         connection.onClose = { [weak self, weak connection] _ in
             guard let self, self.verifiedStreams == nil || self.event === connection else { return }
             self.event = nil; self.eventCipher = nil; self.onLog?(CWL("事件通道已关闭"))
+            self.onEventChannelClosed?()
         }
         connection.start()
         flushNightMode()

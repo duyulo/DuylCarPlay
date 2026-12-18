@@ -529,6 +529,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
+    private var lastVideoAt: Date?
+    private var lastAutoRestartAt: Date?
+    private var mediaWatchdog: Timer?
+    private var eventChannelDead = false
     private var identity: AccessoryIdentity?
     private var running = false
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
@@ -1045,8 +1049,27 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ])
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onControlVerified = { [weak self] in self?.sameDevice.didVerifyControl() }
+        receiver.onEventChannelClosed = { [weak self] in
+            guard let self, self.running, self.displayedVideo else { return }
+            self.eventChannelDead = true
+            let generation = self.localStartupID
+            self.log("[MEDIA-HEALTH] 事件通道关闭，2秒后自动重启CarPlay")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.running, self.displayedVideo, self.localStartupID == generation else { return }
+                self.autoRestartCarPlay(reason: "事件通道关闭")
+            }
+        }
+        mediaWatchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            // Static page can be quiet: silence alone never restarts.
+            // Only silence + dead event channel (freeze signature) does.
+            guard let self, self.running, self.displayedVideo, self.eventChannelDead,
+                  let last = self.lastVideoAt, Date().timeIntervalSince(last) > 10 else { return }
+            self.log("[MEDIA-HEALTH] 视频静默超过10秒且事件通道已死，自动重启CarPlay")
+            self.autoRestartCarPlay(reason: "视频静默且事件通道已死")
+        }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
+            self.lastVideoAt = Date(); self.eventChannelDead = false
             // Nothing local is visible in the background without PiP: save the decoding work.
             if UIApplication.shared.applicationState == .background && !self.pictureInPicture.canKeepSessionInBackground {
                 self.skippedLocalVideo = true; return
@@ -1393,6 +1416,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     deinit {
+        mediaWatchdog?.invalidate()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
     }
@@ -2082,7 +2106,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             guard saveSettings(config) else { return }
             if keepAliveSwitch.isOn { keepAlive.start() }
-            view.endEditing(true); running = true; modeControl.isEnabled = false; setEditing(false)
+            view.endEditing(true); running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
             receiverPicker.isEnabled = false; receiverBrowser.stop()
             UIApplication.shared.isIdleTimerDisabled = true
             startButton.setTitle(CWL("停止 iPad 连接"), for: .normal)
@@ -2112,7 +2136,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
-            running = true; modeControl.isEnabled = false; setEditing(false)
+            running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
             statusLabel.text = CWL("正在启动本机 CarPlay…")
@@ -2173,7 +2197,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
-        running = true; modeControl.isEnabled = false; setEditing(false)
+        running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
         startButton.setTitle(CWL("停止接收"), for: .normal)
         startButton.configuration?.image = UIImage(systemName: "stop.fill")
         UIApplication.shared.isIdleTimerDisabled = true; statusLabel.text = CWL("正在启动接收服务…")
@@ -2267,7 +2291,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         waitingForNetwork = false
         clearStartupHint()
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
-        running = false
+        running = false; keepAlive.carPlayActive = false; lastVideoAt = nil; eventChannelDead = false
         sessionHasVehicleButton = false
         pictureInPicture.stop { [weak self] in
             guard let self, !self.running else { return }
@@ -2405,6 +2429,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard UIApplication.shared.applicationState == .active else {
             pendingRestartReason = reason; log(CWL("回到 DuylCarPlay 后重启：{1}", [String(describing: reason)])); return
         }
+        restartCarPlay(reason: reason)
+    }
+    private func autoRestartCarPlay(reason: String) {
+        guard running, modeControl.selectedSegmentIndex == 1 else { return }
+        if let last = lastAutoRestartAt, Date().timeIntervalSince(last) < 30 {
+            log("[MEDIA-HEALTH] 自动重启去重（30秒内已重启），跳过：\(reason)"); return
+        }
+        lastAutoRestartAt = Date()
         restartCarPlay(reason: reason)
     }
     private func restartCarPlay(reason: String, preservingBackgroundAudio: Bool = false) {

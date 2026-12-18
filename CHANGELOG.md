@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.22（build 105）· 2026-12-18
+
+- 车机卡住点击无反应修复（1.10.21 晚段日志 18:02–18:28，用户未测视频通话，18:14/18:22 两次手动停止重连）：两次冻结同构——最后关键帧/feedback 后约 1–2 秒出现「后台保持已恢复」（音频路由变化/静音播放已停止），随即「事件通道已关闭」，视频/feedback/关键帧请求全停，但 EA 心跳与车机触摸 ch6 仍入站（HID 走已死的事件通道，故点按无反应）。GPT gpt-6.2-astra（中转站逐个试最高可用）与 Gemini gemini-3.8-flash 独立方案共识：保活 revive 的 setCategory/setActive/player.play 扰动共享音频会话为首要触发，事件通道关闭无自愈放大冻结。分歧按 GPT：不采 Gemini 停 1.5s 定期关键帧（保留已证时序），语音卡（speech SETUP→命中 0.9–1.1s 三次正常）不改开麦时序，判别靠新日志。
+- 修复：①CarPlay 活跃期保活 revive 直接跳过（不改 category/不 setActive/不 play，日志 `[KEEPALIVE] CarPlay活跃期跳过…`），会话结束 watchdog 自动恢复；②事件通道关闭回调链 CarPlayMediaSession→NativeReceiver→Receiver，运行且已出画时 2 秒后自动 restartCarPlay（新 verified session，不复用旧计数器）；③媒体看门狗：视频静默 >10 秒且事件通道已死才自动重启（静态画面静默不误重启），延迟回调绑启动代际；自动重启 30 秒去重，判别日志 `[MEDIA-HEALTH]`。
+- 改动文件：`App/BackgroundKeepAlive.swift`、`App/CarPlayMediaSession.swift`、`App/NativeReceiver.swift`、`App/ReceiverViewController.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 97 新增 8 项。
+- 结果：模拟 1202/1202 PASS；GPT 质检 gpt-6.2-astra 两轮：首轮不通过（静态画面误重启/延迟回调无代际/Timer 生命周期/carPlayActive 无同步），修复后复检通过、无阻断；未推 GitHub，实车待验——长跑不卡死、卡住时 2–5 秒自动重连、语音消息卡感、视频通话（仍未测）。
+
 ## 1.10.21（build 104）· 2026-12-18
 
 - 视频通话无声修复（1.10.20 实测视频无声、语音消息卡一下记下后修；日志 DuylCarPlay-2026-12-18：语音电话 telephony 车机麦持续命中，视频段 speech 手机 voiceChat 组合 cannotInterruptOthers 重试未结束即被 telephony SETUP 取代，旧组合继续激活共享 AVAudioSession/等路由，ch5 仅约 11 帧静音后停流 19 秒不恢复，复用失效通道续静默）。Gemini 分析与本地代码审查一致：跨实例 owner/generation 隔离缺失 + ch5 stall 无自愈；嬴政/商鞅派单因 cwproxy http 凭证拒绝、系统连接器批准超时未落地（待批准）。

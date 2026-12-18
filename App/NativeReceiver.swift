@@ -59,6 +59,7 @@ final class NativeReceiver {
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onProjectionVideoReady: (() -> Void)?
     var onFailure: (() -> Void)?
+    var onEventChannelClosed: (() -> Void)?
 
     /// 1.10.8: route car mic open/close to both outputs.
     func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
@@ -397,6 +398,7 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
+                media.onEventChannelClosed = { [weak self] in DispatchQueue.main.async { self?.onEventChannelClosed?() } }
                 media.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                 // 1.8.9: wired CarLife audio PCM forward.
                 // Only claim the PCM tap when a CarLife output exists;

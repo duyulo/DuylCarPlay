@@ -25,6 +25,16 @@ final class BackgroundKeepAlive {
     private var watchdog: Timer?
     private var restarts = 0
     private(set) var isRunning = false
+    /// 1.10.22: while CarPlay is streaming, revive must not touch the shared
+    /// audio session (setCategory/setActive/player.play): both 2026-12-18
+    /// freezes followed a revive within a second, then the event channel
+    /// closed and video/feedback stopped while EA heartbeat/touch lived.
+    private static var carPlayActiveFlag = false
+    var carPlayActive: Bool {
+        get { Self.lock.lock(); defer { Self.lock.unlock() }; return Self.carPlayActiveFlag }
+        set { Self.lock.lock(); Self.carPlayActiveFlag = newValue; Self.lock.unlock() }
+    }
+    private var reviveSkips = 0
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
@@ -86,6 +96,13 @@ final class BackgroundKeepAlive {
 
     private func revive(reason: String) {
         guard isRunning else { return }
+        if carPlayActive {
+            reviveSkips += 1
+            if reviveSkips <= 3 || reviveSkips % 10 == 0 {
+                onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话")
+            }
+            return
+        }
         restarts += 1
         let ok = play(reason: reason)
         // Log the first few and then every 10th so a flapping session cannot flood the log.
