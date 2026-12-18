@@ -539,6 +539,31 @@ final class NativeMicrophone {
     private enum State { case idle, starting, capturing, stopped }
     private var state: State = .idle
     private var generation = 0
+    // 1.10.21 video-call silence: cross-instance uplink owner.
+    // A speech phone combo blocked in cannotInterrupt retries /
+    // route waits outlived its TEARDOWN and kept mutating the
+    // shared AVAudioSession after telephony SETUP replaced it;
+    // ch5 stopped after ~11 silent frames and never recovered.
+    // Each SETUP claims ownership synchronously; superseded
+    // instances may only clean up themselves.
+    private let ownerID = UUID()
+    private static var currentOwnerID: UUID?
+    private static let ownerLock = NSRecursiveLock() // arbitration: check+shared-effect atomic, claim blocks
+    private var isCurrentOwner: Bool {
+        Self.ownerLock.lock(); defer { Self.ownerLock.unlock() }
+        return Self.currentOwnerID == ownerID
+    }
+    private var invalidated = false // guarded by ownerLock (arbitration)
+    /// Session-mutation gate: current owner and not stopped.
+    /// stop() invalidates synchronously so a blocked retry
+    /// wakes to a closed gate even without a newer SETUP.
+    private var canMutateSession: Bool {
+        Self.ownerLock.lock(); defer { Self.ownerLock.unlock() }
+        return !invalidated && Self.currentOwnerID == ownerID
+    }
+    private func claimOwnership() {
+        Self.ownerLock.lock(); Self.currentOwnerID = ownerID; Self.ownerLock.unlock()
+    }
     private let uplinkQueue = DispatchQueue(label: "TDSCarKit.microphone", qos: .userInteractive)
     private var installedTap = false
     private var pending = Data()
@@ -584,6 +609,10 @@ final class NativeMicrophone {
     private var deferredAdvance = false
     private var watchdog: DispatchSourceTimer?
     private var carFrames = 0
+    private var lastCarFrameAt = 0.0
+    private var carOpenedAt = 0.0
+    private var carSuspectLogged = false
+    private var carRecoveryDone = false
     private var carBytes = 0
     private var carPeak = 0
     private var carLoggedAt = 0.0
@@ -607,6 +636,8 @@ final class NativeMicrophone {
     private static weak var tapSink: NativeMicrophone?
     private static var parkedEngine: AVAudioEngine?
     private static var parkedComboID = -1
+    private static var parkedLease = 0
+    private static var parkedCounted = false // active-count responsibility held by slot
     private static var parkedExpiry: DispatchWorkItem?
     private static let tapSlots = DispatchSemaphore(value: 4)
     // 1.10.3: cursor by combo id, nil = start at combos[0]
@@ -651,27 +682,45 @@ final class NativeMicrophone {
     // reuses it without resending 65572.
     private static var carMicHeldOpen = false
     private static var carMicHeldIsCall = false
+    private static var carMicHeldOwnerID: UUID?
+    private static var carMicLastFrameAt = 0.0
     private static var carMicPendingClose: DispatchWorkItem?
+    private static var carMicLease = 0
+    private static var carMicRecovering = false
     private static let carMicHoldLock = NSLock()
     /// Claim the car-mic lane. Returns true when an already
     /// open lane is reused (no 65572 resend needed).
-    private static func claimCarMicLane(isCall: Bool) -> Bool {
+    private static func claimCarMicLane(isCall: Bool, ownerID: UUID, isValid: () -> Bool) -> Bool? {
         carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
+        ownerLock.lock(); defer { ownerLock.unlock() } // held across lane update+open: owner transfer cannot interleave
+        guard isValid(), currentOwnerID == ownerID else { return nil } // superseded/stopped: explicit failure
         carMicPendingClose?.cancel(); carMicPendingClose = nil
-        let reused = carMicHeldOpen
-        carMicHeldOpen = true; carMicHeldIsCall = isCall
+        // 1.10.21: reuse only a healthy lane held for the same
+        // role; owner/role change or ch5 stale >0.5s reopens
+        // (65572 + call dual frames) instead of blind reuse.
+        let stale = ProcessInfo.processInfo.systemUptime - carMicLastFrameAt > 0.5
+        let reused = carMicHeldOpen && carMicHeldIsCall == isCall && !stale && !carMicRecovering
+        carMicLease += 1
+        carMicRecovering = false
+        carMicHeldOpen = true; carMicHeldIsCall = isCall; carMicHeldOwnerID = ownerID
+        if !reused { carMicOpen?(true, isCall) } // open inside lane lock, bound to this lease
         return reused
     }
     /// TEARDOWN: keep the lane open 2 s for the re-SETUP.
-    private static func releaseCarMicLaneDelayed(onLog: ((String) -> Void)?) {
+    private static func releaseCarMicLaneDelayed(ownerID: UUID, onLog: ((String) -> Void)?) {
         carMicHoldLock.lock()
+        guard carMicHeldOwnerID == ownerID else { carMicHoldLock.unlock(); return }
         carMicPendingClose?.cancel()
+        let lease = carMicLease
         let work = DispatchWorkItem {
             carMicHoldLock.lock()
-            carMicHeldOpen = false; carMicPendingClose = nil
+            guard carMicHeldOwnerID == ownerID, carMicLease == lease else { carMicHoldLock.unlock(); return }
+            carMicHeldOpen = false; carMicPendingClose = nil; carMicHeldOwnerID = nil
             let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
-            carMicHoldLock.unlock()
+            // Close inside the lock: claim/open cannot interleave
+            // between the owner check and the close frame.
             carMicOpen?(false, wasCall)
+            carMicHoldLock.unlock()
             onLog?("车机麦保持开麦 2 秒到期，已发关麦 65571")
         }
         carMicPendingClose = work
@@ -679,14 +728,34 @@ final class NativeMicrophone {
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 2.0, execute: work)
         onLog?("车机麦 TEARDOWN 后保持开麦 2 秒，重 SETUP 复用不重开")
     }
+    /// Bounded recovery: mark lane recovering (not reusable)
+    /// and close atomically under the lane lock.
+    private static func beginCarMicRecovery(ownerID: UUID, isValid: () -> Bool) -> Int? {
+        carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
+        ownerLock.lock(); defer { ownerLock.unlock() }
+        guard isValid(), currentOwnerID == ownerID, carMicHeldOwnerID == ownerID else { return nil }
+        carMicRecovering = true
+        carMicOpen?(false, false)
+        return carMicLease
+    }
+    private static func endCarMicRecovery(ownerID: UUID, lease: Int, isValid: () -> Bool) -> Bool {
+        carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
+        ownerLock.lock(); defer { ownerLock.unlock() }
+        guard isValid(), currentOwnerID == ownerID, carMicHeldOwnerID == ownerID,
+              carMicRecovering, carMicLease == lease else { return false }
+        carMicRecovering = false
+        carMicOpen?(true, false)
+        return true
+    }
     /// Combo switch / silent: close now, drop the hold.
-    private static func closeCarMicLaneNow() {
+    private static func closeCarMicLaneNow(ownerID: UUID) {
         carMicHoldLock.lock()
+        guard carMicHeldOwnerID == nil || carMicHeldOwnerID == ownerID else { carMicHoldLock.unlock(); return }
         carMicPendingClose?.cancel(); carMicPendingClose = nil
-        carMicHeldOpen = false
+        carMicHeldOpen = false; carMicHeldOwnerID = nil; carMicRecovering = false
         let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
+        carMicOpen?(false, wasCall) // inside lock, see delayed close
         carMicHoldLock.unlock()
-        carMicOpen?(false, wasCall)
     }
     private static let rotationLock = NSLock()
     private var combo: MicCombo { combos[min(comboIndex, max(0, combos.count - 1))] }
@@ -720,12 +789,24 @@ final class NativeMicrophone {
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(rawValue: 9)!, using: .udp)
     }
-    func start() { uplinkQueue.async { self.startOnQueue() } }
+    private var startClaimed = false
+    func start() {
+        // Lifecycle gate + ownership claim as one protected
+        // step: repeat start / start-after-stop must not steal
+        // ownership from the live uplink.
+        Self.ownerLock.lock()
+        guard !startClaimed, !invalidated else { Self.ownerLock.unlock(); return }
+        startClaimed = true
+        claimOwnership() // inside arbitration lock: stop cannot interleave
+        Self.ownerLock.unlock()
+        uplinkQueue.async { self.startOnQueue() }
+    }
     private func startOnQueue() {
         guard state == .idle else {
             onLog?("麦克风启动忽略：状态非 idle（防重入）")
             return
         }
+        guard isCurrentOwner else { state = .stopped; return }
         state = .starting
         generation += 1
         let gen = generation
@@ -794,11 +875,14 @@ final class NativeMicrophone {
     private func openCarMicNow() {
         carOpenDeferred = false
         carMicIsOpen = true
-        let reusedLane = Self.claimCarMicLane(isCall: isCall)
+        carOpenedAt = ProcessInfo.processInfo.systemUptime
+        guard let reusedLane = Self.claimCarMicLane(isCall: isCall, ownerID: ownerID, isValid: { canMutateSession }) else {
+            onLog?("[GEN-CHK] 开麦被取代/已停止，终止车机麦启动")
+            carMicIsOpen = false
+            return
+        }
         if reusedLane {
             onLog?("\(isCall ? "[CALL-TX]" : "[SPEECH-CH5]") 车机麦克风：复用保持开麦的 ch5 通道，不重发 65572")
-        } else {
-            Self.carMicOpen?(true, isCall)
         }
     }
     /// First downlink packet (嬴政 call timing): open now.
@@ -887,7 +971,7 @@ final class NativeMicrophone {
         Self.consecutiveFailures += 1
     }
     private func beginCapture() {
-        guard state == .starting else { return } // on uplinkQueue
+        guard state == .starting, isCurrentOwner else { return } // on uplinkQueue; 1.10.21 superseded speech combo must not touch session
         Self.pendingSessionRestore?.cancel(); Self.pendingSessionRestore = nil
         if format.isOpus, opusEncoder == nil {
             do { opusEncoder = try NativeOpusEncoder(rate: rate) } catch {
@@ -907,6 +991,7 @@ final class NativeMicrophone {
         state = .capturing
         do {
             try startCaptureAttempt(label: combo.label, voiceChat: combo.voiceChat, voiceProcessing: combo.voiceProcessing)
+            guard canMutateSession else { finishSuperseded(); return }
             Self.consecutiveFailures = 0
             if !activeCounted { Self.changeActiveCaptures(1); activeCounted = true }
             markStep("采集中（\(combo.label)）")
@@ -928,7 +1013,36 @@ final class NativeMicrophone {
         let timer = DispatchSource.makeTimerSource(queue: uplinkQueue)
         timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
         timer.setEventHandler { [weak self] in
-            guard let self, self.state == .starting || self.state == .capturing else { return }
+            guard let self, self.isCurrentOwner, self.state == .starting || self.state == .capturing else { return }
+            // 1.10.21 ch5 stall bounded recovery (GPT plan):
+            // lane opened then frames stopped (video log: 11
+            // frames then 19s silence). Stall >=1s = suspect
+            // (log only); once the lane has been open >=5s and
+            // is still stalled (or never framed), one recovery:
+            // 65571, wait 250ms, 65572. Dual frames not resent
+            // (isCall=false), no loop, no phone fallback.
+            if self.isCall, self.combo.isCar, self.carMicIsOpen {
+                let nowStall = ProcessInfo.processInfo.systemUptime
+                let lastFrame = self.carFrames > 0 ? self.lastCarFrameAt : self.carOpenedAt
+                let stall = nowStall - lastFrame
+                if stall >= 1.0, !self.carSuspectLogged {
+                    self.carSuspectLogged = true
+                    self.onLog?("[CALL-TX] ch5 通道 suspect：\(String(format: "%.1f", stall))s 无 ch5 帧（已收 \(self.carFrames) 帧），不作健康通道复用")
+                }
+                if stall >= 1.0, nowStall - self.carOpenedAt >= 5.0, !self.carRecoveryDone {
+                    self.carRecoveryDone = true
+                    self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，双帧不重发）")
+                    let recoveryLease = Self.beginCarMicRecovery(ownerID: self.ownerID, isValid: { self.canMutateSession })
+                    self.uplinkQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        guard let self, self.isCurrentOwner,
+                              self.state == .starting || self.state == .capturing,
+                              self.carMicIsOpen else { return }
+                        if let recoveryLease, Self.endCarMicRecovery(ownerID: self.ownerID, lease: recoveryLease, isValid: { self.canMutateSession }) {
+                            self.onLog?("[CALL-TX] ch5 停流有界恢复：已重开 65572，观察 ch5 是否恢复")
+                        }
+                    }
+                }
+            }
             let real = self.sentPackets - self.packetsAtComboStart
             let peak = self.comboPeak
             if !self.hitMarked, real >= 25, peak >= Self.hitPeakThreshold {
@@ -998,6 +1112,7 @@ final class NativeMicrophone {
     /// capture is torn down first; car combo never held a session.
     private func advanceCombo(reason: String) {
         guard state != .stopped else { return }
+        guard isCurrentOwner else { finishSuperseded(); return }
         if carMicIsOpen, combo.isCar, carFrames == 0 {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
@@ -1008,10 +1123,10 @@ final class NativeMicrophone {
                 Self.carMicSilentHintLogged = true
                 onLog?("车机麦克风无声提示：蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
             }
-            Self.closeCarMicLaneNow()
+            Self.closeCarMicLaneNow(ownerID: ownerID)
             carMicIsOpen = false
         } else if carMicIsOpen {
-            Self.closeCarMicLaneNow()
+            Self.closeCarMicLaneNow(ownerID: ownerID)
             carMicIsOpen = false
         }
         onLog?("麦克风组合「\(combo.label)」结束判别：真实包 \(sentPackets - packetsAtComboStart)，峰值电平 \(comboPeak)/32768，tap buffer \(tapBuffers)（丢弃 \(tapDropped)），转换输出 \(converterOutFrames) 帧")
@@ -1053,6 +1168,7 @@ final class NativeMicrophone {
     /// restarts from the first instead of sticking on the last.
     private func deferCombo(reason: String) {
         guard state != .stopped else { return }
+        guard isCurrentOwner else { finishSuperseded(); return }
         onLog?("麦克风组合「\(combo.label)」结束判别：真实包 \(sentPackets - packetsAtComboStart)，峰值电平 \(comboPeak)/32768，tap buffer \(tapBuffers)（丢弃 \(tapDropped)），转换输出 \(converterOutFrames) 帧")
         teardownEngine()
         if activeCounted { Self.changeActiveCaptures(-1); activeCounted = false }
@@ -1104,7 +1220,8 @@ final class NativeMicrophone {
             // default): ch5 PCM arriving with no live uplink
             // request (idle/stopped, or car lane not open) is
             // dropped, never buffered into the next uplink.
-            guard self.state == .capturing || self.state == .starting,
+            guard self.isCurrentOwner,
+                  self.state == .capturing || self.state == .starting,
                   self.carMicIsOpen, !self.combos.isEmpty else {
                 self.droppedWithoutRequest += 1
                 if self.droppedWithoutRequest == 1 || self.droppedWithoutRequest % 100 == 0 {
@@ -1113,6 +1230,12 @@ final class NativeMicrophone {
                 return
             }
             self.carFrames += 1; self.carBytes += data.count
+            self.lastCarFrameAt = ProcessInfo.processInfo.systemUptime
+            Self.carMicHoldLock.lock(); Self.ownerLock.lock()
+            if self.canMutateSession, Self.carMicHeldOwnerID == self.ownerID {
+                Self.carMicLastFrameAt = self.lastCarFrameAt
+            }
+            Self.ownerLock.unlock(); Self.carMicHoldLock.unlock()
             let channels = self.settings.effectiveCarChannels
             let frameBytes = channels * 2
             guard data.count >= frameBytes else { return }
@@ -1195,7 +1318,8 @@ final class NativeMicrophone {
     #if os(iOS)
     static func activateCaptureSession(label: String, voiceChat: Bool, mixWithOthers: Bool,
                                        defaultToSpeaker: Bool, builtInInput: Bool,
-                                       log: ((String) -> Void)?) throws {
+                                       log: ((String) -> Void)?, shouldContinue: () -> Bool = { true }) throws {
+        guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         let session = AVAudioSession.sharedInstance()
         log?("麦克风会话现状（\(label)）：类别 \(session.category.rawValue)，模式 \(session.mode.rawValue)，选项 \(session.categoryOptions.rawValue)，其他音频播放中=\(session.isOtherAudioPlaying)，secondaryAudioShouldBeSilencedHint=\(session.secondaryAudioShouldBeSilencedHint)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))")
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
@@ -1224,6 +1348,10 @@ final class NativeMicrophone {
             }
         }
         func attempt(_ name: String, _ body: () throws -> Void) -> Error? {
+            // Arbitration lock across gate+session mutation:
+            // owner transfer (claim) blocks until attempt ends.
+            ownerLock.lock(); defer { ownerLock.unlock() }
+            guard shouldContinue() else { return ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
             do { try body(); preferBuiltIn("激活后复选"); log?("麦克风会话激活成功（\(label)：\(name)）"); return nil }
             catch {
                 log?("麦克风会话激活失败（\(label)：\(name)）：\(error.localizedDescription)\(isCannotInterruptOthers(error) ? "（cannotInterruptOthers，其他应用录音占用）" : "")")
@@ -1259,6 +1387,7 @@ final class NativeMicrophone {
         if lastError == nil { return }
         for retry in 1...3 {
             Thread.sleep(forTimeInterval: 0.3)
+            guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
             lastError = attempt("延迟 300ms 重试 \(retry)/3") {
                 try session.setCategory(.playAndRecord, mode: voiceChat ? .voiceChat : .default,
                                         options: options.union(.duckOthers))
@@ -1273,7 +1402,8 @@ final class NativeMicrophone {
     /// After setPreferredInput(builtInMic) the route can lag:
     /// give the system up to ~1 s (route-change notification is
     /// logged by observers) before judging CarAudio self-loop.
-    static func waitForBuiltInRoute(label: String, log: ((String) -> Void)?) -> Bool {
+    static func waitForBuiltInRoute(label: String, log: ((String) -> Void)?, shouldContinue: () -> Bool = { true }) throws -> Bool {
+        guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         let session = AVAudioSession.sharedInstance()
         func ports() -> [AVAudioSession.Port] { session.currentRoute.inputs.map(\.portType) }
         if ports().contains(.builtInMic) { return true }
@@ -1281,9 +1411,12 @@ final class NativeMicrophone {
         log?("麦克风输入路由暂为 CarAudio（\(label)），等待系统切换到内置麦克风…")
         for step in 1...10 {
             Thread.sleep(forTimeInterval: 0.1)
+            guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
             if step == 5,
                let builtIn = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic }) {
-                try? session.setPreferredInput(builtIn)
+                ownerLock.lock()
+                if shouldContinue() { try? session.setPreferredInput(builtIn) }
+                ownerLock.unlock()
             }
             if ports().contains(.builtInMic) {
                 log?("麦克风输入路由已切换到内置麦克风（\(label)，等待 \(step * 100)ms）")
@@ -1303,20 +1436,24 @@ final class NativeMicrophone {
     /// built-in mic exists in availableInputs at all; when one
     /// exists, prefer it, wait for the switch, and otherwise
     /// let tap buffers + peak level judge (watchdog rotation).
-    static func routeIsSelfLoopInvalid(label: String, log: ((String) -> Void)?) -> Bool {
+    static func routeIsSelfLoopInvalid(label: String, log: ((String) -> Void)?, shouldContinue: () -> Bool = { true }) throws -> Bool {
+        guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         let session = AVAudioSession.sharedInstance()
         let route = session.currentRoute.inputs.map(\.portType)
         let available = (session.availableInputs ?? []).map(\.portType)
         log?("麦克风输入路由判别（\(label)）：路由=\(route.map(\.rawValue).joined(separator: ","))，可用输入=\(available.map(\.rawValue).joined(separator: ","))")
         if route.contains(.builtInMic) || !route.contains(.carAudio) { return false }
+        guard shouldContinue() else { throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         guard available.contains(.builtInMic) else {
             log?("麦克风输入路由为 CarAudio 且无内置麦克风可用（\(label)），判自环无效")
             return true
         }
         if let builtIn = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic }) {
-            try? session.setPreferredInput(builtIn)
+            ownerLock.lock()
+            if shouldContinue() { try? session.setPreferredInput(builtIn) }
+            ownerLock.unlock()
         }
-        if waitForBuiltInRoute(label: label, log: log) { return false }
+        if try waitForBuiltInRoute(label: label, log: log, shouldContinue: shouldContinue) { return false }
         log?("麦克风输入路由仍含 CarAudio 但内置麦克风可用（\(label)），不判无效，以 tap buffer 与峰值电平判别")
         return false
     }
@@ -1325,7 +1462,19 @@ final class NativeMicrophone {
         // 1.10.0: reuse a parked running capture for the same
         // combo across TEARDOWN->re-SETUP; real packets flow
         // immediately instead of after full session/engine setup.
-        if let parked = Self.parkedEngine, Self.parkedComboID == combo.id {
+        // Atomic parked claim: slot read+clear+validity in one
+        // arbitration section; no second instance can take it.
+        Self.ownerLock.lock()
+        let claimedParked: AVAudioEngine? = (canMutateSession && Self.parkedComboID == combo.id) ? Self.parkedEngine : nil
+        if claimedParked != nil {
+            Self.parkedExpiry?.cancel(); Self.parkedExpiry = nil
+            Self.parkedEngine = nil; Self.parkedComboID = -1; Self.parkedLease += 1
+            if Self.parkedCounted { Self.parkedCounted = false; activeCounted = true }
+        }
+        Self.ownerLock.unlock()
+        if let parked = claimedParked {
+            var parkedHandedOff = false
+            defer { if !parkedHandedOff { parked.stop(); parked.inputNode.removeTap(onBus: 0) } }
             #if os(iOS)
             // 1.10.4: prewarm no longer activates the session, so
             // a parked prewarmed engine is built but not running;
@@ -1336,10 +1485,10 @@ final class NativeMicrophone {
                 try Self.activateCaptureSession(label: label, voiceChat: voiceChat,
                                                 mixWithOthers: settings.mixWithOthers,
                                                 defaultToSpeaker: route == 2,
-                                                builtInInput: combo.builtInInput, log: onLog)
+                                                builtInInput: combo.builtInInput, log: onLog, shouldContinue: { [weak self] in self?.canMutateSession ?? false })
             }
-            if Self.routeIsSelfLoopInvalid(label: label, log: onLog) {
-                Self.discardParked()
+            if try Self.routeIsSelfLoopInvalid(label: label, log: onLog, shouldContinue: { [weak self] in self?.canMutateSession ?? false }) {
+                parked.stop(); parked.inputNode.removeTap(onBus: 0)
                 throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环且无内置麦克风可用，组合「\(label)」判无效"))
             }
             #if os(iOS)
@@ -1355,17 +1504,19 @@ final class NativeMicrophone {
             #endif
             if discardForRoute {
                 onLog?("麦克风停放引擎路由仍为 CarAudio（组合「\(label)」），丢弃停放引擎、路由切换后重建采集引擎")
-                Self.discardParked()
+                parked.stop(); parked.inputNode.removeTap(onBus: 0)
             } else {
+            Self.ownerLock.lock()
+            guard canMutateSession else { Self.ownerLock.unlock(); parked.stop(); parked.inputNode.removeTap(onBus: 0); throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
             if !parked.isRunning {
                 parked.prepare()
-                try parked.start()
+                do { try parked.start() } catch { Self.ownerLock.unlock(); throw error }
             }
-            Self.parkedExpiry?.cancel(); Self.parkedExpiry = nil
-            Self.parkedEngine = nil; Self.parkedComboID = -1
             engine = parked
             installedTap = true
+            parkedHandedOff = true
             Self.tapSink = self
+            Self.ownerLock.unlock()
             registerSessionObservers()
             if !connectionStarted { connection.start(queue: uplinkQueue); connectionStarted = true }
             markStep("复用已运行采集（\(label)）")
@@ -1391,9 +1542,12 @@ final class NativeMicrophone {
         try Self.activateCaptureSession(label: label, voiceChat: voiceChat,
                                         mixWithOthers: settings.mixWithOthers,
                                         defaultToSpeaker: route == 2,
-                                        builtInInput: combo.builtInInput, log: onLog)
+                                        builtInInput: combo.builtInInput, log: onLog, shouldContinue: { [weak self] in self?.canMutateSession ?? false })
+        Self.ownerLock.lock()
+        guard canMutateSession else { Self.ownerLock.unlock(); throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         try? session.setPreferredSampleRate(Double(rate))
         try? session.setPreferredIOBufferDuration(0.02)
+        Self.ownerLock.unlock()
         let available = session.availableInputs ?? []
         markStep("激活音频会话（\(label)）")
         // 1.9.8: no input route = nothing to capture; fail this
@@ -1405,7 +1559,7 @@ final class NativeMicrophone {
         onLog?("麦克风会话：档位 \(label)，session 采样率 \(Int(session.sampleRate)) Hz，输入可用=\(session.isInputAvailable)，输入路由=\(session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ","))，可用输入=\(available.map { $0.portType.rawValue }.joined(separator: ","))")
         // 1.10.0: CarAudio input is our own virtual accessory
         // (self-loop silence, 1.9.9 false hit); never a real mic.
-        if Self.routeIsSelfLoopInvalid(label: label, log: onLog) {
+        if try Self.routeIsSelfLoopInvalid(label: label, log: onLog, shouldContinue: { [weak self] in self?.canMutateSession ?? false }) {
             throw ProtocolError.malformed(CWL("麦克风输入路由为 CarAudio 自环且无内置麦克风可用，组合「\(label)」判无效"))
         }
         registerSessionObservers()
@@ -1439,11 +1593,14 @@ final class NativeMicrophone {
         }
         if !connectionStarted { connection.start(queue: uplinkQueue); connectionStarted = true }
         markStep("安装 tap（\(label)）")
-        installTap()
+        try installTap()
         markStep("引擎 prepare（\(label)）")
+        Self.ownerLock.lock()
+        guard canMutateSession else { Self.ownerLock.unlock(); throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代")) }
         engine.prepare()
         markStep("引擎 start（\(label)）")
-        try engine.start()
+        do { try engine.start() } catch { Self.ownerLock.unlock(); throw error }
+        Self.ownerLock.unlock()
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             guard let self else { return }
@@ -1467,11 +1624,17 @@ final class NativeMicrophone {
         })
         #endif
     }
-    private func installTap() {
+    private func installTap() throws {
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+        Self.ownerLock.lock()
+        guard canMutateSession else {
+            Self.ownerLock.unlock()
+            throw ProtocolError.malformed(CWL("麦克风组合已被新上行取代"))
+        }
         Self.tapSink = self
-        Self.installTap(on: engine)
+        Self.installTap(on: engine) // inside arbitration: owner cannot transfer mid-install
         installedTap = true
+        Self.ownerLock.unlock()
     }
     private static func installTap(on engine: AVAudioEngine) {
         let slots = Self.tapSlots
@@ -1523,13 +1686,20 @@ final class NativeMicrophone {
             _ = engine.inputNode; _ = engine.mainMixerNode
             installTap(on: engine)
             engine.prepare()
+            ownerLock.lock()
+            guard parkedEngine == nil else { ownerLock.unlock(); engine.stop(); return }
+            parkedLease += 1
+            let lease = parkedLease
             parkedEngine = engine; parkedComboID = combo.id
             let work = DispatchWorkItem {
-                guard parkedEngine === engine else { return }
+                ownerLock.lock()
+                guard parkedEngine === engine, parkedLease == lease else { ownerLock.unlock(); return }
                 discardParked()
+                ownerLock.unlock()
                 log?("麦克风预热引擎到期丢弃（未激活会话，不动音频会话）")
             }
             parkedExpiry = work
+            ownerLock.unlock()
             DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: work)
             log?("麦克风采集已预热待命（组合「\(combo.label)」，仅建引擎未激活会话），SETUP 时激活并启动")
         } catch {
@@ -1543,18 +1713,22 @@ final class NativeMicrophone {
         onLog?("麦克风音频配置变化，重装 tap：输入格式 \(Self.describe(input))")
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         converter = nil
-        installTap()
+        do { try installTap() } catch { onLog?("麦克风配置变化重装 tap 被取代，跳过"); return }
         if !engine.isRunning {
-            do { try engine.start() } catch {
-                onLog?("麦克风配置变化后重启引擎失败：\(error.localizedDescription)")
+            Self.ownerLock.lock()
+            if canMutateSession {
+                do { try engine.start() } catch {
+                    onLog?("麦克风配置变化后重启引擎失败：\(error.localizedDescription)")
+                }
             }
+            Self.ownerLock.unlock()
         }
     }
     private func teardownEngine() {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver); self.configurationObserver = nil }
         for observer in sessionObservers { NotificationCenter.default.removeObserver(observer) }
         sessionObservers.removeAll()
-        if Self.tapSink === self { Self.tapSink = nil }
+        Self.ownerLock.lock(); if Self.tapSink === self { Self.tapSink = nil }; Self.ownerLock.unlock()
         engine.stop()
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         converter = nil
@@ -1565,33 +1739,49 @@ final class NativeMicrophone {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver); self.configurationObserver = nil }
         for observer in sessionObservers { NotificationCenter.default.removeObserver(observer) }
         sessionObservers.removeAll()
-        if Self.tapSink === self { Self.tapSink = nil }
+        Self.ownerLock.lock(); if Self.tapSink === self { Self.tapSink = nil }; Self.ownerLock.unlock()
+        Self.ownerLock.lock()
+        guard Self.currentOwnerID == ownerID else {
+            // Superseded: clean up only own engine, never the slot.
+            Self.ownerLock.unlock()
+            engine.stop()
+            if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+            return
+        }
         Self.discardParked()
+        Self.parkedLease += 1
+        let lease = Self.parkedLease
         Self.parkedEngine = engine
         Self.parkedComboID = combo.id
         converter = nil
         let counted = activeCounted
+        Self.parkedCounted = counted
         activeCounted = false
         let log = onLog
+        let parkedOwnerID = ownerID
         let parked = engine
         let work = DispatchWorkItem {
-            guard Self.parkedEngine === parked else { return }
-            Self.discardParked()
-            if counted { Self.changeActiveCaptures(-1) }
+            Self.ownerLock.lock()
+            guard Self.parkedEngine === parked, Self.parkedLease == lease else { Self.ownerLock.unlock(); return }
+            Self.discardParked() // settles parkedCounted exactly once
+            Self.ownerLock.unlock()
             log?("麦克风保持的采集引擎到期停止，释放会话")
-            Self.scheduleSessionRestore(onLog: log)
+            Self.scheduleSessionRestore(ownerID: parkedOwnerID, onLog: log)
         }
         Self.parkedExpiry = work
+        Self.ownerLock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
         onLog?("麦克风采集引擎保持运行 8 秒待下次 SETUP 复用（组合「\(combo.label)」）")
     }
     private static func discardParked() {
+        ownerLock.lock(); defer { ownerLock.unlock() }
         parkedExpiry?.cancel(); parkedExpiry = nil
         if let parked = parkedEngine {
             parked.stop()
             parked.inputNode.removeTap(onBus: 0)
         }
-        parkedEngine = nil; parkedComboID = -1
+        parkedEngine = nil; parkedComboID = -1; parkedLease += 1
+        if parkedCounted { parkedCounted = false; changeActiveCaptures(-1) }
     }
     private func handleTapBuffer(_ buffer: AVAudioPCMBuffer) {
         guard state == .capturing else { tapDropped += 1; return }
@@ -1649,9 +1839,31 @@ final class NativeMicrophone {
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
     }
-    func stop() { uplinkQueue.async { self.stopOnQueue() } }
+    func stop() {
+        Self.ownerLock.lock(); invalidated = true; Self.ownerLock.unlock() // synchronous gate close under arbitration lock
+        uplinkQueue.async { self.stopOnQueue() }
+    }
+    /// Idempotent superseded cleanup: timers, engine, count,
+    /// connection. Never cursor/lane/session-restore/onState.
+    private func finishSuperseded() {
+        guard state != .stopped else { return }
+        state = .stopped; generation += 1
+        if carMicIsOpen {
+            // Recycle lane still owned by self (owner-checked
+            // inside); no-op if new instance already claimed it.
+            Self.releaseCarMicLaneDelayed(ownerID: ownerID, onLog: onLog)
+            carMicIsOpen = false
+        }
+        watchdog?.cancel(); watchdog = nil
+        silenceTimer?.cancel(); silenceTimer = nil
+        teardownEngine()
+        if activeCounted { Self.changeActiveCaptures(-1); activeCounted = false }
+        connection.cancel(); pending.removeAll()
+        onLog?("[GEN-CHK] 旧上行已被新 SETUP 取代，静默清理不扰新通话")
+    }
     private func stopOnQueue() {
         guard state != .stopped else { return }
+        if !isCurrentOwner { finishSuperseded(); return }
         let wasCapturing = state == .capturing
         // TEARDOWN before a level-verified hit counts as combo
         // failure (silent packets included): next SETUP tries
@@ -1680,7 +1892,7 @@ final class NativeMicrophone {
             // 1.10.16: TEARDOWN keeps the car lane open 2 s;
             // telephony re-SETUP reuses it instead of paying
             // head-unit lane restart inside a ~40 ms window.
-            Self.releaseCarMicLaneDelayed(onLog: onLog)
+            Self.releaseCarMicLaneDelayed(ownerID: ownerID, onLog: onLog)
             carMicIsOpen = false
         }
         state = .stopped
@@ -1699,7 +1911,7 @@ final class NativeMicrophone {
                 onLog?("麦克风已停止（组合「\(combo.label)」），本轮喂回 \(sentPackets) 包（静音保活 \(silencePackets) 包，车机麦 \(carFrames) 帧）")
             }
             DispatchQueue.main.async { self.onState?(false, CWL("已停止")) }
-            if !park { Self.scheduleSessionRestore(onLog: onLog) }
+            if !park { Self.scheduleSessionRestore(ownerID: ownerID, onLog: onLog) }
         }
     }
     /// 1.9.6: after the uplink ends, hand the audio session back
@@ -1707,12 +1919,13 @@ final class NativeMicrophone {
     /// others) so WeChat etc. can record again. Delayed 1.5 s
     /// and cancelled by the next capture, so the SETUP/TEARDOWN
     /// loop does not flip the category every 200 ms.
-    private static func scheduleSessionRestore(onLog: ((String) -> Void)?) {
+    private static func scheduleSessionRestore(ownerID: UUID, onLog: ((String) -> Void)?) {
         pendingSessionRestore?.cancel()
         let work = DispatchWorkItem {
             pendingSessionRestore = nil
             #if os(iOS)
-            guard !hasActiveCapture else { return }
+            ownerLock.lock(); defer { ownerLock.unlock() }
+            guard currentOwnerID == ownerID, !hasActiveCapture else { return }
             let session = AVAudioSession.sharedInstance()
             guard session.category == .playAndRecord else { return }
             if BackgroundKeepAlive.holdsAudioSession {
@@ -1918,9 +2131,9 @@ final class MicAutoTester {
             try NativeMicrophone.activateCaptureSession(label: combo.label, voiceChat: combo.voiceChat,
                                                         mixWithOthers: settings.mixWithOthers,
                                                         defaultToSpeaker: false,
-                                                        builtInInput: combo.builtInInput, log: onLog)
+                                                        builtInInput: combo.builtInInput, log: onLog, shouldContinue: { [weak self] in self?.generation == gen })
             let route = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
-            if NativeMicrophone.routeIsSelfLoopInvalid(label: combo.label, log: onLog) {
+            if try NativeMicrophone.routeIsSelfLoopInvalid(label: combo.label, log: onLog, shouldContinue: { [weak self] in self?.generation == gen }) {
                 results.append(Result(combo: combo, passed: false, packets: 0, peak: 0,
                                       route: route, reason: "输入路由 CarAudio 自环且无内置麦克风可用判无效"))
                 index += 1

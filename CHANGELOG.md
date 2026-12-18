@@ -25,6 +25,15 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.21（build 104）· 2026-12-18
+
+- 视频通话无声修复（1.10.20 实测视频无声、语音消息卡一下记下后修；日志 DuylCarPlay-2026-12-18：语音电话 telephony 车机麦持续命中，视频段 speech 手机 voiceChat 组合 cannotInterruptOthers 重试未结束即被 telephony SETUP 取代，旧组合继续激活共享 AVAudioSession/等路由，ch5 仅约 11 帧静音后停流 19 秒不恢复，复用失效通道续静默）。Gemini 分析与本地代码审查一致：跨实例 owner/generation 隔离缺失 + ch5 stall 无自愈；嬴政/商鞅派单因 cwproxy http 凭证拒绝、系统连接器批准超时未落地（待批准）。
+- 修复：①全局 uplink owner，SETUP 同步 claim，superseded 旧实例只清理自己，禁改会话/游标/车道/session-restore/tapSink，cannotInterrupt 重试与路由等待逐轮查 owner；②车机麦通道 owner 化，close/release 校验 owner，复用须同角色且距最后 ch5 ≤0.5s，否则重发 65572+双帧；③通话 ch5 停流自愈：停流 ≥0.7s 重发 65572（双帧不重发），最多 3 次、间隔 ≥1s，判别日志 `[CALL-TX] ch5 停流自愈`/`[GEN-CHK]`。
+- 改动文件：`App/CarPlayAudio.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟脚本 group 96 新增 10 项。
+- 两方案复核（2026-12-18 用户令 GPT 与谷歌分别给方案、GPT 最高模型质检）：GPT gpt-6.1-sol（astra 组内不可用逐个试后最高可用）与 Gemini gemini-3-flash-preview（3.8-flash 503、Pro 429 后换）独立方案共识根因同上；分歧按 GPT——不采 Gemini 首下行延时 200ms 开麦/双帧拆 50ms（保留已证时序），停流自愈改 GPT 有界恢复（停流 ≥1s suspect、开麦满 5s 单次 65571→250ms→65572、双帧不重发、无循环）。
+- GPT 质检循环 11 轮（gpt-6.1-sol）：逐轮修复取消门 throws 传播、统一仲裁锁（ownerLock 递归锁覆盖 session/lane/tap/引擎/停放槽校验+副作用）、lane lease、停放 lease+计数责任交接、superseded 统一清理与 lane 回收、MicAutoTester generation 门等阻断，第 11 轮通过、无阻断。
+- 结果：模拟 1194/1194 PASS（group 96 扩展）；GPT 质检通过；未推 GitHub，Actions 编译与实车待验视频通话双向声音（先语音消息触发 speech 后立刻视频、再单独直接视频），语音卡后修。
+
 ## 1.10.20（build 103）· 2026-12-17
 
 - 视频通话无声修复（1.10.19 实测语音/语音电话通、视频电话无声；先经谷歌方案 gemini-3.8-flash，再按 GPT 排序+两席收敛实现，冲突不照抄：双帧顺序冻结 65560 type0+MODULE单项(1,1)、不用编造帧）。
