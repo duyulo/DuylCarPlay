@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.23（build 106）· 2026-12-19
+
+- 熄屏长跑自动断开修复（1.10.22 实测视频通话正常、暂时没问题最接近需要；日志 DuylCarPlay-2026-12-19：15:46:35 TEARDOWN 后保活 revive 被 1.10.22 新规跳过达 50 次、静音播放持续停止，18:02 后台约 13 分钟后 18:15:28 事件通道关闭、自动重启成功重连，18:20:07 USB 物理断开此前链路正常）。GPT gpt-6.3-astra（中转站逐个试最高可用）与 Gemini gemini-3.8-flash 独立方案共识：1.10.22 全跳过 revive 留下熄屏无音频后台凭据缺口，恢复保活只能 play-only（原静音 player 直接 play，不 setCategory/setActive/重建，后者是 1.10.21 冻结触发）；USB 物理断开独立问题（线材/供电/车机复位）不归因保活。分歧：GPT 建议默认关 A/B，定版默认开+节流+判别日志（用户要修复长跑，play 后秒断日志可判）。
+- 修复：CarPlay 活跃期 revive 改 play-only——原 player 已停且距上次尝试 ≥10 秒才 `player.play()` 一次，日志 `[KEEPALIVE] CarPlay活跃期play-only恢复静音保活…play=/isPlaying=`；player 不存在/节流内仍跳过。事件关闭自动重启、媒体看门狗、通话/语音/触摸/方向盘路径不动。
+- 改动文件：`App/BackgroundKeepAlive.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 98 新增 5 项。
+- 结果：模拟 1207/1207 PASS；GPT 质检 gpt-6.3-astra 两轮：首轮不通过（play 隐式激活会话风险），加 sessionCompatible 门控（playback/playAndRecord+mixWithOthers 才 play-only）后复检通过、无阻断；未推 GitHub，实车待验——熄屏长跑 >30 分钟不断、play-only 日志后无秒断、视频通话不回归。
+
 ## 1.10.22（build 105）· 2026-12-18
 
 - 车机卡住点击无反应修复（1.10.21 晚段日志 18:02–18:28，用户未测视频通话，18:14/18:22 两次手动停止重连）：两次冻结同构——最后关键帧/feedback 后约 1–2 秒出现「后台保持已恢复」（音频路由变化/静音播放已停止），随即「事件通道已关闭」，视频/feedback/关键帧请求全停，但 EA 心跳与车机触摸 ch6 仍入站（HID 走已死的事件通道，故点按无反应）。GPT gpt-6.2-astra（中转站逐个试最高可用）与 Gemini gemini-3.8-flash 独立方案共识：保活 revive 的 setCategory/setActive/player.play 扰动共享音频会话为首要触发，事件通道关闭无自愈放大冻结。分歧按 GPT：不采 Gemini 停 1.5s 定期关键帧（保留已证时序），语音卡（speech SETUP→命中 0.9–1.1s 三次正常）不改开麦时序，判别靠新日志。

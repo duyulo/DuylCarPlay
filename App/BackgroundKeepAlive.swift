@@ -35,6 +35,9 @@ final class BackgroundKeepAlive {
         set { Self.lock.lock(); Self.carPlayActiveFlag = newValue; Self.lock.unlock() }
     }
     private var reviveSkips = 0
+    /// 1.10.23: play-only revive throttle (see revive()).
+    private var lastPlayOnlyAt: Date?
+    private var playOnlyAttempts = 0
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
@@ -97,6 +100,25 @@ final class BackgroundKeepAlive {
     private func revive(reason: String) {
         guard isRunning else { return }
         if carPlayActive {
+            // 1.10.23: 1.10.22 skipped revive entirely, but a stopped silent
+            // player leaves screen-off long runs with no audio background
+            // credential (2026-12-19: revive skipped 50x, event channel
+            // closed ~13 min into background). GPT gpt-6.3-astra + Gemini
+            // consensus: restore ONLY player.play() on the existing player
+            // (no setCategory/setActive/rebuild, which froze 1.10.21),
+            // throttled to one attempt per 10 s, result logged so a
+            // play-then-die pattern is visible in the log.
+            let session = AVAudioSession.sharedInstance()
+            let sessionCompatible = (session.category == .playback || session.category == .playAndRecord)
+                && session.categoryOptions.contains(.mixWithOthers)
+            if let player, !player.isPlaying, sessionCompatible,
+               lastPlayOnlyAt.map({ Date().timeIntervalSince($0) >= 10 }) ?? true {
+                lastPlayOnlyAt = Date()
+                playOnlyAttempts += 1
+                let ok = player.play()
+                onLog?("[KEEPALIVE] CarPlay活跃期play-only恢复静音保活（\(reason)，第\(playOnlyAttempts)次，play=\(ok)，isPlaying=\(player.isPlaying)），不改音频会话")
+                return
+            }
             reviveSkips += 1
             if reviveSkips <= 3 || reviveSkips % 10 == 0 {
                 onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话")
