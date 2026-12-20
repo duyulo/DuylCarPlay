@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.24（build 107）· 2026-12-20
+
+- 中间断线+外呼无铃无麦+通话后音小仪表语音输入修复（1.10.23 实测；日志 DuylCarPlay-2026-12-20）。断线证据：18:55:10.950 play-only play=true→18:55:12.235 事件通道关闭，18:59:15.924 play=true→18:59:16.024 关闭，USB/EA 心跳仍活，软件断非 USB（18:44/18:51 USB 物理断开为另两次）。外呼 18:55:58 telephony24k 首下行后开麦 ch5 0 帧、5s 恢复仍无；来电 18:59:20 同序恢复后 ch5 持续命中。GPT gpt-6.2-astra（6.3-astra 中转断连后最高可用）与 Gemini gemini-3.8-flash 独立方案，并对照 OpenXPlay 砸壳 IPA 字符串规格（本地仅 build457，build464 文件不在本机，未抽身份）：MyLifePhoneCallState/PhoneCalls 与 VR 分离、BackgroundRunner/keepAliveGraph、PCMMusicDuck/phoneVolumeApplied。
+- 修复：①撤回 play-only revive，CarPlay 活跃期保活不碰共享 AVAudioSession（含 player.play），长跑靠 PiP/后台生命周期+事件通道自动重启；②通话态独立于 VR——telephony 只发 65560+MODULE单项(1,1) 与 VR=0 全表，不再置模块4=1（语音保留 B VR 窗口）；关麦无条件收敛 65571+65557/(1,0)+VR=0 全表，callStateActive/callPending 不被 speech 上行覆盖，有界恢复继承 isCall；③telephony SETUP 立即开麦为默认（延后改手动 duylCallTiming=1），ch5 零帧有界恢复提前到 2s（有帧停流仍 5s）。
+- 改动文件：`App/BackgroundKeepAlive.swift`、`App/CarLifeOutput.swift`、`App/CarPlayAudio.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 98 改写+99 新增 7 项。
+- 结果：模拟 1213/1213 PASS；GPT 质检 gpt-6.2-sol（用户令质检不用最新模型）首轮不通过（恢复重发通话态/握手期VR表），加 preserveCallState 与关麦发表门控后复检通过、无阻断；未推 GitHub，实车待验——熄屏长跑不断/无 play-only 日志、外呼铃声+对方听到、来电不回归、挂断后音量恢复仪表退出语音输入。
+
 ## 1.10.23（build 106）· 2026-12-19
 
 - 熄屏长跑自动断开修复（1.10.22 实测视频通话正常、暂时没问题最接近需要；日志 DuylCarPlay-2026-12-19：15:46:35 TEARDOWN 后保活 revive 被 1.10.22 新规跳过达 50 次、静音播放持续停止，18:02 后台约 13 分钟后 18:15:28 事件通道关闭、自动重启成功重连，18:20:07 USB 物理断开此前链路正常）。GPT gpt-6.3-astra（中转站逐个试最高可用）与 Gemini gemini-3.8-flash 独立方案共识：1.10.22 全跳过 revive 留下熄屏无音频后台凭据缺口，恢复保活只能 play-only（原静音 player 直接 play，不 setCategory/setActive/重建，后者是 1.10.21 冻结触发）；USB 物理断开独立问题（线材/供电/车机复位）不归因保活。分歧：GPT 建议默认关 A/B，定版默认开+节流+判别日志（用户要修复长跑，play 后秒断日志可判）。

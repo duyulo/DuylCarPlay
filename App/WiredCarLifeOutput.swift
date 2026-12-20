@@ -82,8 +82,8 @@ final class WiredCarLifeOutput: NSObject {
     /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.8: forward car mic open/close (65572/65571).
-    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
-        queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall) }
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
+        queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
     }
 
     func start(width: Int, height: Int, fps: Int) {

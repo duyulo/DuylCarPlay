@@ -52,8 +52,8 @@ final class CarLifeOutput {
     /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
-    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
-        queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall) }
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
+        queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
     }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
@@ -699,6 +699,8 @@ final class CarLifeSession {
     // window; sustained VR=1 (1.10.6) pinned the cluster in
     // VR-listening, resend/rotation never opened ch5.
     private var carMicOpen = false
+    /// 1.10.24: call lifecycle independent of mic lane/VR.
+    private var callStateActive = false
     // 1.10.14: scheme snapshot at session creation (immutable
     // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
     private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 0 ? 0 : 1  // 1.10.15 默认 B（实测命中）
@@ -1049,22 +1051,47 @@ final class CarLifeSession {
         send(1, 65574, payload)
         log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B")
     }
-    func setCarMicOpen(_ open: Bool, isCall: Bool = false) {
-        let callSchemeA = isCall && (UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1)
-        // 1.10.14 A/B manual schemes on 1.10.8 base.
-        if open, carMicOpen {
+    func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
+        let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
+        if open {
+            // 1.10.24 (OpenXPlay MyLifePhoneCallState spec):
+            // telephony uses module1 call state only, never VR
+            // module4 (VR routes HU mic to local voice engine,
+            // dashboard pinned in voice-input, media ducked).
+            // Speech keeps the proven B VR window.
+            if isCall, callSchemeA, !callStateActive {
+                sendCallState(1); callStateActive = true
+                sendModuleStatus(force: true, vrRunning: false)
+            } else if !isCall, carMicScheme == 1, !carMicOpen {
+                sendModuleStatus(force: true, vrRunning: true)
+            }
+            if carMicOpen {
+                let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
+                log?("车机麦开麦 65572 重发（通话=\(isCall)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+                return
+            }
+            carMicOpen = true
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572 重发（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(!isCall && carMicScheme == 1)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
-        guard open != carMicOpen else { return }
-        carMicOpen = open
-        if open, callSchemeA { sendCallState(1) }
-        if open, carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: true) }
-        let sent = send(1, open ? 65572 : 65571, wireType: carMicScheme == 0 ? 0 : nil)
-        if !open, callSchemeA { sendCallState(0) }
-        if !open, carMicScheme == 1 { sendModuleStatus(force: true) }
-        log?("车机麦\(open ? "开麦 65572" : "关麦 65571")（方案\(carMicScheme == 0 ? "A双席 type0" : "B谷歌 type3+VR窗口")）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+        // Close: always converge state even if lane already
+        // closed or wasCall was overwritten by speech uplink.
+        let wasOpen = carMicOpen
+        carMicOpen = false
+        if wasOpen { _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil) }
+        let hadCallState = callStateActive
+        if callStateActive, !preserveCallState {
+            if callSchemeA { sendCallState(0) }
+            callStateActive = false
+        }
+        // QC: no spurious VR=0 table during handshake when
+        // nothing was open and no call state was pending;
+        // recovery close (preserve) sends no table either.
+        if carMicScheme == 1, !preserveCallState, wasOpen || hadCallState {
+            sendModuleStatus(force: true, vrRunning: false)
+        }
+        log?("[CALL-STATE] 车机麦关麦收敛：wasOpen=\(wasOpen) callState已清 VR=0 全表已发")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.

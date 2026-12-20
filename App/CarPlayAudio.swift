@@ -660,7 +660,12 @@ final class NativeMicrophone {
     /// 1 = defer open until first downlink packet (default),
     /// 0 = open at SETUP immediately (manual test only).
     private var callTimingDeferred: Bool {
-        isCall && (UserDefaults.standard.object(forKey: "duylCallTiming") as? Int != 0)
+        // 1.10.24: telephony opens at SETUP immediately by
+        // default (outgoing ringback: deferring to first
+        // downlink left ch5 at 0 frames, 2026-12-20 log;
+        // OpenXPlay phoneCallState is independent). Manual
+        // duylCallTiming=1 restores deferred for A/B.
+        isCall && (UserDefaults.standard.object(forKey: "duylCallTiming") as? Int == 1)
     }
     private var carOpenDeferred = false
     /// Car mic confirmed silent this app session: probe
@@ -669,7 +674,7 @@ final class NativeMicrophone {
     private static var carMicSilentHintLogged = false
     /// 1.10.8: set by NativeReceiver; ch1 65572 open /
     /// 65571 close around the uplink window (三方定版).
-    static var carMicOpen: ((Bool, Bool) -> Void)?  // (open, isCall)
+    static var carMicOpen: ((Bool, Bool, Bool) -> Void)?  // (open, isCall, preserveCallState)
     private var carMicIsOpen = false
     private var carMicResent = false
     // 1.10.16 telephony fix: the iPhone tore the telephony
@@ -682,6 +687,7 @@ final class NativeMicrophone {
     // reuses it without resending 65572.
     private static var carMicHeldOpen = false
     private static var carMicHeldIsCall = false
+    private static var carMicCallPending = false
     private static var carMicHeldOwnerID: UUID?
     private static var carMicLastFrameAt = 0.0
     private static var carMicPendingClose: DispatchWorkItem?
@@ -703,6 +709,7 @@ final class NativeMicrophone {
         carMicLease += 1
         carMicRecovering = false
         carMicHeldOpen = true; carMicHeldIsCall = isCall; carMicHeldOwnerID = ownerID
+        if isCall { carMicCallPending = true }
         if !reused { carMicOpen?(true, isCall) } // open inside lane lock, bound to this lease
         return reused
     }
@@ -716,10 +723,10 @@ final class NativeMicrophone {
             carMicHoldLock.lock()
             guard carMicHeldOwnerID == ownerID, carMicLease == lease else { carMicHoldLock.unlock(); return }
             carMicHeldOpen = false; carMicPendingClose = nil; carMicHeldOwnerID = nil
-            let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
+            let wasCall = carMicHeldIsCall || carMicCallPending; carMicHeldIsCall = false; carMicCallPending = false
             // Close inside the lock: claim/open cannot interleave
             // between the owner check and the close frame.
-            carMicOpen?(false, wasCall)
+            carMicOpen?(false, wasCall, false)
             carMicHoldLock.unlock()
             onLog?("车机麦保持开麦 2 秒到期，已发关麦 65571")
         }
@@ -730,21 +737,21 @@ final class NativeMicrophone {
     }
     /// Bounded recovery: mark lane recovering (not reusable)
     /// and close atomically under the lane lock.
-    private static func beginCarMicRecovery(ownerID: UUID, isValid: () -> Bool) -> Int? {
+    private static func beginCarMicRecovery(ownerID: UUID, isCall: Bool, isValid: () -> Bool) -> Int? {
         carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
         ownerLock.lock(); defer { ownerLock.unlock() }
         guard isValid(), currentOwnerID == ownerID, carMicHeldOwnerID == ownerID else { return nil }
         carMicRecovering = true
-        carMicOpen?(false, false)
+        carMicOpen?(false, isCall, true)
         return carMicLease
     }
-    private static func endCarMicRecovery(ownerID: UUID, lease: Int, isValid: () -> Bool) -> Bool {
+    private static func endCarMicRecovery(ownerID: UUID, lease: Int, isCall: Bool, isValid: () -> Bool) -> Bool {
         carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
         ownerLock.lock(); defer { ownerLock.unlock() }
         guard isValid(), currentOwnerID == ownerID, carMicHeldOwnerID == ownerID,
               carMicRecovering, carMicLease == lease else { return false }
         carMicRecovering = false
-        carMicOpen?(true, false)
+        carMicOpen?(true, isCall, true)
         return true
     }
     /// Combo switch / silent: close now, drop the hold.
@@ -753,8 +760,8 @@ final class NativeMicrophone {
         guard carMicHeldOwnerID == nil || carMicHeldOwnerID == ownerID else { carMicHoldLock.unlock(); return }
         carMicPendingClose?.cancel(); carMicPendingClose = nil
         carMicHeldOpen = false; carMicHeldOwnerID = nil; carMicRecovering = false
-        let wasCall = carMicHeldIsCall; carMicHeldIsCall = false
-        carMicOpen?(false, wasCall) // inside lock, see delayed close
+        let wasCall = carMicHeldIsCall || carMicCallPending; carMicHeldIsCall = false; carMicCallPending = false
+        carMicOpen?(false, wasCall, false) // inside lock, see delayed close
         carMicHoldLock.unlock()
     }
     private static let rotationLock = NSLock()
@@ -1029,15 +1036,15 @@ final class NativeMicrophone {
                     self.carSuspectLogged = true
                     self.onLog?("[CALL-TX] ch5 通道 suspect：\(String(format: "%.1f", stall))s 无 ch5 帧（已收 \(self.carFrames) 帧），不作健康通道复用")
                 }
-                if stall >= 1.0, nowStall - self.carOpenedAt >= 5.0, !self.carRecoveryDone {
+                if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames == 0 ? 2.0 : 5.0), !self.carRecoveryDone {
                     self.carRecoveryDone = true
-                    self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，双帧不重发）")
-                    let recoveryLease = Self.beginCarMicRecovery(ownerID: self.ownerID, isValid: { self.canMutateSession })
+                    self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，isCall=true 继承通话态）")
+                    let recoveryLease = Self.beginCarMicRecovery(ownerID: self.ownerID, isCall: self.isCall, isValid: { self.canMutateSession })
                     self.uplinkQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         guard let self, self.isCurrentOwner,
                               self.state == .starting || self.state == .capturing,
                               self.carMicIsOpen else { return }
-                        if let recoveryLease, Self.endCarMicRecovery(ownerID: self.ownerID, lease: recoveryLease, isValid: { self.canMutateSession }) {
+                        if let recoveryLease, Self.endCarMicRecovery(ownerID: self.ownerID, lease: recoveryLease, isCall: self.isCall, isValid: { self.canMutateSession }) {
                             self.onLog?("[CALL-TX] ch5 停流有界恢复：已重开 65572，观察 ch5 是否恢复")
                         }
                     }
@@ -1117,7 +1124,7 @@ final class NativeMicrophone {
             // Silent: resend open frame + Bluetooth HFP hint
             // (两席定案), then close before switching combo.
             Self.carMicConfirmedSilent = true
-            if !carMicResent { carMicResent = true; if !isCall { Self.carMicOpen?(true, isCall) } } // 1.10.20 call dual frames once
+            if !carMicResent { carMicResent = true; if !isCall { Self.carMicOpen?(true, isCall, false) } } // 1.10.20 call dual frames once
             onLog?("车机麦本会话确认无 ch5，后续不再等待探测")
             if !Self.carMicSilentHintLogged {
                 Self.carMicSilentHintLogged = true
@@ -2006,7 +2013,7 @@ final class MicAutoTester {
     }
     static weak var active: MicAutoTester?
     /// 1.10.8: same 65572/65571 open/close as live uplink.
-    static var carMicOpen: ((Bool, Bool) -> Void)?
+    static var carMicOpen: ((Bool, Bool, Bool) -> Void)?
     var onUpdate: ((String) -> Void)?
     var onFinish: (([Result], MicCombo?) -> Void)?
     var onLog: ((String) -> Void)?
@@ -2084,17 +2091,17 @@ final class MicAutoTester {
                 next(gen: gen)
                 return
             }
-            Self.carMicOpen?(true, false)
+            Self.carMicOpen?(true, false, false)
             self.onLog?("麦克风自动测试车机麦：已发开麦 65572，等待 ch5 PCM")
             queue.asyncAfter(deadline: .now() + 1.5) {
                 // Silent at halfway: resend open + BT hint.
                 if self.peak < 256 {
-                    Self.carMicOpen?(true, false)
+                    Self.carMicOpen?(true, false, false)
                     self.onLog?("车机麦克风无声提示：已重发开麦帧；蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
                 }
             }
             queue.asyncAfter(deadline: .now() + 3) {
-                Self.carMicOpen?(false, false)
+                Self.carMicOpen?(false, false, false)
                 if self.peak >= 256 {
                     UserDefaults.standard.set(self.settings.effectiveCarRate, forKey: "duylMicCarDetectedRate")
                     UserDefaults.standard.set(self.settings.effectiveCarChannels, forKey: "duylMicCarDetectedChannels")
