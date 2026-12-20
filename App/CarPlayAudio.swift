@@ -710,7 +710,7 @@ final class NativeMicrophone {
         carMicRecovering = false
         carMicHeldOpen = true; carMicHeldIsCall = isCall; carMicHeldOwnerID = ownerID
         if isCall { carMicCallPending = true }
-        if !reused { carMicOpen?(true, isCall) } // open inside lane lock, bound to this lease
+        if !reused { carMicOpen?(true, isCall, false) } // open inside lane lock, bound to this lease
         return reused
     }
     /// TEARDOWN: keep the lane open 2 s for the re-SETUP.
