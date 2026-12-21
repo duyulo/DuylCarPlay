@@ -311,14 +311,14 @@ final class CarPlayAudio {
         if promptStream {
             Self.promptDuckUntil = nowDuck + 0.3
         }
-        let ducking = !promptStream && nowDuck < Self.promptDuckUntil
+        let ducking = !promptStream && audioType != "telephony" && nowDuck < Self.promptDuckUntil // 1.10.26 ringback not ducked
         if ducking, !Self.duckLogged {
             Self.duckLogged = true
             onLog?("声音 ducking：提示音/导航播报期间音乐压到 30%（OpenXPlay 默认）")
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        let gain: Float = Self.wiredVolume * (ducking ? 0.3 : 1.0)
+        let gain: Float = (audioType == "telephony" ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0) // 1.10.26 phoneVolume
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
@@ -386,7 +386,7 @@ final class CarPlayAudio {
     #if os(iOS)
     /// Releases the shared session after the last stream, unless the background keep-alive still
     /// plays in it: deactivating would stop that player too and iOS would suspend the app.
-    private static func deactivateSessionIfIdle(releaseSpeakerOverride: Bool = false) {
+    static func deactivateSessionIfIdle(releaseSpeakerOverride: Bool = false) {
         guard playingStreams == 0 else { return }
         let session = AVAudioSession.sharedInstance()
         if hasSpeakerOverride {
@@ -742,6 +742,7 @@ final class NativeMicrophone {
     private static var carMicPendingClose: DispatchWorkItem?
     private static var carMicLease = 0
     private static var carMicRecovering = false
+    private static var speechProbeSuppressUntil = 0.0 // 1.10.26 post-call probe
     private static let carMicHoldLock = NSLock()
     /// Claim the car-mic lane. Returns true when an already
     /// open lane is reused (no 65572 resend needed).
@@ -749,6 +750,12 @@ final class NativeMicrophone {
         carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
         ownerLock.lock(); defer { ownerLock.unlock() } // held across lane update+open: owner transfer cannot interleave
         guard isValid(), currentOwnerID == ownerID else { return nil } // superseded/stopped: explicit failure
+        // 1.10.26 (GPT gpt-6.2-astra): post-call speech probe
+        // must not reopen VR/car mic (dash mic-input + route
+        // stuck on phone speaker). Silence uplink only.
+        if !isCall, ProcessInfo.processInfo.systemUptime < speechProbeSuppressUntil {
+            return true
+        }
         carMicPendingClose?.cancel(); carMicPendingClose = nil
         // 1.10.21: reuse only a healthy lane held for the same
         // role; owner/role change or ch5 stale >0.5s reopens
@@ -773,10 +780,12 @@ final class NativeMicrophone {
             guard carMicHeldOwnerID == ownerID, carMicLease == lease else { carMicHoldLock.unlock(); return }
             carMicHeldOpen = false; carMicPendingClose = nil; carMicHeldOwnerID = nil
             let wasCall = carMicHeldIsCall || carMicCallPending; carMicHeldIsCall = false; carMicCallPending = false
+            if wasCall { speechProbeSuppressUntil = ProcessInfo.processInfo.systemUptime + 6 }
             // Close inside the lock: claim/open cannot interleave
             // between the owner check and the close frame.
             carMicOpen?(false, wasCall, false)
             carMicHoldLock.unlock()
+            if wasCall { CarPlayAudio.resetDuckForNewSession(); CarPlayAudio.deactivateSessionIfIdle(releaseSpeakerOverride: true) }
             onLog?("车机麦保持开麦 2 秒到期，已发关麦 65571")
         }
         carMicPendingClose = work
@@ -810,6 +819,7 @@ final class NativeMicrophone {
         carMicPendingClose?.cancel(); carMicPendingClose = nil
         carMicHeldOpen = false; carMicHeldOwnerID = nil; carMicRecovering = false
         let wasCall = carMicHeldIsCall || carMicCallPending; carMicHeldIsCall = false; carMicCallPending = false
+        if wasCall { speechProbeSuppressUntil = ProcessInfo.processInfo.systemUptime + 6 }
         carMicOpen?(false, wasCall, false) // inside lock, see delayed close
         carMicHoldLock.unlock()
     }

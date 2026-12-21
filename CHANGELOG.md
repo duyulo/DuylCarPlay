@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.26（build 109）· 2026-12-21
+
+- 1.10.25 实车：语音/视频通话来电外呼双向都通；残留语音外呼无铃声（视频有）、挂断后有时声音不切回走手机扬声器、仪表显示麦克风输入中。日志 2026-12-21 10:12–10:14：通话前后 speechRecognition 探针重开 VR=1+65572，挂断后探针切手机麦组合激活失败 cannotInterruptOthers。GPT gpt-6.2-astra（6.3-astra 超时后最高可用，用户令照 OpenXPlay build457 规格）方案：先堵挂断后探针重开、再恢复本地路由、铃声不改通话序列。
+- 修复：①telephony 下行免 duck 且增益不吃 wiredVolume（phoneVolume，铃声/通话音量域独立）；②通话关麦后 6 秒内 speech 探针不开车机麦/VR（静音上行），仪表退出麦输入；③通话关麦重置 duck 并释放扬声器 override/空闲会话，声音切回车机。通话序列（65560+单项(1,1)→VR=1→65572）不变。
+- 改动文件：`App/CarPlayAudio.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`。
+- 结果：模拟 1219/1219 PASS；GPT 质检 gpt-6.2-sol 复检通过、无阻断（Siri 挂断后 6 秒内车麦静音为已知取舍）；未推 GitHub，实车待验——语音外呼铃声、挂断声音切回、仪表退出、双向通话不回归。
+
 ## 1.10.25（build 108）· 2026-12-21
 
 - 1.10.24 实车更糟修复（日志 diagnostics 2026-12-21：10 分钟断 2 次 08:47:08/08:54:13 事件通道关闭自动重启，来电外呼我方说话都无声、铃声能听到，离车回来无声）。证据：telephony VR=false 开麦后 ch5 仅 1–18 帧 suspect 停流、有界恢复无效；同段 speech VR=true 命中峰值 1278；日志仍「双帧延后首下行包」——1.10.24 立即开麦默认被 1.10.18 迁移存的 duylCallTiming=1 覆盖、从未生效。GPT gpt-6.2-astra（6.3-astra 两次超时后最高可用，用户令按 OpenXPlay build457 规格修）与 Gemini gemini-3.8-flash 独立方案共识：回 1.10.22 通话序列、VR 逻辑分离不等于车机物理供流分离；Gemini 编造的 AUDIO_FOCUS/HEARTBEAT 帧号与 VR 脉冲未采（无规格确证）。
