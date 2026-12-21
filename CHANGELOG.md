@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.25（build 108）· 2026-12-21
+
+- 1.10.24 实车更糟修复（日志 diagnostics 2026-12-21：10 分钟断 2 次 08:47:08/08:54:13 事件通道关闭自动重启，来电外呼我方说话都无声、铃声能听到，离车回来无声）。证据：telephony VR=false 开麦后 ch5 仅 1–18 帧 suspect 停流、有界恢复无效；同段 speech VR=true 命中峰值 1278；日志仍「双帧延后首下行包」——1.10.24 立即开麦默认被 1.10.18 迁移存的 duylCallTiming=1 覆盖、从未生效。GPT gpt-6.2-astra（6.3-astra 两次超时后最高可用，用户令按 OpenXPlay build457 规格修）与 Gemini gemini-3.8-flash 独立方案共识：回 1.10.22 通话序列、VR 逻辑分离不等于车机物理供流分离；Gemini 编造的 AUDIO_FOCUS/HEARTBEAT 帧号与 VR 脉冲未采（无规格确证）。
+- 修复：①回退 VR=0 分离，通话恢复 1.10.22 序列（65560+单项(1,1)→VR=1 全表→65572），关麦保留收敛（65571+65557/(1,0)+VR=0 全表，仪表退出/音量恢复）；②duylCallTiming 一次性迁移到 0（SETUP 立即开麦真正生效，保留铃声改善）；③保活门控 play-only：仅后台+无 CarPlay 音频流+会话兼容+60 秒节流才 player.play()，不 setCategory/setActive（全跳过致 5–7 分钟事件通道关闭；1.10.23 无门控 play 致 1 秒关闭）；④新会话重置 prompt duck（离车回来媒体不卡 30%）。
+- 改动文件：`App/CarLifeOutput.swift`、`App/ReceiverViewController.swift`、`App/BackgroundKeepAlive.swift`、`App/CarPlayAudio.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 100 新增 6 项、旧断言同步。
+- 结果：模拟 1219/1219 PASS；GPT 质检 gpt-6.2-sol 多轮循环（player 重建/VR 补发/playingStreams 锁/duck 串行/claim 原子/TOCTOU 同锁）终检通过、无阻断；未推 GitHub，实车待验——来电/外呼双向+铃声、挂断音量/仪表、熄屏长跑不断、离车回来有声。
+
 ## 1.10.24（build 107）· 2026-12-20
 
 - 中间断线+外呼无铃无麦+通话后音小仪表语音输入修复（1.10.23 实测；日志 DuylCarPlay-2026-12-20）。断线证据：18:55:10.950 play-only play=true→18:55:12.235 事件通道关闭，18:59:15.924 play=true→18:59:16.024 关闭，USB/EA 心跳仍活，软件断非 USB（18:44/18:51 USB 物理断开为另两次）。外呼 18:55:58 telephony24k 首下行后开麦 ch5 0 帧、5s 恢复仍无；来电 18:59:20 同序恢复后 ch5 持续命中。GPT gpt-6.2-astra（6.3-astra 中转断连后最高可用）与 Gemini gemini-3.8-flash 独立方案，并对照 OpenXPlay 砸壳 IPA 字符串规格（本地仅 build457，build464 文件不在本机，未抽身份）：MyLifePhoneCallState/PhoneCalls 与 VR 分离、BackgroundRunner/keepAliveGraph、PCMMusicDuck/phoneVolumeApplied。

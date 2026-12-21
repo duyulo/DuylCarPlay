@@ -1054,15 +1054,22 @@ final class CarLifeSession {
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
         if open {
-            // 1.10.24 (OpenXPlay MyLifePhoneCallState spec):
-            // telephony uses module1 call state only, never VR
-            // module4 (VR routes HU mic to local voice engine,
-            // dashboard pinned in voice-input, media ducked).
-            // Speech keeps the proven B VR window.
+            // 1.10.25: revert 1.10.24 VR=0 separation (real-car
+            // 2026-12-21: telephony VR=false ch5 1-18 frames then
+            // suspect stall, both directions silent; speech
+            // VR=true hit peak 1278). Restore 1.10.22 proven
+            // sequence: call state + VR=1 window + 65572.
+            // OpenXPlay call/VR logical separation does not
+            // prove HU physical ch5 supply separation (GPT
+            // gpt-6.2-astra). Close still converges VR=0 +
+            // callState 0 (dash/volume exit).
             if isCall, callSchemeA, !callStateActive {
                 sendCallState(1); callStateActive = true
-                sendModuleStatus(force: true, vrRunning: false)
-            } else if !isCall, carMicScheme == 1, !carMicOpen {
+            }
+            // QC: carMicOpen=true does not prove HU still
+            // VR=1 (0x26/handshake tables may overwrite VR=0);
+            // call open always re-sends VR=1 window.
+            if carMicScheme == 1, isCall || !carMicOpen {
                 sendModuleStatus(force: true, vrRunning: true)
             }
             if carMicOpen {
@@ -1072,7 +1079,7 @@ final class CarLifeSession {
             }
             carMicOpen = true
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(!isCall && carMicScheme == 1)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(carMicScheme == 1)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         // Close: always converge state even if lane already

@@ -712,7 +712,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 设置里改的值不再被覆盖。
         UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
                                                   "duylSessionLayer": 3, "duylCarMicScheme": 1,
-                                                  "duylCallTiming": 1,
+                                                  "duylCallTiming": 0,
                                                   "duylVoiceScheme": 0, "duylCallScheme": 0])
         // 1.10.18 OpenXPlay defaults (user: set his as
         // default; build464 voice/video call proven): car
@@ -727,6 +727,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             d.set(0, forKey: "duylCallScheme")
             d.set(1, forKey: "duylCallTiming")
             d.set(true, forKey: "duylMicAutoTest")
+        }
+        // 1.10.25: 1.10.24 immediate-open default never took
+        // effect (stored duylCallTiming=1 from 1.10.18
+        // migration; 2026-12-21 log still deferred). One-time
+        // migrate to immediate (0) for outgoing ringback/mic.
+        if !UserDefaults.standard.bool(forKey: "duylV11025CallTiming") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV11025CallTiming")
+            d.set(0, forKey: "duylCallTiming")
         }
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
@@ -2106,7 +2115,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             guard saveSettings(config) else { return }
             if keepAliveSwitch.isOn { keepAlive.start() }
-            view.endEditing(true); running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
+            view.endEditing(true); running = true; keepAlive.carPlayActive = true; CarPlayAudio.resetDuckForNewSession(); modeControl.isEnabled = false; setEditing(false)
             receiverPicker.isEnabled = false; receiverBrowser.stop()
             UIApplication.shared.isIdleTimerDisabled = true
             startButton.setTitle(CWL("停止 iPad 连接"), for: .normal)
@@ -2136,7 +2145,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
-            running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
+            running = true; keepAlive.carPlayActive = true; CarPlayAudio.resetDuckForNewSession(); modeControl.isEnabled = false; setEditing(false)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
             statusLabel.text = CWL("正在启动本机 CarPlay…")
@@ -2197,7 +2206,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         sessionHasVehicleButton = CarPlayInfo.vehicleButtonSize(in: config) != nil
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
-        running = true; keepAlive.carPlayActive = true; modeControl.isEnabled = false; setEditing(false)
+        running = true; keepAlive.carPlayActive = true; CarPlayAudio.resetDuckForNewSession(); modeControl.isEnabled = false; setEditing(false)
         startButton.setTitle(CWL("停止接收"), for: .normal)
         startButton.configuration?.image = UIImage(systemName: "stop.fill")
         UIApplication.shared.isIdleTimerDisabled = true; statusLabel.text = CWL("正在启动接收服务…")

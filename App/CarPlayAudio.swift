@@ -80,6 +80,33 @@ final class CarPlayAudio {
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
     private static var playingStreams = 0
+    /// 1.10.25: keep-alive may play-only revive only when no
+    /// CarPlay audio stream is playing (avoid disturbing a
+    /// live stream's session; 1.10.23 play killed event
+    /// channel within ~1s while active).
+    private static let playingLock = NSLock()
+    static var hasPlayingStream: Bool {
+        playingLock.lock(); defer { playingLock.unlock() }
+        return playingStreams > 0
+    }
+    /// QC: atomic check+play for keep-alive play-only;
+    /// holds playingLock across body so a stream cannot
+    /// register between the idle check and player.play().
+    static func performIfIdleAudio(_ body: () -> Bool) -> Bool? {
+        playingLock.lock(); defer { playingLock.unlock() }
+        guard playingStreams == 0 else { return nil }
+        return body()
+    }
+    fileprivate static func adjustPlayingStreams(_ delta: Int) {
+        playingLock.lock(); playingStreams += delta; playingLock.unlock()
+    }
+    /// 1.10.25: returning to car / new session: clear stale
+    /// prompt duck so media is not stuck at 30% (reported
+    /// no/low sound after leaving and returning).
+    static func resetDuckForNewSession() {
+        // Serialized with forwardPCM on renderQueue (QC).
+        renderQueue.async { promptDuckUntil = 0; duckLogged = false }
+    }
     // 1.10.18 ducking (OpenXPlay default): prompt/navigation
     // PCM ducks music PCM to 30% while prompt is active.
     // All streams share renderQueue, so no lock needed.
@@ -140,6 +167,7 @@ final class CarPlayAudio {
     }
     private func receive(_ wire: Data) {
         guard active else { return }
+        var claimedThisPacket = false
         do {
             let packet = try cipher.receive(wire)
             // Decode every accepted compressed packet to preserve the codec's overlap state.
@@ -166,6 +194,11 @@ final class CarPlayAudio {
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now >= retryPlaybackAt else { return }
                 retryPlaybackAt = now + 0.5
+                // QC: claim idle-audio slot BEFORE session
+                // config/engine start so keep-alive play-only
+                // cannot overlap stream startup; revoked in
+                // catch below, retained until stop otherwise.
+                playing = true; Self.adjustPlayingStreams(1); claimedThisPacket = true
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
                 // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，PCM 转发车机）；自动+CarLife 输出同样走有线
@@ -224,7 +257,6 @@ final class CarPlayAudio {
                     #endif
                     throw error
                 }
-                playing = true; Self.playingStreams += 1
                 beginMicrophone()
                 firstTimestamp = packet.timestamp
                 onLog?(CWL("原生 {1} 播放已开始：{2} Hz，{3} 声道", [String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
@@ -255,6 +287,12 @@ final class CarPlayAudio {
             }
 
         } catch {
+            if claimedThisPacket {
+                playing = false; Self.adjustPlayingStreams(-1)
+                #if os(iOS)
+                Self.deactivateSessionIfIdle()
+                #endif
+            }
             rejected += 1
             if rejected <= 3 { onLog?(CWL("音频数据包被拒绝：{1}", [String(describing: error.localizedDescription)])) }
         }
@@ -339,7 +377,7 @@ final class CarPlayAudio {
         microphone?.stop(); microphone = nil // 1.9.7: stop is queue-serialized
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         if playing {
-            playing = false; Self.playingStreams -= 1
+            playing = false; Self.adjustPlayingStreams(-1)
             #if os(iOS)
             Self.deactivateSessionIfIdle()
             #endif
@@ -351,17 +389,28 @@ final class CarPlayAudio {
     private static func deactivateSessionIfIdle(releaseSpeakerOverride: Bool = false) {
         guard playingStreams == 0 else { return }
         let session = AVAudioSession.sharedInstance()
-        let keepAlive = BackgroundKeepAlive.holdsAudioSession
         if hasSpeakerOverride {
-            // A CarPlay audio format change tears down the old RTP stream. Keep the
-            // output route through that replacement so iOS does not renegotiate again.
             guard releaseSpeakerOverride else { return }
             hasSpeakerOverride = false
-            try? session.overrideOutputAudioPort(.none)
-            try? session.setCategory(.playback, mode: .default, options: keepAlive ? [.mixWithOthers] : [])
+            // QC: override/setCategory + deactivate all
+            // inside holding lock; if keep-alive started
+            // meanwhile, keep mixWithOthers and stay active.
+            var deactivated = false
+            BackgroundKeepAlive.performIfNotHolding {
+                try? session.overrideOutputAudioPort(.none)
+                try? session.setCategory(.playback, mode: .default, options: [])
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                deactivated = true
+            }
+            if !deactivated {
+                try? session.overrideOutputAudioPort(.none)
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            return
         }
-        guard !keepAlive else { return }
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        BackgroundKeepAlive.performIfNotHolding {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
     #endif
 }
@@ -1940,8 +1989,10 @@ final class NativeMicrophone {
                 try? session.setActive(true)
                 onLog?("麦克风会话已降回播放（后台保持继续），不再占用麦克风")
             } else {
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                BackgroundKeepAlive.performIfNotHolding {
+                    try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
                 onLog?("麦克风会话已释放并通知其他应用")
             }
             #endif
