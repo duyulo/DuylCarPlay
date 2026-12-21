@@ -10,6 +10,7 @@ final class CarPlayPictureInPicture: NSObject {
     private var possibleObservation: NSKeyValueObservation?
     private var startDeadline: DispatchWorkItem?
     private var stopFallback: DispatchWorkItem?
+    private var playbackHeartbeat: Timer?
     private var stopCompletions: [() -> Void] = []
     private var stopPending = false
     private var restoreAfterStop = false
@@ -40,6 +41,7 @@ final class CarPlayPictureInPicture: NSObject {
     }
 
     deinit {
+        playbackHeartbeat?.invalidate(); playbackHeartbeat = nil
         NotificationCenter.default.removeObserver(self)
         stopFallback?.cancel()
         if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
@@ -61,6 +63,21 @@ final class CarPlayPictureInPicture: NSObject {
     func contentDidChange() {
         guard let controller, controller.isPictureInPictureActive else { return }
         controller.invalidatePlaybackState()
+    }
+
+    /// 1.10.28: PiP is the background credential (OpenXPlay
+    /// BackgroundRunner/PiP规格, GPT方案). Keep AVKit
+    /// playback state fresh while live so system does not
+    /// treat PiP as paused/stale and suspend the app.
+    private func startPlaybackHeartbeat() {
+        playbackHeartbeat?.invalidate()
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self, let controller = self.controller,
+                  controller.isPictureInPictureActive else { return }
+            controller.invalidatePlaybackState()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackHeartbeat = timer
     }
 
     private func makeController() -> AVPictureInPictureController? {
@@ -248,6 +265,7 @@ final class CarPlayPictureInPicture: NSObject {
     }
 
     private func finishStop() {
+        playbackHeartbeat?.invalidate(); playbackHeartbeat = nil
         clearStartState()
         needsRebuild = true
         stopPending = false
@@ -288,6 +306,7 @@ extension CarPlayPictureInPicture: AVPictureInPictureControllerDelegate {
         guard controller === pictureInPictureController else { return }
         presentedSource = true
         clearStartState()
+        startPlaybackHeartbeat()
         guard acceptsStarts else {
             needsRebuild = true
             pictureInPictureController.stopPictureInPicture()

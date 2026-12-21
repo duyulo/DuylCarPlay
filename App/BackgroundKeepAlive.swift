@@ -38,8 +38,6 @@ final class BackgroundKeepAlive {
         set { Self.lock.lock(); Self.carPlayActiveFlag = newValue; Self.lock.unlock() }
     }
     private var reviveSkips = 0
-    private var lastPlayOnlyAt = -1000.0
-    private var lastPlayOnlySkipLogAt = -1000.0
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
@@ -103,79 +101,39 @@ final class BackgroundKeepAlive {
         observers = []
         player?.stop()
         player = nil
-        CarPlayAudio.endMediaSession()
+        // QC: never disturb shared session while streaming.
+        if !carPlayActive { CarPlayAudio.endMediaSession() }
         onLog?(CWL("后台保持已关闭"))
     }
 
     private func revive(reason: String) {
         guard isRunning else { return }
         if carPlayActive {
-            // 1.10.24: play-only revive withdrawn. 2026-12-20 log:
-            // play=true at 18:55:10.950 -> event channel closed
-            // 18:55:12.235; play=true 18:59:15.924 -> closed
-            // 18:59:16.024 (USB/EA heartbeat still alive). GPT
-            // gpt-6.2-astra + Gemini consensus: never touch the
-            // shared AVAudioSession (incl. player.play) while
-            // CarPlay streams; long-run relies on PiP/background
-            // lifecycle + event-channel auto-restart watchdog.
-            // 1.10.25: full skip left no background audio
-            // credential; event channel closed ~5-7 min after
-            // backgrounding (2026-12-21 08:47/08:54, EA
-            // heartbeat alive). Play-only revive ONLY when
-            // app background + no CarPlay audio stream
-            // playing + session compatible + 60s throttle;
-            // never setCategory/setActive. GPT+Gemini
-            // consensus direction, invented frames rejected.
-            #if os(iOS)
-            let bg = UIApplication.shared.applicationState == .background
-            #else
-            let bg = false
-            #endif
-            let now = ProcessInfo.processInfo.systemUptime
-            if bg,
-               now - lastPlayOnlyAt >= 60 {
-                // QC: mediaServicesWereReset nils player;
-                // rebuild silent player play-only, never
-                // setCategory/setActive here.
-                if player == nil {
-                    player = try? AVAudioPlayer(data: Self.silentWAV)
-                    player?.numberOfLoops = -1; player?.volume = 0
-                }
-                guard let player else { return }
-                // Compatibility re-checked inside the idle
-                // critical section, adjacent to play (QC).
-                guard let ok = CarPlayAudio.performIfIdleAudio({
-                    let session = AVAudioSession.sharedInstance()
-                    guard (session.category == .playback || session.category == .playAndRecord),
-                          session.categoryOptions.contains(.mixWithOthers) else { return false }
-                    return player.play()
-                }) else {
-                    // Throttle skip log (watchdog every 2s).
-                    if now - lastPlayOnlySkipLogAt >= 60 {
-                        lastPlayOnlySkipLogAt = now
-                        onLog?("[KEEPALIVE] play-only跳过：有音频流（\(reason)）")
-                    }
-                    return
-                }
-                lastPlayOnlyAt = now
-                onLog?("[KEEPALIVE] CarPlay活跃期play-only恢复（后台无音频流，\(reason)，play=\(ok) isPlaying=\(player.isPlaying)）")
-                return
-            }
+            // 1.10.28: play-only fully banned while CarPlay
+            // streams (user order, GPT照OpenXPlay
+            // BackgroundRunner/PiP规格). Evidence: 1.10.27
+            // 18:10:36 play-only -> 18:10:38 event channel
+            // closed; 18:16:19 closed before any play.
+            // Never touch shared AVAudioSession here (no
+            // player.play/setCategory/setActive); background
+            // credential is PiP live playback only. Silent
+            // player started pre-session is left as-is.
             reviveSkips += 1
             if reviveSkips <= 3 || reviveSkips % 10 == 0 {
-                onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话")
+                onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话，靠画中画保活")
             }
             return
         }
         restarts += 1
         let ok = play(reason: reason)
-        // Log the first few and then every 10th so a flapping session cannot flood the log.
         if restarts <= 3 || restarts % 10 == 0 {
             onLog?(ok ? CWL("后台保持已恢复（{1}，第 {2} 次）", [String(describing: reason), String(describing: restarts)]) : CWL("后台保持恢复失败（{1}）", [String(describing: reason)]))
         }
     }
 
     private func play(reason: String?) -> Bool {
+        // QC: unified ban, all entry points.
+        if carPlayActive { return true }
         do {
             let session = AVAudioSession.sharedInstance()
             if reason == nil {

@@ -641,6 +641,7 @@ final class CarLifeSession {
     private var encoderChannel = 1
     private var lastSent = DispatchTime.now()
     private var lastKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
+    private var lastVideoFrameAt = DispatchTime.now()
     private let createdAt = DispatchTime.now()
     private var framesSent = 0
     /// Latest keyframe seen before the head unit asks for video; flushed on
@@ -1147,6 +1148,7 @@ final class CarLifeSession {
 
     func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
         guard active else { return }
+        lastVideoFrameAt = .now()
         markStreamReady()
         if !(authenticated && streaming) {
             if keyframe { cachedKeyframe = (picture, parameterSets) }
@@ -1282,13 +1284,19 @@ final class CarLifeSession {
             send(4, 262146)
             log?(CWL("有线音频：提示音静默 0.8 秒，NAV_TTS_END 关闭提示通道"))
         }
-        // Some head units only recover from decoder resets at a keyframe; keep them regular.
-        if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
+        // 1.10.28: no periodic IDR (1.5s forceKeyFrame caused app-launch
+        // stutter, 685 requests in log). Anomaly fallback only: streaming
+        // but no video frame for 3s, at most one request per 10s.
+        if streaming,
+           now - lastVideoFrameAt.uptimeNanoseconds >= 3_000_000_000,
+           now - lastKeyframeRequest.uptimeNanoseconds >= 10_000_000_000 {
+            requestKeyframe(CWL("视频停滞恢复"))
+        }
     }
 
     private func requestKeyframe(_ reason: String?) {
         lastKeyframeRequest = .now()
-        onKeyframeRequest?(reason ?? CWL("定期刷新"))
+        onKeyframeRequest?(reason ?? CWL("关键帧恢复"))
     }
 
     func transportFailure() -> String? {
