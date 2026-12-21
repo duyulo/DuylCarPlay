@@ -65,7 +65,7 @@ final class DebugLogViewerController: UIViewController {
         textView.alwaysBounceVertical = true
         textView.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyLabel.text = CWL("暂无已存储的日志。\n开启「调试模式」可保留更多诊断日志。")
+        emptyLabel.text = CWL("暂无已存储的日志。\n开启「调试模式」可保留更多调试日志。")
         emptyLabel.font = .preferredFont(forTextStyle: .subheadline)
         emptyLabel.textColor = .secondaryLabel
         emptyLabel.textAlignment = .center

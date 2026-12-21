@@ -318,14 +318,20 @@ final class CarPlayAudio {
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        let gain: Float = (audioType == "telephony" ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0) // 1.10.26 phoneVolume
+        let gain: Float = (audioType == "telephony" ? 1.2 : Self.wiredVolume) * (ducking ? 0.3 : 1.0) // 1.10.27 telephony +1.6dB
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
             for channel in 0..<2 {
                 let plane = planes[min(channel, format.channels - 1)]
                 let value = plane[src].isFinite ? max(-1, min(1, plane[src])) : 0
-                let sample = UInt16(bitPattern: Int16(value * gain * 32767))
+                var scaled = value * gain
+                if audioType == "telephony" { // soft knee 0.85, GPT 1.10.27
+                    let knee: Float = 0.85, head: Float = 0.15
+                    if scaled > knee { scaled = knee + head * tanhf((scaled - knee) / head) }
+                    else if scaled < -knee { scaled = -knee + head * tanhf((scaled + knee) / head) }
+                }
+                let sample = UInt16(bitPattern: Int16(max(-1, min(1, scaled)) * 32767))
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }

@@ -25,6 +25,13 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.27（build 110）· 2026-12-21
+
+- 1.10.26 实车通话正常（双向/铃声/挂断），长跑断线未测，通话声音小。用户：能解决就解决、不要影响现在功能。GPT gpt-6.3-astra（最高可用）主修定版最小增益：telephony 下行 1.0→1.2（+1.6dB），0.85 软膝 tanh 限幅防削波/Int16 溢出；Gemini 建议 +6dB 未采（过激、回声风险）。只动 telephony 下行增益，媒体/导航/ducking/上行/通话序列不变。
+- 调试/诊断合并为「调试模式」一个说法（连接调试/调试信息/导出调试日志）。
+- 改动文件：`App/CarPlayAudio.swift`、`App/ReceiverViewController.swift`、`App/DebugLogViewerController.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 101 新增 3 项。
+- 结果：模拟 1222/1222 PASS；GPT 质检 gpt-6.2-sol 通过、无阻断；未推 GitHub，实车待验——通话音量、铃声不爆、对方无回声、双向不回归。
+
 ## 1.10.26（build 109）· 2026-12-21
 
 - 1.10.25 实车：语音/视频通话来电外呼双向都通；残留语音外呼无铃声（视频有）、挂断后有时声音不切回走手机扬声器、仪表显示麦克风输入中。日志 2026-12-21 10:12–10:14：通话前后 speechRecognition 探针重开 VR=1+65572，挂断后探针切手机麦组合激活失败 cannotInterruptOthers。GPT gpt-6.2-astra（6.3-astra 超时后最高可用，用户令照 OpenXPlay build457 规格）方案：先堵挂断后探针重开、再恢复本地路由、铃声不改通话序列。

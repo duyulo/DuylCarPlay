@@ -2789,7 +2789,7 @@ extension ReceiverViewController {
                 ] + projectionActivitySettingsRow()),
                 SettingsSection(CWL("支持"), [
                     .page(CWL("使用说明"), icon: ("book.fill", .systemOrange)) { [unowned self] in self.usagePage() },
-                    .page(CWL("连接诊断"), icon: ("stethoscope", .systemTeal), detail: {
+                    .page(CWL("连接调试"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
                     }) { [unowned self] in self.diagnosticsPage() }
                 ])
@@ -3446,14 +3446,14 @@ extension ReceiverViewController {
             let debugEnabled = LocalDiagnosticLog.isDebugModeEnabled
             let footer = debugEnabled
                 ? CWL("最近 200 条。调试模式已开启，可以查看和分享已存储的日志。")
-                : CWL("最近 200 条。调试模式已关闭，诊断日志仍可导出。")
+                : CWL("最近 200 条。调试模式已关闭，调试日志仍可导出。")
             return [
                 SettingsSection(footer: footer, [.view(logView)]),
                 SettingsSection([
                     .action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                         self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
                     },
-                    .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
+                    .action(CWL("导出调试日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
                         self.exportOrShareSessionLogs()
                     },
                     .page(CWL("调试模式"), icon: ("ant.fill", .systemOrange), detail: {
@@ -3483,7 +3483,7 @@ extension ReceiverViewController {
             }
             return [
                 SettingsSection(
-                    footer: CWL("开启后最多保留 4 天的日志，每天最多 4 MB，达到上限时保留较新的记录。关闭后继续保留简短的诊断日志。"),
+                    footer: CWL("开启后最多保留 4 天的日志，每天最多 4 MB，达到上限时保留较新的记录。关闭后继续保留简短的调试日志。"),
                     [
                         .control(CWL("调试模式"), icon: ("ant.fill", .systemOrange), self.debugModeSwitch)
                     ]
@@ -3512,11 +3512,11 @@ extension ReceiverViewController {
         let enabled = debugModeSwitch.isOn
         LocalDiagnosticLog.isDebugModeEnabled = enabled
         if enabled {
-            log(CWL("调试模式已开启，正在保留更多诊断日志")) { [weak self] in
+            log(CWL("调试模式已开启，正在保留更多调试日志")) { [weak self] in
                 (self?.settingsNavigation?.topViewController as? SettingsPageController)?.refreshDetails()
             }
         } else {
-            log(CWL("调试模式已关闭，继续保留简短的诊断日志"))
+            log(CWL("调试模式已关闭，继续保留简短的调试日志"))
             (settingsNavigation?.topViewController as? SettingsPageController)?.refreshDetails()
         }
     }
@@ -3615,11 +3615,11 @@ extension ReceiverViewController {
             .info(CWL("麦克风"), microphoneStatusText),
             .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
         ]
-        return SettingsSection(CWL("诊断信息"), rows)
+        return SettingsSection(CWL("调试信息"), rows)
     }
 
     private func diagnosticsPage() -> SettingsPageController {
-        page(CWL("连接诊断")) { [unowned self] in
+        page(CWL("连接调试")) { [unowned self] in
             experimentSections() + [diagnosticsSection()]
         }
     }
