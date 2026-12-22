@@ -712,6 +712,7 @@ final class CarLifeSession {
     private var carMicOpen = false
     /// 1.10.24: call lifecycle independent of mic lane/VR.
     private var callStateActive = false
+    private var plan2CallActive = false  // 1.10.36 方案2通话态(不依赖callSchemeA)
     // 1.10.14: scheme snapshot at session creation (immutable
     // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
     private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 0 ? 0 : 1  // 1.10.15 默认 B（实测命中）
@@ -1071,13 +1072,24 @@ final class CarLifeSession {
         // 1.10.35 通话方案: 1=1.10.26通话版(默认) 2=OpenXPlay行为规格
         let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
         if open {
+            var plan2ProbeCleaned = false
+            if callPlan2, isCall { plan2CallActive = true }
             if callPlan2, isCall, callSchemeA, carMicOpen, !callStateActive, !preserveCallState {
                 // 方案2: call/VR state separation; end speech
                 // probe VR first, then independent call open.
                 _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
                 carMicOpen = false
                 if carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: false) }
+                plan2ProbeCleaned = true
                 log?("[CALL-PLAN2] 通话接管清 speech 探针 VR，再独立开麦")
+            }
+            // 1.10.36 方案2重做 (GPT gpt-6.3-astra 按 OpenXPlay
+            // build457 规格): 通话全程 VR 不置1。无探针/重SETUP/
+            // 有界恢复开麦前补 VR=0 全表 (探针清理已发不重复),
+            // 序列 VR=0 -> 65560+(1,1) -> 65572; 方案1不动。
+            if callPlan2, isCall, carMicScheme == 1, !plan2ProbeCleaned {
+                sendModuleStatus(force: true, vrRunning: false)
+                log?("[CALL-PLAN2] 通话开麦 VR=0 全表（全程不置 VR=1）")
             }
             // 1.10.25: revert 1.10.24 VR=0 separation (real-car
             // 2026-12-21: telephony VR=false ch5 1-18 frames then
@@ -1094,7 +1106,10 @@ final class CarLifeSession {
             // QC: carMicOpen=true does not prove HU still
             // VR=1 (0x26/handshake tables may overwrite VR=0);
             // call open always re-sends VR=1 window.
-            if carMicScheme == 1, callPlan2 ? !carMicOpen : (isCall || !carMicOpen) {
+            // 方案2通话中 (含通话中 speech 探针) 永不置 VR=1;
+            // 方案1/非通话 speech 原样。
+            if carMicScheme == 1, !((callPlan2 && isCall) || plan2CallActive),
+               callPlan2 ? !carMicOpen : (isCall || !carMicOpen) {
                 sendModuleStatus(force: true, vrRunning: true)
             }
             if carMicOpen {
@@ -1104,7 +1119,7 @@ final class CarLifeSession {
             }
             carMicOpen = true
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(carMicScheme == 1)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(carMicScheme == 1 && !((callPlan2 && isCall) || plan2CallActive))）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         // Close: always converge state even if lane already
@@ -1113,6 +1128,7 @@ final class CarLifeSession {
         carMicOpen = false
         if wasOpen { _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil) }
         let hadCallState = callStateActive
+        if isCall, !preserveCallState { plan2CallActive = false }
         if callStateActive, !preserveCallState {
             if callSchemeA { sendCallState(0) }
             callStateActive = false
@@ -1141,6 +1157,9 @@ final class CarLifeSession {
     private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, baiduPayload: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
+        // 1.10.36 兜底: 方案2通话态任何路径 (恢复/重连/speech)
+        // 模块表 VR 强制0; 方案1不受影响。
+        let vrRunning = vrRunning && !plan2CallActive
         // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
         // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)
         // stalled Baidu handshake (98371 then no 98313).
