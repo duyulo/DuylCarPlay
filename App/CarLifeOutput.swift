@@ -700,7 +700,7 @@ final class CarLifeSession {
     private var heartbeatLogged = false
     // 1.8.9 wired audio state: init sent per channel, prompt silence
     // close (0.8 s), drop counter for backpressure logging.
-    private var musicInitSent = false, promptInitSent = false, telephonyInitDone = false
+    private var musicInitSent = false, promptInitSent = false
     private var lastPromptAt: DispatchTime?
     private var audioFramesSent = 0, audioDropped = 0
     private var lastHeartbeatAt: DispatchTime?
@@ -1247,12 +1247,13 @@ final class CarLifeSession {
             // 1.10.31审计(GPT-6.3-astra): guard只拦music PCM，
             // telephony下行绝不拦（1.10.29误杀通话对方声音）。
             guard streaming || telephony else { return }
-            if !telephony { telephonyInitDone = false }
-            if !musicInitSent || (telephony && !telephonyInitDone) {
-                let forced = telephony && musicInitSent
+            // 1.10.32 (GPT-6.3-astra 照OpenXPlay规格): 撤1.10.30通话
+            // 强制重发MEDIA_INIT，回1.10.26已证下行——telephony PCM
+            // 直接走ch3，MEDIA_INIT只在未初始化时发一次。
+            if !musicInitSent {
                 guard send(3, 196609, initPayload) else { return }
-                musicInitSent = true; if telephony { telephonyInitDone = true }
-                log?(CWL(forced ? "有线音频：通话下行强制重发 MEDIA_INIT ch3" : "有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
+                musicInitSent = true
+                log?(CWL("有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
             }
             if send(3, 196614, pcm) {
                 audioFramesSent += 1

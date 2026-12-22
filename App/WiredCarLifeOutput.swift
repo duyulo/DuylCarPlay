@@ -459,18 +459,20 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.queue.async {
                 self.oxMainScheduled = false
-                // 1.10.31审计: 回退1.10.29连写4项，恢复1.10.26每轮一写。
-                guard self.running, let output = self.eaSession?.outputStream,
-                      output.hasSpaceAvailable, let head = self.outbound.first else { return }
-                let chunk = Data(head.prefix(65536))
-                let written = chunk.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: chunk.count) }
-                if head.count <= 2048 {
-                    self.log("CarLife 有线：OpenXPlay会话层 main每轮一写 write 返回 \(written)/\(chunk.count) 字节 队列余 \(self.outbound.count) 帧/\(self.outboundBytes) 字节")
-                }
-                if written > 0 {
+                // 1.10.32 (GPT-6.3-astra): 有限连写治启动app卡顿——
+                // 每轮最多4项或2ms先到让出，FIFO/短写偏移不变。
+                let deadline = DispatchTime.now() + 0.002
+                var writes = 0
+                while writes < 4, DispatchTime.now() < deadline,
+                      self.running, let output = self.eaSession?.outputStream,
+                      output.hasSpaceAvailable, let head = self.outbound.first {
+                    let chunk = Data(head.prefix(65536))
+                    let written = chunk.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: chunk.count) }
+                    if written <= 0 { break }
+                    writes += 1
                     self.outboundBytes -= written
                     if written == head.count { self.outbound.removeFirst() }
-                    else { self.outbound[0] = head.dropFirst(written) }
+                    else { self.outbound[0] = head.dropFirst(written); break }
                 }
                 if !self.outbound.isEmpty { self.scheduleOXMainWrite() }
             }

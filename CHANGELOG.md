@@ -25,6 +25,11 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.32（build 115）· 2026-12-22
+
+- 1.10.31 实车语音通话仍听不到对方、启动 app 卡顿（日志 648F5722：08:24:10 telephony 下行转发后强制重发 MEDIA_INIT ch3，PCM 持续但对方无声）。以 1.10.26 通话正常为底对照下行 diff，GPT 最高可用 gpt-6.3-astra 照 OpenXPlay build457 行为规格定版小修（代码自写）：①撤 1.10.30 通话强制重发 MEDIA_INIT，回 1.10.26 已证下行（telephony PCM 直接走 ch3，MEDIA_INIT 只未初始化时发一次，guard 只拦 music）；②EA 写泵有限连写（每轮最多 4 项或 2ms，FIFO/短写偏移不变）治启动卡顿。关键帧 10 秒低频不变。
+- 改动文件：`App/CarLifeOutput.swift`、`App/WiredCarLifeOutput.swift`、版本文件、模拟 group 108。模拟 1257/1257 PASS；质检见交付回报；未推，实车待验——语音通话对方声音、启动 app 不卡、长跑不回归。本地树无身份材料。
+
 ## 1.10.31（build 114）· 2026-12-22
 
 - 回归审计（用户：照 OpenXPlay 照搬、越改问题越多、只小修复不改之前功能）。以 1.10.26（实车通话正常、最贴近需要）为底逐项对比 1.10.27–1.10.30，GPT 最高可用 gpt-6.3-astra 照 OpenXPlay build457 行为规格定版。
