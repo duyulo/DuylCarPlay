@@ -38,6 +38,7 @@ final class BackgroundKeepAlive {
         set { Self.lock.lock(); Self.carPlayActiveFlag = newValue; Self.lock.unlock() }
     }
     private var reviveSkips = 0
+    private var lastPlayOnlyRestore: TimeInterval = 0
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
@@ -119,6 +120,17 @@ final class BackgroundKeepAlive {
             // credential is PiP live playback only. Silent
             // player started pre-session is left as-is.
             reviveSkips += 1
+            // 1.10.37: 静音保活被通话会话降回播放停掉后长期
+            // 不恢复(日志600FD6C8停220次后事件通道关闭)。
+            // 原播放器play()原地恢复,不setCategory/setActive
+            // 不重建会话,60秒节流;失败下轮再试。
+            let now = ProcessInfo.processInfo.systemUptime
+            if let player, !player.isPlaying, now - lastPlayOnlyRestore >= 60 {
+                lastPlayOnlyRestore = now
+                let ok = player.play()
+                onLog?("[KEEPALIVE] CarPlay活跃期原地恢复静音保活 play-only：\(ok ? "成功" : "失败")（不改音频会话）")
+                return
+            }
             if reviveSkips <= 3 || reviveSkips % 10 == 0 {
                 onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话，靠画中画保活")
             }

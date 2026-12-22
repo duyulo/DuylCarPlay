@@ -322,16 +322,25 @@ final class CarPlayAudio {
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        // 方案1 telephony gain 1.0; 方案2 phoneVolumeApplied
-        // (telephony follows wiredVolume, no bypass).
-        let gain: Float = ((audioType == "telephony" && !callPlan2) ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
+        // 方案1 telephony gain 1.0 原样; 方案2 telephony
+        // 独立增益1.2(+1.6dB,GPT最高定版)不乘wiredVolume,
+        // 0.85软膝tanh限幅防削波。音乐仍跟随wiredVolume。
+        let plan2Call = callPlan2 && audioType == "telephony"
+        let gain: Float = (audioType == "telephony" ? (callPlan2 ? 1.2 : 1.0) : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
             for channel in 0..<2 {
                 let plane = planes[min(channel, format.channels - 1)]
-                let value = plane[src].isFinite ? max(-1, min(1, plane[src])) : 0
-                let sample = UInt16(bitPattern: Int16(value * gain * 32767))
+                var value = plane[src].isFinite ? plane[src] : 0
+                if plan2Call {
+                    value *= gain
+                    let a = abs(value)
+                    if a > 0.85 { value = (value < 0 ? -1 : 1) * (0.85 + 0.15 * tanh((a - 0.85) / 0.15)) }
+                } else {
+                    value = max(-1, min(1, value)) * gain
+                }
+                let sample = UInt16(bitPattern: Int16((value.isFinite ? max(-1, min(1, value)) : 0) * 32767))
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }

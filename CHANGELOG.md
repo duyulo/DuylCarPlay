@@ -25,6 +25,11 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.37（build 120）· 2026-12-22
+
+- 方案2实车通话已通，声音小+自动断线（日志 600FD6C8）。GPT 最高可用 gpt-6.3-astra 定版小修（方案1不动）：方案2 telephony 独立增益 1.2（+1.6dB）不乘 wiredVolume、0.85 软膝 tanh 限幅；断线证据——静音保活 15:30:29 被停后活跃期禁恢复跳过 220 次、15:37:55 事件通道关闭（App 未挂起，EA 心跳/定时器持续），保活播放器原地 play() 恢复（不 setCategory/setActive 不重建会话，60 秒节流）。已知风险：历史 play-only 后事件通道关闭因果未明，待实车长跑验。
+- 改动文件：`App/CarPlayAudio.swift`、`App/BackgroundKeepAlive.swift`、版本文件、模拟 group 113。模拟 1282/1282 PASS；质检 gpt-6.2-sol（非最高）阻断 NaN 兜底已修后通过；未推。本地树无身份材料。
+
 ## 1.10.36（build 119）· 2026-12-22
 
 - 两方案实车都不行（日志 2608FA41 14:42 方案2段：探针清理后仍 VR=true 开麦、仪表语音输入、听不到对方）。根因：1.10.35 方案2清探针后共用 VR 分支因 `!carMicOpen` 又发 VR=1 全表。GPT 最高可用 gpt-6.3-astra 按 OpenXPlay build457 行为规格重做方案2（代码自写只借规格）：通话全程 VR 不置1——接管探针 `65571+VR=0→65560+(1,1)→65572`，无探针/重 SETUP/有界恢复开麦前补 VR=0 全表，通话中 speech 探针不置 VR，模块表入口以 plan2CallActive 兜底强制 VR=0（不依赖 callSchemeA/当前设置）；方案1（1.10.26）原样不动。已知风险：VR=false 时 ch5 供流待实车验（1.10.24 停流为方案1语境），停流也不自动回退 VR=1。
