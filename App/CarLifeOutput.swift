@@ -1079,7 +1079,6 @@ final class CarLifeSession {
                 // probe VR first, then independent call open.
                 _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
                 carMicOpen = false
-                if carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: false) }
                 plan2ProbeCleaned = true
                 log?("[CALL-PLAN2] 通话接管清 speech 探针 VR，再独立开麦")
             }
@@ -1087,9 +1086,16 @@ final class CarLifeSession {
             // build457 规格): 通话全程 VR 不置1。无探针/重SETUP/
             // 有界恢复开麦前补 VR=0 全表 (探针清理已发不重复),
             // 序列 VR=0 -> 65560+(1,1) -> 65572; 方案1不动。
-            if callPlan2, isCall, carMicScheme == 1, !plan2ProbeCleaned {
-                sendModuleStatus(force: true, vrRunning: false)
-                log?("[CALL-PLAN2] 通话开麦 VR=0 全表（全程不置 VR=1）")
+            if callPlan2, isCall, carMicScheme == 1 {
+                // 1.10.38 redo (GPT gpt-6.3-astra, OpenXPlay
+                // build457 spec): VR module resident running
+                // (initialModules/activeModulesResend), call
+                // state separate; VR=0 starved ch5 (1 silent
+                // frame, log F5FCBE22). Sequence: VR=1 table
+                // (MIC=car) -> 65560+(1,1) -> 65572, no VR
+                // toggle at call open/close.
+                sendModuleStatus(force: true, vrRunning: true)
+                log?("[CALL-PLAN2] 通话开麦 VR常驻全表（模块4=1 MIC=车机）")
             }
             // 1.10.25: revert 1.10.24 VR=0 separation (real-car
             // 2026-12-21: telephony VR=false ch5 1-18 frames then
@@ -1108,7 +1114,7 @@ final class CarLifeSession {
             // call open always re-sends VR=1 window.
             // 方案2通话中 (含通话中 speech 探针) 永不置 VR=1;
             // 方案1/非通话 speech 原样。
-            if carMicScheme == 1, !((callPlan2 && isCall) || plan2CallActive),
+            if carMicScheme == 1, !(callPlan2 && isCall),
                callPlan2 ? !carMicOpen : (isCall || !carMicOpen) {
                 sendModuleStatus(force: true, vrRunning: true)
             }
@@ -1119,7 +1125,7 @@ final class CarLifeSession {
             }
             carMicOpen = true
             let sent = send(1, 65572, wireType: carMicScheme == 0 ? 0 : nil)
-            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(carMicScheme == 1 && !((callPlan2 && isCall) || plan2CallActive))）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
+            log?("车机麦开麦 65572（通话=\(isCall)，VR=\(carMicScheme == 1)）：发送\(sent ? "成功" : "失败（无 ch1 通道）")")
             return
         }
         // Close: always converge state even if lane already
@@ -1137,7 +1143,8 @@ final class CarLifeSession {
         // nothing was open and no call state was pending;
         // recovery close (preserve) sends no table either.
         if carMicScheme == 1, !preserveCallState, wasOpen || hadCallState {
-            sendModuleStatus(force: true, vrRunning: false)
+            // plan2: VR stays resident after hangup (OpenXPlay)
+            sendModuleStatus(force: true, vrRunning: callPlan2 && hadCallState)
         }
         log?("[CALL-STATE] 车机麦关麦收敛：wasOpen=\(wasOpen) callState已清 VR=0 全表已发")
     }
@@ -1157,9 +1164,8 @@ final class CarLifeSession {
     private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, baiduPayload: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
-        // 1.10.36 兜底: 方案2通话态任何路径 (恢复/重连/speech)
-        // 模块表 VR 强制0; 方案1不受影响。
-        let vrRunning = vrRunning && !plan2CallActive
+        // 1.10.38 redo: no VR suppression; plan2 VR resident.
+        let vrRunning = vrRunning || plan2CallActive
         // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
         // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)
         // stalled Baidu handshake (98371 then no 98313).
