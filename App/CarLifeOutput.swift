@@ -92,8 +92,8 @@ final class CarLifeOutput {
 
     /// 1.8.9 wired audio: PCM s16le 48 kHz stereo from the CarPlay
     /// session, forwarded to the head unit (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
-        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt, telephony: telephony) }
+    func appendAudio(_ pcm: Data, prompt: Bool) {
+        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt) }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
@@ -1068,23 +1068,16 @@ final class CarLifeSession {
     }
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
+        // 1.10.35 通话方案: 1=1.10.26通话版(默认) 2=OpenXPlay行为规格
+        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
         if open {
-            // 1.10.33 (GPT gpt-6.3-astra 照 OpenXPlay 规格):
-            // speech 探针保麦残留（carMicOpen 且无通话态）时
-            // telephony 接管先收尾探针：65571 + VR=0 全表让
-            // 仪表退出语音输入，再走原通话序列（65560/VR=1/
-            // 65572）。VR=0 只作探针关麦收尾、非通话开麦态
-            // （1.10.24 教训）；不发 65557、不延时、上行序列
-            // 不变。探针延迟关麦已由 claimCarMicLane 取消。
-            // 日志 4F21CA4C 09:10:21 speech VR=true 开麦保麦
-            // 中 22.177 telephony 接管，仪表麦输入残留压下行。
-            if isCall, callSchemeA, carMicOpen, !callStateActive, !preserveCallState {
+            if callPlan2, isCall, callSchemeA, carMicOpen, !callStateActive, !preserveCallState {
+                // 方案2: call/VR state separation; end speech
+                // probe VR first, then independent call open.
                 _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
-                if carMicScheme == 1 {
-                    sendModuleStatus(force: true, vrRunning: false)
-                }
                 carMicOpen = false
-                log?("[CALL-STATE] 通话接管清 speech 探针残留：已发 65571 + VR=0 全表，再走通话开麦序列")
+                if carMicScheme == 1 { sendModuleStatus(force: true, vrRunning: false) }
+                log?("[CALL-PLAN2] 通话接管清 speech 探针 VR，再独立开麦")
             }
             // 1.10.25: revert 1.10.24 VR=0 separation (real-car
             // 2026-12-21: telephony VR=false ch5 1-18 frames then
@@ -1101,7 +1094,7 @@ final class CarLifeSession {
             // QC: carMicOpen=true does not prove HU still
             // VR=1 (0x26/handshake tables may overwrite VR=0);
             // call open always re-sends VR=1 window.
-            if carMicScheme == 1, isCall || !carMicOpen {
+            if carMicScheme == 1, callPlan2 ? !carMicOpen : (isCall || !carMicOpen) {
                 sendModuleStatus(force: true, vrRunning: true)
             }
             if carMicOpen {
@@ -1237,7 +1230,7 @@ final class CarLifeSession {
     /// Even if the head unit declined audio we still send PCM 48k/16/2
     /// (Baidu behaviour); backpressure drops instead of queueing stale
     /// audio. Media channels keep stamp 0 like video.
-    func audio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
+    func audio(_ pcm: Data, prompt: Bool) {
         guard active, authenticated, !pcm.isEmpty else { return }
         let channel = prompt ? 4 : 3
         guard let link = channels[channel] else { return }
@@ -1259,14 +1252,6 @@ final class CarLifeSession {
             lastPromptAt = .now()
             if send(4, 262147, pcm) { audioFramesSent += 1 }
         } else {
-            // 1.10.29追加: 98313前禁发MEDIA_INIT/PCM（重插黑屏
-            // 日志：媒体早发后车机不回98311/98313）；丢包不置位。
-            // 1.10.31审计(GPT-6.3-astra): guard只拦music PCM，
-            // telephony下行绝不拦（1.10.29误杀通话对方声音）。
-            guard streaming || telephony else { return }
-            // 1.10.32 (GPT-6.3-astra 照OpenXPlay规格): 撤1.10.30通话
-            // 强制重发MEDIA_INIT，回1.10.26已证下行——telephony PCM
-            // 直接走ch3，MEDIA_INIT只在未初始化时发一次。
             if !musicInitSent {
                 guard send(3, 196609, initPayload) else { return }
                 musicInitSent = true
@@ -1280,10 +1265,6 @@ final class CarLifeSession {
             }
         }
     }
-
-    /// 1.10.29追加: media流TEARDOWN后下次PCM重发MEDIA_INIT
-    /// （画面恢复声音不恢复）；只清音乐init，不动duck/通话。
-    func resetMusicInit() { musicInitSent = false } // 1.10.31审计:只清music，不动telephony
 
     private func sendHeartbeat() {
         lastHeartbeatAt = DispatchTime.now()

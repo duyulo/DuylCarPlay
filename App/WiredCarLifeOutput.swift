@@ -133,15 +133,11 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     /// 1.8.9 wired audio PCM forward (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
+    func appendAudio(_ pcm: Data, prompt: Bool) {
         queue.async { [weak self] in
             guard let self, self.running else { return }
-            self.session?.audio(pcm, prompt: prompt, telephony: telephony)
+            self.session?.audio(pcm, prompt: prompt)
         }
-    }
-
-    func resetMusicInit() {
-        queue.async { [weak self] in self?.session?.resetMusicInit() }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }

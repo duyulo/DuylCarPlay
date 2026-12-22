@@ -25,6 +25,16 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.35（build 118）· 2026-12-22
+
+- 设置「声音→麦克风」加「通话方案」开关（duylCallPlan，默认 1，下次通话生效）：1=1.10.26 通话版（当前实现原样）；2=OpenXPlay build457 通话行为规格复刻（代码自写只借规格，GPT 最高可用 gpt-6.3-astra 定版）：通话/VR 状态分离（接管先清 speech 探针 VR 再独立开麦、VR 全表只在状态转换发）、PCMMusicDuck（通话期间音乐 duck）、phoneVolumeApplied（telephony 跟随 wiredVolume 不旁路）。帧序基线 65560+(1,1)→VR=1→65572 / 关 65571→65557+(1,0)→VR=0；GPT 注明 build457 逐帧时点无日志确证，方案2 为规格对齐待实车 A/B。
+- 改动文件：`App/CarLifeOutput.swift`、`App/CarPlayAudio.swift`、`App/ReceiverViewController.swift`、版本文件、模拟 group 111。模拟 1272/1272 PASS；未推，实车待验——方案1通话不回归、方案2双向/仪表/音量。本地树无身份材料。
+
+## 1.10.34（build 117）· 2026-12-22
+
+- 1.10.33 实车语音通话仍听不到对方、仪表一直麦克风输入（日志 815521E1 11:53 段：speech 探针 VR 开麦保麦，telephony 接管探针清理已触发 65571+VR=0，通话序列后下行转发车机仍无声）。通话相关代码整段对齐 1.10.26（实车通话正常、最贴近需要，git 1cd3400）：①telephony 增益 1.2 软膝限幅回 1.0 原样；②撤 telephony 标记链，onPCM/onAudioPCM/appendAudio/audio 回两参；③撤 audio() 的 guard streaming||telephony；④撤 media TEARDOWN 的 resetMusicInit/onMediaTeardown；⑤撤 1.10.33 探针清理。核对：CarPlayMediaSession/NativeReceiver 与 1.10.26 逐字一致，CarPlayAudio 仅注释差异，CarLifeOutput 剩余差异仅低频关键帧，Wired 剩余仅 EA 有限连写；禁 play-only、调试标签等非通话保留。GPT 最高可用 gpt-6.3-astra 核对 diff 无漏项，质检 gpt-6.2-astra（非最高，gpt-6.2-sol 超时后换）通过，孤儿引用零残留、括号平衡。
+- 改动文件：`App/CarPlayAudio.swift`、`App/CarLifeOutput.swift`、`App/CarPlayMediaSession.swift`、`App/NativeReceiver.swift`、`App/WiredCarLifeOutput.swift`、版本文件、模拟 group 110（旧断言同步）。模拟 1267/1267 PASS；未推，实车待验——语音通话听见对方、仪表退出麦输入、对方听见我、长跑/重插/点击不回归。本地树无身份材料。
+
 ## 1.10.33（build 116）· 2026-12-22
 
 - 1.10.32 实车语音通话仍听不到对方、仪表一直麦克风输入（日志 4F21CA4C：09:10:21.335 speechRecognition 探针 SETUP，21.356 开麦 65572（通话=false，VR=true），21.838 TEARDOWN 保持开麦 2 秒；22.177 telephony SETUP 接管，22.233 下行转发车机，ch5 上行命中正常）。GPT 最高可用 gpt-6.3-astra 照 OpenXPlay 行为规格定版小修（代码自写）：telephony 接管 speech 探针保麦残留时先收尾探针（65571 + VR=0 全表，仪表退出语音输入），再走原通话序列（65560+(1,1)→VR=1 全表→65572）；VR=0 只作探针关麦收尾、非通话开麦终态（1.10.24 教训），不发 65557、不延时、上行序列不动。触发条件 isCall+callSchemeA+carMicOpen+!callStateActive+!preserveCallState，通话重 SETUP/有界恢复/scheme B 不触发；探针延迟关麦已由 claimCarMicLane 取消。

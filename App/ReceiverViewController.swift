@@ -2949,7 +2949,11 @@ extension ReceiverViewController {
                              savedSwitch("duylPhoneMicrophone", defaultValue: true) { [weak self] on in
                                  self?.log(on ? CWL("麦克风已开启（下次语音请求生效）") : CWL("麦克风已关闭（下次语音请求生效）"))
                              }),
-                    .info(CWL("麦克风状态"), microphoneStatusText)
+                    .info(CWL("麦克风状态"), microphoneStatusText),
+                    .control(CWL("通话方案"), icon: ("phone.arrow.up.right.fill", .systemGreen),
+                             savedChoice("duylCallPlan", items: [CWL("1 经典通话"), CWL("2 OpenXPlay通话")], values: [1, 2]) { [weak self] idx in
+                                 self?.log(idx == 1 ? CWL("通话方案已切 2 OpenXPlay通话（下次通话生效）") : CWL("通话方案已切 1 经典通话（下次通话生效）"))
+                             })
                 ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
                     .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),

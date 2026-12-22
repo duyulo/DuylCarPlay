@@ -119,7 +119,7 @@ final class CarPlayAudio {
     /// 1.8.9: decoded PCM tap for wired CarLife audio. Receives
     /// s16le 48 kHz stereo chunks (~20 ms) and whether this stream is
     /// prompt/alert (CarLife TTS ch4) vs music (ch3).
-    var onPCM: ((Data, Bool, Bool) -> Void)? // pcm,prompt,telephony
+    var onPCM: ((Data, Bool) -> Void)?
     /// 1.9.0: phone-microphone state for UI (capturing, detail).
     var onMicrophoneState: ((Bool, String) -> Void)?
     private var microphoneStarted = false
@@ -311,27 +311,27 @@ final class CarPlayAudio {
         if promptStream {
             Self.promptDuckUntil = nowDuck + 0.3
         }
-        let ducking = !promptStream && audioType != "telephony" && nowDuck < Self.promptDuckUntil // 1.10.26 ringback not ducked
+        // 1.10.35 方案2 PCMMusicDuck: telephony ducks music;
+        // 方案1 unchanged (ringback not ducked).
+        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
+        if callPlan2, audioType == "telephony" { Self.promptDuckUntil = nowDuck + 0.3 }
+        let ducking = !promptStream && audioType != "telephony" && nowDuck < Self.promptDuckUntil
         if ducking, !Self.duckLogged {
             Self.duckLogged = true
             onLog?("声音 ducking：提示音/导航播报期间音乐压到 30%（OpenXPlay 默认）")
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        let gain: Float = (audioType == "telephony" ? 1.2 : Self.wiredVolume) * (ducking ? 0.3 : 1.0) // 1.10.27 telephony +1.6dB
+        // 方案1 telephony gain 1.0; 方案2 phoneVolumeApplied
+        // (telephony follows wiredVolume, no bypass).
+        let gain: Float = ((audioType == "telephony" && !callPlan2) ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
             for channel in 0..<2 {
                 let plane = planes[min(channel, format.channels - 1)]
                 let value = plane[src].isFinite ? max(-1, min(1, plane[src])) : 0
-                var scaled = value * gain
-                if audioType == "telephony" { // soft knee 0.85, GPT 1.10.27
-                    let knee: Float = 0.85, head: Float = 0.15
-                    if scaled > knee { scaled = knee + head * tanhf((scaled - knee) / head) }
-                    else if scaled < -knee { scaled = -knee + head * tanhf((scaled + knee) / head) }
-                }
-                let sample = UInt16(bitPattern: Int16(max(-1, min(1, scaled)) * 32767))
+                let sample = UInt16(bitPattern: Int16(value * gain * 32767))
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }
@@ -341,9 +341,7 @@ final class CarPlayAudio {
         while pcmAccumulator.count >= 3840 {
             let piece = Data(pcmAccumulator.prefix(3840))
             pcmAccumulator.removeFirst(3840)
-            // 1.10.30 GPT: telephony首帧强制重发MEDIA_INIT
-            let telephony = audioType == "telephony"
-            onPCM?(piece, prompt, telephony)
+            onPCM?(piece, prompt)
         }
     }
 
@@ -1103,8 +1101,6 @@ final class NativeMicrophone {
                     self.carSuspectLogged = true
                     self.onLog?("[CALL-TX] ch5 通道 suspect：\(String(format: "%.1f", stall))s 无 ch5 帧（已收 \(self.carFrames) 帧），不作健康通道复用")
                 }
-                // 1.10.29追加: 仅1帧静音帧后停流同零帧，2秒恢复
-                // （实测等5秒才命中，语音通话前6秒无声）。
                 if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames == 0 ? 2.0 : 5.0), !self.carRecoveryDone {
                     self.carRecoveryDone = true
                     self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，isCall=true 继承通话态）")
