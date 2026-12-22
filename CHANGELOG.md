@@ -25,6 +25,11 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.33（build 116）· 2026-12-22
+
+- 1.10.32 实车语音通话仍听不到对方、仪表一直麦克风输入（日志 4F21CA4C：09:10:21.335 speechRecognition 探针 SETUP，21.356 开麦 65572（通话=false，VR=true），21.838 TEARDOWN 保持开麦 2 秒；22.177 telephony SETUP 接管，22.233 下行转发车机，ch5 上行命中正常）。GPT 最高可用 gpt-6.3-astra 照 OpenXPlay 行为规格定版小修（代码自写）：telephony 接管 speech 探针保麦残留时先收尾探针（65571 + VR=0 全表，仪表退出语音输入），再走原通话序列（65560+(1,1)→VR=1 全表→65572）；VR=0 只作探针关麦收尾、非通话开麦终态（1.10.24 教训），不发 65557、不延时、上行序列不动。触发条件 isCall+callSchemeA+carMicOpen+!callStateActive+!preserveCallState，通话重 SETUP/有界恢复/scheme B 不触发；探针延迟关麦已由 claimCarMicLane 取消。
+- 改动文件：`App/CarLifeOutput.swift`、版本文件、模拟 group 109。模拟 1261/1261 PASS；质检 gpt-6.2-sol（非最高）首轮阻断重 SETUP 区分，加 callSchemeA 后复检通过、无阻断；未推，实车待验——语音通话听见对方、仪表退出麦输入、对方听见我、长跑不回归。本地树无身份材料。
+
 ## 1.10.32（build 115）· 2026-12-22
 
 - 1.10.31 实车语音通话仍听不到对方、启动 app 卡顿（日志 648F5722：08:24:10 telephony 下行转发后强制重发 MEDIA_INIT ch3，PCM 持续但对方无声）。以 1.10.26 通话正常为底对照下行 diff，GPT 最高可用 gpt-6.3-astra 照 OpenXPlay build457 行为规格定版小修（代码自写）：①撤 1.10.30 通话强制重发 MEDIA_INIT，回 1.10.26 已证下行（telephony PCM 直接走 ch3，MEDIA_INIT 只未初始化时发一次，guard 只拦 music）；②EA 写泵有限连写（每轮最多 4 项或 2ms，FIFO/短写偏移不变）治启动卡顿。关键帧 10 秒低频不变。

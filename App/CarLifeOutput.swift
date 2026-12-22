@@ -1069,6 +1069,23 @@ final class CarLifeSession {
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
         if open {
+            // 1.10.33 (GPT gpt-6.3-astra 照 OpenXPlay 规格):
+            // speech 探针保麦残留（carMicOpen 且无通话态）时
+            // telephony 接管先收尾探针：65571 + VR=0 全表让
+            // 仪表退出语音输入，再走原通话序列（65560/VR=1/
+            // 65572）。VR=0 只作探针关麦收尾、非通话开麦态
+            // （1.10.24 教训）；不发 65557、不延时、上行序列
+            // 不变。探针延迟关麦已由 claimCarMicLane 取消。
+            // 日志 4F21CA4C 09:10:21 speech VR=true 开麦保麦
+            // 中 22.177 telephony 接管，仪表麦输入残留压下行。
+            if isCall, callSchemeA, carMicOpen, !callStateActive, !preserveCallState {
+                _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil)
+                if carMicScheme == 1 {
+                    sendModuleStatus(force: true, vrRunning: false)
+                }
+                carMicOpen = false
+                log?("[CALL-STATE] 通话接管清 speech 探针残留：已发 65571 + VR=0 全表，再走通话开麦序列")
+            }
             // 1.10.25: revert 1.10.24 VR=0 separation (real-car
             // 2026-12-21: telephony VR=false ch5 1-18 frames then
             // suspect stall, both directions silent; speech
