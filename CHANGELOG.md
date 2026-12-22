@@ -25,6 +25,15 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.39（build 122）· 2026-12-22
+
+- 对齐 OpenXPlay build457 逐帧时点+保活细节（GPT 最高可用 gpt-6.3-astra 定版，代码自写只借规格）：方案2 VR 全路径常驻——initialModules 握手表、0x26 activeModulesResend、通话开/关全表均模块4=1、MIC=车机（模块6=0），通话序列 VR常驻全表→65560+(1,1)→65572 串行不加延时不等待 ACK，挂断 VR 不联动关闭；方案1 原样不动，车机麦 only。撤 1.10.37 play-only 保活原地恢复及 60 秒节流变量，活跃期不扰动音频会话，保活靠 PiP（BackgroundRunner/PiP 规格）。无确证：T0→T1→T2 毫秒间隔、activeModulesResend 准确周期，不猜不加新变量。模拟 group 115，旧版本/play 断言同步。
+- 对标 OpenXPlay 音量规格：方案2 telephony 跟随车机音量 wiredVolume，撤 1.10.37 独立增益 1.2 与 0.85 软膝 tanh 限幅（`App/CarPlayAudio.swift` forwardPCM）；方案1 telephony 增益 1.0 原样，音乐跟随 wiredVolume 不变。模拟 group 116。
+- 通话+保活逐项对标复查（GPT 最高可用 gpt-6.2-astra，gpt-6.3-astra 超时；只借规格）：通话态/VR 分离、VR 常驻表值、PCMMusicDuck、phoneVolume 跟随、BackgroundRunner/PiP 保活均已对齐；逐帧间隔、activeModulesResend 周期、duck 比例无确证不猜不改。修关麦/开麦日志与旧注释与实际出表不一致（方案2 VR 常驻）。模拟 group 117。
+- GPT 质检（gpt-6.2-sol，非最高）通话+保活对标复查，改三处功能不等价：①方案2通话 VR 常驻表不依赖 carMicScheme（scheme0 旧设置原漏发开/关表）；②PCMMusicDuck 按通话状态全程 duck（原 telephony PCM 逐帧刷新 0.3s 窗口，静默>0.3s 音乐恢复、挂断残留 0.3s），挂断立即清除，比例 0.3 无确证保留；③退出 CarPlay 活跃期立即检查恢复静音保活循环，不等 2s watchdog。对齐确认：VR 常驻/通话态分离/挂断保持、phoneVolume 跟随、保活活跃期禁扰动靠 PiP（PiP 未开不保证熄屏，属规格内）。逐帧间隔、activeModulesResend 周期、duck 比例无确证不猜。模拟 group 118。
+- GPT 再查未对齐处（gpt-6.3-astra 最高可用裁决，只借规格）：必改四项已改——①方案2独立于旧 duylCallScheme=schemeB（探针清理、65560/65557 双帧不再被跳过，方案1不动）；②PCMMusicDuck 通话建立（telephony 流创建）即持有，不等首个下行 PCM 帧；③telephony duck 只压音乐流（media/空），不压 navigation/speech；④resetDuckForNewSession 清 telephony duck 计数（代际守卫防旧流停止误减）。另修关麦日志未发表时误报已发。保活活跃期 play() 返回语义经核退出活跃立即恢复已覆盖，不改；逐帧间隔/activeModulesResend 周期/duck 比例无确证不改。模拟 group 119。
+- 改动文件：`App/CarLifeOutput.swift`、`App/BackgroundKeepAlive.swift`、`App/CarPlayAudio.swift`、版本文件。本地树无身份材料，未推，实车待验——方案2语音/视频双向、仪表、下行音量跟随、长跑不断。
+
 ## 1.10.38（build 121）· 2026-12-22
 
 - 重做（用户否决手机麦兜底、要一比一搬 OpenXPlay 通话）：撤方案2 手机 voiceChat 兜底，两方案通话均车机麦 only。1.10.37 实测视频对方卡顿听不到用户、语音来电对方听不到用户（日志 F5FCBE22 17:47：方案2 VR=0 开麦 ch5 只给 1 帧静音停流）。GPT 最高可用 gpt-6.3-astra 照 OpenXPlay build457 规格定版（代码自写只借规格）：VR 模块常驻运行（initialModules/activeModulesResend，模块4=1、MIC=车机）、通话态与 VR 分离，通话开麦序列 VR常驻全表→65560+(1,1)→65572，通话开/关不切 VR，挂断后 VR 保持常驻；接管探针只发 65571 不发 VR=0。方案1 原样不动。已知风险：VR 常驻曾致仪表聆听态（1.10.6），方案2 待实车验对方听见我/仪表/下行。

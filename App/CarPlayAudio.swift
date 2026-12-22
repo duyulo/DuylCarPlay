@@ -105,13 +105,20 @@ final class CarPlayAudio {
     /// no/low sound after leaving and returning).
     static func resetDuckForNewSession() {
         // Serialized with forwardPCM on renderQueue (QC).
-        renderQueue.async { promptDuckUntil = 0; duckLogged = false }
+        renderQueue.async { promptDuckUntil = 0; duckLogged = false; telephonyDuckCount = 0; telephonyDuckGeneration += 1 }
     }
     // 1.10.18 ducking (OpenXPlay default): prompt/navigation
     // PCM ducks music PCM to 30% while prompt is active.
     // All streams share renderQueue, so no lock needed.
     private static var promptDuckUntil = 0.0
     private static var duckLogged = false
+    // GPT质检: 方案2 PCMMusicDuck按通话状态全程duck,
+    // 不靠telephony PCM逐帧刷新0.3s窗口(静默>0.3s音乐
+    // 恢复、挂断残留0.3s, 与规格不等价)。renderQueue串行。
+    private static var telephonyDuckCount = 0  // 仅renderQueue访问
+    private static var telephonyDuckGeneration = 0
+    private var duckCounted = false
+    private var duckGeneration = -1
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -164,6 +171,16 @@ final class CarPlayAudio {
             microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format, audioType: audioType)
         }
         data.onPacket = { [weak self] in self?.receive($0) }
+        // GPT对标: 方案2通话建立即持有duck, 不等首个下行PCM帧
+        if audioType == "telephony",
+           (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2 {
+            duckCounted = true
+            Self.renderQueue.async { [weak self] in
+                guard let self else { return }
+                self.duckGeneration = Self.telephonyDuckGeneration
+                Self.telephonyDuckCount += 1
+            }
+        }
     }
     private func receive(_ wire: Data) {
         guard active else { return }
@@ -314,32 +331,27 @@ final class CarPlayAudio {
         // 1.10.35 方案2 PCMMusicDuck: telephony ducks music;
         // 方案1 unchanged (ringback not ducked).
         let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
-        if callPlan2, audioType == "telephony" { Self.promptDuckUntil = nowDuck + 0.3 }
-        let ducking = !promptStream && audioType != "telephony" && nowDuck < Self.promptDuckUntil
+        // GPT对标: telephony duck只压音乐(media/空), 不压navigation/speech等
+        let musicStream = audioType == "media" || audioType.isEmpty
+        let ducking = !promptStream && audioType != "telephony"
+            && (nowDuck < Self.promptDuckUntil || (musicStream && Self.telephonyDuckCount > 0))
         if ducking, !Self.duckLogged {
             Self.duckLogged = true
             onLog?("声音 ducking：提示音/导航播报期间音乐压到 30%（OpenXPlay 默认）")
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        // 方案1 telephony gain 1.0 原样; 方案2 telephony
-        // 独立增益1.2(+1.6dB,GPT最高定版)不乘wiredVolume,
-        // 0.85软膝tanh限幅防削波。音乐仍跟随wiredVolume。
-        let plan2Call = callPlan2 && audioType == "telephony"
-        let gain: Float = (audioType == "telephony" ? (callPlan2 ? 1.2 : 1.0) : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
+        // 对标OpenXPlay: 方案2 telephony跟随车机音量
+        // wiredVolume, 撤1.10.37独立增益1.2与软膝限幅。
+        // 方案1 telephony gain 1.0原样。音乐跟随wiredVolume。
+        let gain: Float = (audioType == "telephony" ? (callPlan2 ? Self.wiredVolume : 1.0) : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
             for channel in 0..<2 {
                 let plane = planes[min(channel, format.channels - 1)]
                 var value = plane[src].isFinite ? plane[src] : 0
-                if plan2Call {
-                    value *= gain
-                    let a = abs(value)
-                    if a > 0.85 { value = (value < 0 ? -1 : 1) * (0.85 + 0.15 * tanh((a - 0.85) / 0.15)) }
-                } else {
-                    value = max(-1, min(1, value)) * gain
-                }
+                value = max(-1, min(1, value)) * gain
                 let sample = UInt16(bitPattern: Int16((value.isFinite ? max(-1, min(1, value)) : 0) * 32767))
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
@@ -389,6 +401,7 @@ final class CarPlayAudio {
     }
     private func stopOnQueue() {
         guard active else { return }; active = false
+        if duckCounted { duckCounted = false; if duckGeneration == Self.telephonyDuckGeneration { Self.telephonyDuckCount = max(0, Self.telephonyDuckCount - 1) } }
         microphone?.stop(); microphone = nil // 1.9.7: stop is queue-serialized
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         if playing {
