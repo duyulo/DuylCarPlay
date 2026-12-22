@@ -409,6 +409,9 @@ final class NativeReceiver {
                     if configuration.carLifeEnabled { self.carLife.appendAudio(pcm, prompt: prompt) }
                     if configuration.carLifeWiredEnabled { self.wiredCarLife.appendAudio(pcm, prompt: prompt) }
                 }
+                media.onMediaTeardown = { [weak self] in
+                    if configuration.carLifeWiredEnabled { self?.wiredCarLife.resetMusicInit() }
+                }
                 }
                 if let nightMode { media.setNightMode(nightMode) }
                 var reportedProjectionVideo = false

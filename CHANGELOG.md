@@ -25,6 +25,14 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.29（build 112）· 2026-12-22
+
+- 1.10.28 实车黑屏（日志 FE7641AA：07:42:49 首帧关键帧到达、连接成功，视频帧持续写出约 1840 字节/帧，07:43:20 手动停止重连后缓存关键帧补发+请求 1 次 108ms 到达，仍黑屏；全日志仅 1 次关键帧请求，EA 心跳活、USB 未断）。根因：1.10.28 取消 1.5 秒周期 IDR 后，P 帧持续到达使停滞兜底（无帧≥3 秒）永不触发，车机解码器晚就绪/重连清参考帧后无重新同步机会。
+- GPT gpt-6.3-astra 超时，gpt-6.2-astra 最高可用定版低频恢复：首个实时 IDR 写出后 2 秒补一次（期间第二个实时 IDR 到达取消，缓存补发不计时），稳态距上个实时 IDR 写出满 10 秒才请求（约 40 次/分降到最多 6 次/分，避免打开新 app 卡顿），所有请求共用 2 秒全局冷却，停滞/首 IDR 缺失≥3 秒走停滞分支 10 秒冷却。保活（PiP 心跳/禁 play-only）与通话路径不动。
+- 改动文件：`App/CarLifeOutput.swift`、`App/Info.plist`、`TDSCarKit.xcodeproj/project.pbxproj`、`CHANGELOG.md`；模拟 group 104 新增 7 项、95f/102d 版本断言同步。
+- 结果：模拟 1236/1236 PASS（group 104 新增 7 项）；质检 gpt-6.2-sol（非最高）三轮：停滞不清未到期启动补帧、周期独立冷却、已到期补帧被停滞请求消费防重复，终检通过、无阻断；未推 GitHub，实车待验——冷启动/重连亮屏、打开新 app 不卡、熄屏长跑不断、通话不回归。本地树无身份材料。
+- 追加（同版，用户令最小改动不改之前功能）：1.10.28 实车画面恢复声音不恢复、拔 USB 重插黑屏关画中画才有画面、点击 app 仍卡（日志 D948FEBA：重插 CarPlay 先于 EA 配件启动，MEDIA_INIT/PCM 在 98313 前发出，车机只回 98386 不回 98311/98313，已发送 0 帧；media TEARDOWN 后未重 init）。GPT gpt-6.3-astra 超时、gpt-6.2-astra 最高可用照 OpenXPlay build457 规格定版最小三修：①音乐 PCM 98313 前禁发（丢包不置 musicInitSent）；②media(102) TEARDOWN 清 musicInitSent，下次 PCM 重发 MEDIA_INIT（不动 duck/通话）；③EA 写泵每轮有限连写 4 项（原每轮一写，HID 排视频后），FIFO 不变。改 `App/CarLifeOutput.swift`、`App/WiredCarLifeOutput.swift`、`App/CarPlayMediaSession.swift`、`App/NativeReceiver.swift`；模拟 group 105 新增 4 项。语音通话一并小修：ch5 仅 1 帧静音后停流、等 5 秒有界恢复才命中（峰值 1437，前 6 秒无声），单帧停流同零帧 2 秒恢复（`App/CarPlayAudio.swift` 一行，96l/99g 断言同步）。结果：模拟 1241/1241 PASS；质检 gpt-6.2-sol（非最高）一轮阻断 teardown 重置顺序，改先停旧流再重置后通过；未推，版本保持 1.10.29/112，实车待验——重插亮屏有声、点击不卡、语音通话前段有声。
+
 ## 1.10.28（build 111）· 2026-12-21
 
 - 1.10.27 实车仍断线（日志 AB8FEB75：18:02:46 PiP 开、18:03:34 后台，18:10:36 play-only 恢复→18:10:38 事件通道关闭自动重启；重连后 18:16:19 事件通道先关闭、18:16:20 才 play-only，约 5–7 分钟后台；EA 心跳活、USB 未断）。用户令 GPT 照 OpenXPlay 改。GPT gpt-6.3-astra/gpt-6.2-astra 超时，gpt-6.2-sol 最高可用，照 OpenXPlay build457 BackgroundRunner/PiP 规格：PiP 真实视频链路+播放状态、会话期彻底关闭静音保活路径。

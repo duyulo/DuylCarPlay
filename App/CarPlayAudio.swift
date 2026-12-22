@@ -1101,7 +1101,9 @@ final class NativeMicrophone {
                     self.carSuspectLogged = true
                     self.onLog?("[CALL-TX] ch5 通道 suspect：\(String(format: "%.1f", stall))s 无 ch5 帧（已收 \(self.carFrames) 帧），不作健康通道复用")
                 }
-                if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames == 0 ? 2.0 : 5.0), !self.carRecoveryDone {
+                // 1.10.29追加: 仅1帧静音帧后停流同零帧，2秒恢复
+                // （实测等5秒才命中，语音通话前6秒无声）。
+                if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames <= 1 ? 2.0 : 5.0), !self.carRecoveryDone {
                     self.carRecoveryDone = true
                     self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，isCall=true 继承通话态）")
                     let recoveryLease = Self.beginCarMicRecovery(ownerID: self.ownerID, isCall: self.isCall, isValid: { self.canMutateSession })

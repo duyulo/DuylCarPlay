@@ -642,6 +642,16 @@ final class CarLifeSession {
     private var lastSent = DispatchTime.now()
     private var lastKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
     private var lastVideoFrameAt = DispatchTime.now()
+    // 1.10.29 (GPT gpt-6.2-astra 定版): 1.10.28 取消周期 IDR 后实车
+    // 黑屏——P 帧持续到达时停滞兜底永不触发，车机解码器晚就绪/重连
+    // 清参考帧后无重新同步机会。首个实时 IDR 写出后 2 秒补一次，
+    // 稳态距上个实时 IDR 写出满 10 秒才请求（旧 1.5 秒约 40 次/分
+    // 降到最多 6 次/分，避免打开新 app 卡顿）；缓存补发不计时。
+    private var streamingSince = DispatchTime.now()
+    private var lastLiveIDRWriteAt: DispatchTime?
+    private var startupKeyframeDueAt: DispatchTime?
+    private var lastStallKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
+    private var lastPeriodicKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
     private let createdAt = DispatchTime.now()
     private var framesSent = 0
     /// Latest keyframe seen before the head unit asks for video; flushed on
@@ -760,6 +770,7 @@ final class CarLifeSession {
                 huInfoFallbackSent = false
                 statisticChainSent = false; dataSubscribeAnswered = false
                 streaming = false; waitingForKeyframe = true
+                lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
                 musicInitSent = false; promptInitSent = false; lastPromptAt = nil
                 lastHeartbeatAt = nil
                 log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
@@ -899,15 +910,18 @@ final class CarLifeSession {
         case 98313:
             try require(authenticated, "unexpected_phase")
             streaming = true; waitingForKeyframe = true
+            streamingSince = .now(); lastVideoFrameAt = .now()
+            lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
+            lastStallKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
             onState?(CWL("CarLife：车机已请求画面，正在等待关键帧"))
             if let cached = cachedKeyframe {
                 cachedKeyframe = nil
                 log?(CWL("补发握手前缓存的关键帧"))
-                video(picture: cached.picture, keyframe: true, parameterSets: cached.parameterSets)
+                video(picture: cached.picture, keyframe: true, parameterSets: cached.parameterSets, live: false)
             }
             requestKeyframe(CWL("车机请求画面"))
         case 98314:
-            streaming = false
+            streaming = false; startupKeyframeDueAt = nil
             releaseTouches()
             onState?(CWL("CarLife：车机暂停了画面"))
         case 98389:
@@ -1146,9 +1160,9 @@ final class CarLifeSession {
         }
     }
 
-    func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
+    func video(picture: [Data], keyframe: Bool, parameterSets: [Data], live: Bool = true) {
         guard active else { return }
-        lastVideoFrameAt = .now()
+        if live { lastVideoFrameAt = .now() }
         markStreamReady()
         if !(authenticated && streaming) {
             if keyframe { cachedKeyframe = (picture, parameterSets) }
@@ -1184,6 +1198,12 @@ final class CarLifeSession {
             }
         }
         guard send(2, 131073, annexB(units)) else { return }
+        if live, keyframe {
+            // 1.10.29: 首个实时 IDR 写出后 2 秒补一次（车机解码器
+            // 晚就绪窗口）；期间第二个实时 IDR 到达即取消补帧。
+            startupKeyframeDueAt = lastLiveIDRWriteAt == nil ? DispatchTime.now() + 2 : nil
+            lastLiveIDRWriteAt = .now()
+        }
         framesSent += 1
         if framesSent == 1 {
             onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)]))
@@ -1222,6 +1242,9 @@ final class CarLifeSession {
             lastPromptAt = .now()
             if send(4, 262147, pcm) { audioFramesSent += 1 }
         } else {
+            // 1.10.29追加: 98313前禁发MEDIA_INIT/PCM（重插黑屏
+            // 日志：媒体早发后车机不回98311/98313）；丢包不置位。
+            guard streaming else { return }
             if !musicInitSent {
                 guard send(3, 196609, initPayload) else { return }
                 musicInitSent = true
@@ -1235,6 +1258,10 @@ final class CarLifeSession {
             }
         }
     }
+
+    /// 1.10.29追加: media流TEARDOWN后下次PCM重发MEDIA_INIT
+    /// （画面恢复声音不恢复）；只清音乐init，不动duck/通话。
+    func resetMusicInit() { musicInitSent = false }
 
     private func sendHeartbeat() {
         lastHeartbeatAt = DispatchTime.now()
@@ -1284,19 +1311,43 @@ final class CarLifeSession {
             send(4, 262146)
             log?(CWL("有线音频：提示音静默 0.8 秒，NAV_TTS_END 关闭提示通道"))
         }
-        // 1.10.28: no periodic IDR (1.5s forceKeyFrame caused app-launch
-        // stutter, 685 requests in log). Anomaly fallback only: streaming
-        // but no video frame for 3s, at most one request per 10s.
-        if streaming,
-           now - lastVideoFrameAt.uptimeNanoseconds >= 3_000_000_000,
-           now - lastKeyframeRequest.uptimeNanoseconds >= 10_000_000_000 {
-            requestKeyframe(CWL("视频停滞恢复"))
+        // 1.10.29: 低频 IDR 恢复（GPT 定版）。停滞（无帧≥3 秒）或
+        // 首个实时 IDR 缺失≥3 秒走停滞分支（10 秒冷却）；启动补帧
+        // 到期请求一次；稳态距上个实时 IDR 写出满 10 秒才请求。
+        guard streaming else { return }
+        let noInput = now - lastVideoFrameAt.uptimeNanoseconds >= 3_000_000_000
+        let noFirstIDR = lastLiveIDRWriteAt == nil
+            && now - streamingSince.uptimeNanoseconds >= 3_000_000_000
+        if noInput || noFirstIDR {
+            if now - lastStallKeyframeRequest.uptimeNanoseconds >= 10_000_000_000,
+               requestKeyframe(CWL("视频停滞恢复")) {
+                lastStallKeyframeRequest = .now()
+                // 已到期的启动补帧被本次停滞请求消费，不重复请求；
+                // 未到期的不取消（质检两轮定版）。
+                if let due = startupKeyframeDueAt, now >= due.uptimeNanoseconds {
+                    startupKeyframeDueAt = nil
+                }
+            }
+        } else if let due = startupKeyframeDueAt, now >= due.uptimeNanoseconds {
+            if requestKeyframe(CWL("启动补关键帧")) { startupKeyframeDueAt = nil }
+        } else if let idr = lastLiveIDRWriteAt,
+                  now - idr.uptimeNanoseconds >= 10_000_000_000,
+                  now - lastPeriodicKeyframeRequest.uptimeNanoseconds >= 10_000_000_000 {
+            if requestKeyframe(CWL("周期关键帧恢复")) {
+                lastPeriodicKeyframeRequest = .now()
+            }
         }
     }
 
-    private func requestKeyframe(_ reason: String?) {
-        lastKeyframeRequest = .now()
+    /// 1.10.29: 所有关键帧请求共用 2 秒全局冷却，返回是否真发。
+    @discardableResult
+    private func requestKeyframe(_ reason: String?) -> Bool {
+        let now = DispatchTime.now()
+        guard now.uptimeNanoseconds - lastKeyframeRequest.uptimeNanoseconds >= 2_000_000_000
+        else { return false }
+        lastKeyframeRequest = now
         onKeyframeRequest?(reason ?? CWL("关键帧恢复"))
+        return true
     }
 
     func transportFailure() -> String? {

@@ -48,6 +48,8 @@ final class CarPlayMediaSession {
     var onVideo: ((Data, VideoCodec) -> Void)?
     /// 1.8.9: decoded PCM tap (s16le 48k stereo, prompt flag).
     var onAudioPCM: ((Data, Bool) -> Void)?
+    /// 1.10.29追加: media(102) TEARDOWN通知，下次PCM重init。
+    var onMediaTeardown: (() -> Void)?
     /// 1.9.0: phone-microphone capture state for UI.
     var onMicrophoneState: ((Bool, String) -> Void)?
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
@@ -372,6 +374,8 @@ final class CarPlayMediaSession {
             guard let type = stream["type"] as? NSNumber else { continue }
             if type.intValue == 110 { stopVideoSource() }
             audio.removeValue(forKey: type.intValue)?.stop()
+            // 先停旧流再重置，防旧PCM抢先重init（质检阻断）。
+            if type.intValue == 102 { onMediaTeardown?() }
         }
         return false
     }
