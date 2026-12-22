@@ -560,7 +560,14 @@ struct MicCombo: Equatable {
     /// Voice: car(B) -> phone voiceChat+built-in (default+built-in
     /// dropped per Gemini: torn down while WeChat records).
     static func ordered(settings: MicSettings, isCall: Bool) -> (combos: [MicCombo], rotating: Bool) {
-        if isCall { return ([canonical[0]], false) }
+        if isCall {
+            // 1.10.38 plan2 (OpenXPlay spec): VR=0 car mic gives
+            // one silent ch5 frame then stalls (log F5FCBE22);
+            // phone voiceChat fallback after 4s no real audio.
+            // Plan1 unchanged: car only.
+            let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
+            return plan2 ? ([canonical[0], canonical[2]], true) : ([canonical[0]], false)
+        }
         switch settings.source {
         case 1: return ([canonical[0]], false)
         case 2: return ([canonical[2]], false)
@@ -1150,7 +1157,7 @@ final class NativeMicrophone {
                 let now = ProcessInfo.processInfo.systemUptime
                 // 1.10.20 GPT排序: cancel 1.2s silence death for
                 // calls (video VoIP cold start >1.2s), tolerate >=5s.
-                let silenceLimit = self.isCall ? 5.0 : 1.2
+                let silenceLimit = self.isCall ? (((UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2) ? 4.0 : 5.0) : 1.2
                 if now - self.windowStartedAt >= silenceLimit {
                     if self.windowPeak < Self.hitPeakThreshold {
                         self.hitMarked = false
@@ -1162,6 +1169,10 @@ final class NativeMicrophone {
             }
             if self.isCall, !self.hitMarked, self.combo.isCar, real == 0, !self.carOpenDeferred {
                 let elapsedCall = ProcessInfo.processInfo.systemUptime - self.comboStartedAt
+                if elapsedCall >= 4.0, self.rotating, self.comboIndex + 1 < self.combos.count {
+                    self.advanceCombo(reason: "方案2车机麦4秒无真实音频，本地手机麦兜底（OpenXPlay规格）")
+                    return
+                }
                 if elapsedCall >= Double(self.carProbeMs) / 1000, !self.carMicResent {
                     // 1.10.20 GPT排序: dual frames once per session,
                     // no 800ms resend (resets head-unit audio pipe).
@@ -1178,7 +1189,7 @@ final class NativeMicrophone {
             // fails immediately. Trigger stays on in background
             // and late ch5 switches back (feedCarPCM).
             let carProbe = Self.carMicConfirmedSilent && !self.isCall ? 0.0 : Double(self.carProbeMs) / 1000
-            let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? (self.isCall ? 5.0 : 1.2) : 3.0)
+            let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? (self.isCall ? (((UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2) ? 4.0 : 5.0) : 1.2) : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
                     ? "\(self.carProbeMs)ms 无 ch5 数据（车机未送，已重发开麦帧）"
