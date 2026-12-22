@@ -119,7 +119,7 @@ final class CarPlayAudio {
     /// 1.8.9: decoded PCM tap for wired CarLife audio. Receives
     /// s16le 48 kHz stereo chunks (~20 ms) and whether this stream is
     /// prompt/alert (CarLife TTS ch4) vs music (ch3).
-    var onPCM: ((Data, Bool) -> Void)?
+    var onPCM: ((Data, Bool, Bool) -> Void)? // pcm,prompt,telephony
     /// 1.9.0: phone-microphone state for UI (capturing, detail).
     var onMicrophoneState: ((Bool, String) -> Void)?
     private var microphoneStarted = false
@@ -341,7 +341,9 @@ final class CarPlayAudio {
         while pcmAccumulator.count >= 3840 {
             let piece = Data(pcmAccumulator.prefix(3840))
             pcmAccumulator.removeFirst(3840)
-            onPCM?(piece, prompt)
+            // 1.10.30 GPT: telephony首帧强制重发MEDIA_INIT
+            let telephony = audioType == "telephony"
+            onPCM?(piece, prompt, telephony)
         }
     }
 
@@ -1103,7 +1105,7 @@ final class NativeMicrophone {
                 }
                 // 1.10.29追加: 仅1帧静音帧后停流同零帧，2秒恢复
                 // （实测等5秒才命中，语音通话前6秒无声）。
-                if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames <= 1 ? 2.0 : 5.0), !self.carRecoveryDone {
+                if stall >= 1.0, nowStall - self.carOpenedAt >= (self.carFrames == 0 ? 2.0 : 5.0), !self.carRecoveryDone {
                     self.carRecoveryDone = true
                     self.onLog?("[CALL-TX] ch5 停流有界恢复：关麦 65571，250ms 后重开 65572（单次，isCall=true 继承通话态）")
                     let recoveryLease = Self.beginCarMicRecovery(ownerID: self.ownerID, isCall: self.isCall, isValid: { self.canMutateSession })

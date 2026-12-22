@@ -133,10 +133,10 @@ final class WiredCarLifeOutput: NSObject {
     }
 
     /// 1.8.9 wired audio PCM forward (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool) {
+    func appendAudio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
         queue.async { [weak self] in
             guard let self, self.running else { return }
-            self.session?.audio(pcm, prompt: prompt)
+            self.session?.audio(pcm, prompt: prompt, telephony: telephony)
         }
     }
 
@@ -459,21 +459,18 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.queue.async {
                 self.oxMainScheduled = false
-                guard self.running, let output = self.eaSession?.outputStream else { return }
-                // 1.10.29追加: 每轮有限连写4项（原每轮一写，
-                // 点击HID排在视频帧后卡一下）；FIFO不变。
-                var writes = 0
-                while writes < 4, output.hasSpaceAvailable, let head = self.outbound.first {
-                    writes += 1
-                    let chunk = Data(head.prefix(65536))
-                    let written = chunk.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: chunk.count) }
-                    if head.count <= 2048 {
-                        self.log("CarLife 有线：OpenXPlay会话层 main每轮一写 write 返回 \(written)/\(chunk.count) 字节 队列余 \(self.outbound.count) 帧/\(self.outboundBytes) 字节")
-                    }
-                    guard written > 0 else { break }
+                // 1.10.31审计: 回退1.10.29连写4项，恢复1.10.26每轮一写。
+                guard self.running, let output = self.eaSession?.outputStream,
+                      output.hasSpaceAvailable, let head = self.outbound.first else { return }
+                let chunk = Data(head.prefix(65536))
+                let written = chunk.withUnsafeBytes { output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: chunk.count) }
+                if head.count <= 2048 {
+                    self.log("CarLife 有线：OpenXPlay会话层 main每轮一写 write 返回 \(written)/\(chunk.count) 字节 队列余 \(self.outbound.count) 帧/\(self.outboundBytes) 字节")
+                }
+                if written > 0 {
                     self.outboundBytes -= written
                     if written == head.count { self.outbound.removeFirst() }
-                    else { self.outbound[0] = head.dropFirst(written); break }
+                    else { self.outbound[0] = head.dropFirst(written) }
                 }
                 if !self.outbound.isEmpty { self.scheduleOXMainWrite() }
             }

@@ -25,6 +25,17 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.31（build 114）· 2026-12-22
+
+- 回归审计（用户：照 OpenXPlay 照搬、越改问题越多、只小修复不改之前功能）。以 1.10.26（实车通话正常、最贴近需要）为底逐项对比 1.10.27–1.10.30，GPT 最高可用 gpt-6.3-astra 照 OpenXPlay build457 行为规格定版。
+- 保留：telephony 增益 1.2 软膝（1.10.27）；活跃期禁 play-only（1.10.28）；低频关键帧恢复首 IDR 补帧/10 秒/停滞兜底（1.10.29，不恢复 1.5 秒周期）；media TEARDOWN 只清 musicInitSent（1.10.29）；telephony 首帧强制 MEDIA_INIT ch3（1.10.30，有条件保留待实车）。
+- 回退/改小：PiP 30 秒心跳撤（关 PiP 恢复画面、无证据治长跑）；guard streaming 只拦 music PCM、telephony 下行不拦（1.10.29 误杀对方声音嫌疑）；EA 写泵连写 4 项回每轮一写；ch5 ≤1 帧 2 秒恢复回零帧 2 秒/有帧 5 秒。
+- 改动文件：`App/CarPlayPictureInPicture.swift`、`App/CarLifeOutput.swift`、`App/WiredCarLifeOutput.swift`、`App/CarPlayAudio.swift`、版本文件、模拟 group 107。模拟 1253/1253 PASS；质检见交付回报；未推，实车待验——通话双向、重插亮屏有声、点击不卡、长跑不断。本地树无身份材料。
+
+## 1.10.30（build 113）· 2026-12-22
+
+- 1.10.29 实车语音通话听不到对方（日志 7CFA6B9C：08:06:25 speechRecognition 下行重发 MEDIA_INIT ch3，08:06:26 telephony 下行转发但未重发）。GPT 最高可用 gpt-6.3-astra 照 OpenXPlay 通话/VR 分离定版小修：telephony 首帧 PCM 前强制重发 MEDIA_INIT ch3，只动通话下行，路由/增益/上行不变。改 CarPlayAudio/CarPlayMediaSession/NativeReceiver/CarLifeOutput/WiredCarLifeOutput forceInit 接线。模拟与质检见交付回报，实车待验。
+
 ## 1.10.29（build 112）· 2026-12-22
 
 - 1.10.28 实车黑屏（日志 FE7641AA：07:42:49 首帧关键帧到达、连接成功，视频帧持续写出约 1840 字节/帧，07:43:20 手动停止重连后缓存关键帧补发+请求 1 次 108ms 到达，仍黑屏；全日志仅 1 次关键帧请求，EA 心跳活、USB 未断）。根因：1.10.28 取消 1.5 秒周期 IDR 后，P 帧持续到达使停滞兜底（无帧≥3 秒）永不触发，车机解码器晚就绪/重连清参考帧后无重新同步机会。

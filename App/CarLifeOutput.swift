@@ -92,8 +92,8 @@ final class CarLifeOutput {
 
     /// 1.8.9 wired audio: PCM s16le 48 kHz stereo from the CarPlay
     /// session, forwarded to the head unit (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool) {
-        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt) }
+    func appendAudio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
+        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt, telephony: telephony) }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
@@ -700,7 +700,7 @@ final class CarLifeSession {
     private var heartbeatLogged = false
     // 1.8.9 wired audio state: init sent per channel, prompt silence
     // close (0.8 s), drop counter for backpressure logging.
-    private var musicInitSent = false, promptInitSent = false
+    private var musicInitSent = false, promptInitSent = false, telephonyInitDone = false
     private var lastPromptAt: DispatchTime?
     private var audioFramesSent = 0, audioDropped = 0
     private var lastHeartbeatAt: DispatchTime?
@@ -1220,7 +1220,7 @@ final class CarLifeSession {
     /// Even if the head unit declined audio we still send PCM 48k/16/2
     /// (Baidu behaviour); backpressure drops instead of queueing stale
     /// audio. Media channels keep stamp 0 like video.
-    func audio(_ pcm: Data, prompt: Bool) {
+    func audio(_ pcm: Data, prompt: Bool, telephony: Bool = false) {
         guard active, authenticated, !pcm.isEmpty else { return }
         let channel = prompt ? 4 : 3
         guard let link = channels[channel] else { return }
@@ -1244,11 +1244,15 @@ final class CarLifeSession {
         } else {
             // 1.10.29追加: 98313前禁发MEDIA_INIT/PCM（重插黑屏
             // 日志：媒体早发后车机不回98311/98313）；丢包不置位。
-            guard streaming else { return }
-            if !musicInitSent {
+            // 1.10.31审计(GPT-6.3-astra): guard只拦music PCM，
+            // telephony下行绝不拦（1.10.29误杀通话对方声音）。
+            guard streaming || telephony else { return }
+            if !telephony { telephonyInitDone = false }
+            if !musicInitSent || (telephony && !telephonyInitDone) {
+                let forced = telephony && musicInitSent
                 guard send(3, 196609, initPayload) else { return }
-                musicInitSent = true
-                log?(CWL("有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
+                musicInitSent = true; if telephony { telephonyInitDone = true }
+                log?(CWL(forced ? "有线音频：通话下行强制重发 MEDIA_INIT ch3" : "有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
             }
             if send(3, 196614, pcm) {
                 audioFramesSent += 1
@@ -1261,7 +1265,7 @@ final class CarLifeSession {
 
     /// 1.10.29追加: media流TEARDOWN后下次PCM重发MEDIA_INIT
     /// （画面恢复声音不恢复）；只清音乐init，不动duck/通话。
-    func resetMusicInit() { musicInitSent = false }
+    func resetMusicInit() { musicInitSent = false } // 1.10.31审计:只清music，不动telephony
 
     private func sendHeartbeat() {
         lastHeartbeatAt = DispatchTime.now()

@@ -404,10 +404,10 @@ final class NativeReceiver {
                 // Only claim the PCM tap when a CarLife output exists;
                 // otherwise CarPlayAudio keeps local playback (iPad mode).
                 if configuration.carLifeEnabled || configuration.carLifeWiredEnabled {
-                media.onAudioPCM = { [weak self] pcm, prompt in
+                media.onAudioPCM = { [weak self] pcm, prompt, telephony in
                     guard let self else { return }
-                    if configuration.carLifeEnabled { self.carLife.appendAudio(pcm, prompt: prompt) }
-                    if configuration.carLifeWiredEnabled { self.wiredCarLife.appendAudio(pcm, prompt: prompt) }
+                    if configuration.carLifeEnabled { self.carLife.appendAudio(pcm, prompt: prompt, telephony: telephony) }
+                    if configuration.carLifeWiredEnabled { self.wiredCarLife.appendAudio(pcm, prompt: prompt, telephony: telephony) }
                 }
                 media.onMediaTeardown = { [weak self] in
                     if configuration.carLifeWiredEnabled { self?.wiredCarLife.resetMusicInit() }

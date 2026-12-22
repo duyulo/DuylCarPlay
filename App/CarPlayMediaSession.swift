@@ -47,7 +47,7 @@ final class CarPlayMediaSession {
     var onLog: ((String) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     /// 1.8.9: decoded PCM tap (s16le 48k stereo, prompt flag).
-    var onAudioPCM: ((Data, Bool) -> Void)?
+    var onAudioPCM: ((Data, Bool, Bool) -> Void)?
     /// 1.10.29追加: media(102) TEARDOWN通知，下次PCM重init。
     var onMediaTeardown: (() -> Void)?
     /// 1.9.0: phone-microphone capture state for UI.
@@ -107,7 +107,7 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
                         audioType: audioType)
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    output.onPCM = { [weak self] pcm, prompt in self?.onAudioPCM?(pcm, prompt) }
+                    output.onPCM = { [weak self] pcm, prompt, telephony in self?.onAudioPCM?(pcm, prompt, telephony) }
                     output.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                     // Capture starts at SETUP, not on first downlink
                     // packet: Siri/call uplink is requested before
