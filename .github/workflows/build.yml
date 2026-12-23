@@ -2,6 +2,14 @@ name: DuylCarPlay unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      build_host:
+        description: 构建机（Xcode 27 排队超时时可选标准 macOS）
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+          - macos-latest
   push:
     branches: [main]
 
@@ -11,7 +19,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.build_host == 'macos-latest' && 'macos-latest' || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
