@@ -149,6 +149,7 @@ final class CarPlayAudio {
         microphone?.feedCarPCM(data, channel: channel, id: id)
     }
     let audioType: String
+    private let callDownlinkChannel: Int
     private var pcmAccumulator = Data()
     private var wiredLogged = false
     private var callPCMPeak = 0
@@ -161,6 +162,8 @@ final class CarPlayAudio {
     }
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil, audioType: String = "") throws {
         self.audioType = audioType
+        // 本次音频流只走一个通道，避免通话中切换时在车机端留下旧通道状态。
+        callDownlinkChannel = UserDefaults.standard.integer(forKey: "duylCallDownlinkChannel") == 4 ? 4 : 3
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output
@@ -324,9 +327,10 @@ final class CarPlayAudio {
         let inFrames = Int(buffer.frameLength)
         let inRate = format.sampleRate
         let outFrames = max(1, inFrames * 48000 / max(1, inRate))
-        // 恢复实车用过的 ch3 通话下行；ch4 留给短提示，避免把通话送入 TTS。
+        // 只切换通话下行的 CarLife 目标；导航提示及音乐压低规则保持不变。
         let promptStream = ["alert", "navigation", "prompt"].contains(audioType)
         let callPCM = audioType == "telephony" || audioType == "default"
+        let sendAsPrompt = promptStream || (callPCM && callDownlinkChannel == 4)
         let nowDuck = ProcessInfo.processInfo.systemUptime
         if promptStream {
             Self.promptDuckUntil = nowDuck + 0.3
@@ -362,12 +366,12 @@ final class CarPlayAudio {
         while pcmAccumulator.count >= 3840 {
             let piece = Data(pcmAccumulator.prefix(3840))
             pcmAccumulator.removeFirst(3840)
-            onPCM?(piece, promptStream)
+            onPCM?(piece, sendAsPrompt)
         }
         if callPCM {
             callPCMPeak = max(callPCMPeak, packetPeak)
             if nowDuck >= nextStatistics {
-                onLog?("[CALL-RX] \(audioType) PCM → ch3，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
+                onLog?("[CALL-RX] \(audioType) PCM 目标 ch\(callDownlinkChannel)，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
                 nextStatistics = nowDuck + 5
                 callPCMPeak = 0
             }

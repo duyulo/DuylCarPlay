@@ -2964,6 +2964,12 @@ extension ReceiverViewController {
                                  self?.log(idx == 1 ? CWL("通话方案已切 2 OpenXPlay通话（下次通话生效）") : CWL("通话方案已切 1 经典通话（下次通话生效）"))
                              })
                 ]),
+                SettingsSection(CWL("通话下行测试"), footer: CWL("仅影响经 CarLife 发到车机的通话声音，不影响麦克风。请先挂断，切换后再拨；下次建立音频流时生效。"), [
+                    .control(CWL("通话下行通道"), icon: ("phone.fill", .systemGreen),
+                             savedChoice("duylCallDownlinkChannel", items: [CWL("ch3（媒体，默认）"), CWL("ch4（导航语音）")], values: [3, 4]) { [weak self] idx in
+                                 self?.log("[CALL-RX] 通话下行通道已选 ch\(idx == 1 ? 4 : 3)，下次建立音频流生效")
+                             })
+                ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("设置已保存，待接入：底座目前是单路混合音频，暂不能按类型分发；总出口立即生效。"), [
                     .control(CWL("音乐"), icon: ("music.note", .systemPink), audioRouteMusicControl),
                     .control(CWL("导航播报"), icon: ("location.fill", .systemBlue), audioRouteNavControl),
