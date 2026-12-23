@@ -66,6 +66,9 @@ final class NativeReceiver {
         wiredCarLife.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState)
         carLife.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState)
     }
+    func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
+        wiredCarLife.callTest(action, update: update)
+    }
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true) {
         NativeMicrophone.carMicOpen = { [weak self] open, isCall, preserve in
             self?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserve)

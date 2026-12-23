@@ -86,6 +86,18 @@ final class WiredCarLifeOutput: NSObject {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
     }
 
+    func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
+        queue.async { [weak self] in
+            guard let session = self?.session else {
+                if case .start = action {
+                    DispatchQueue.main.async { update(CallProbeStatus(prompt: "请连接 USB，等待车机显示 CarPlay 画面。")) }
+                }
+                return
+            }
+            session.callTest(action) { status in DispatchQueue.main.async { update(status) } }
+        }
+    }
+
     func start(width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
             guard let self else { return }

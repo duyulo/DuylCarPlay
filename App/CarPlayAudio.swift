@@ -155,9 +155,10 @@ final class CarPlayAudio {
         self.audioType = audioType
         let settings = UserDefaults.standard
         let plan = settings.object(forKey: "duylCallPlan") as? Int ?? 2
+        let meter = type == 100 && audioType == "telephony" && microphonePort != nil ? CallUplinkMeter() : nil
         let stream = CarLifeAudioStream(type: type, audioType: audioType, rate: format.sampleRate,
                                         channels: format.channels, plan: plan,
-                                        overrideChannel: settings.integer(forKey: "duylCallDownlinkChannel"))
+                                        overrideChannel: settings.integer(forKey: "duylCallDownlinkChannel"), uplink: meter)
         self.stream = stream
         // 建流时固定出口；本机预览没有 CarLife 接收端，仍由 AVAudioEngine 播放。
         let audioRoute = settings.integer(forKey: "duylAudioRoute")
@@ -172,6 +173,7 @@ final class CarPlayAudio {
         dataPort = data.port; controlPort = control.port
         if let microphonePort, !format.isAAC, format.channels == 1 {
             microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format, audioType: audioType)
+            microphone?.callMeter = meter
         }
         // 开始、音频包和结束均经同一串行队列，旧流的结束先于替代流开始。
         if let tap = self.onAudio { queue.async { tap(.started(stream)) } }
@@ -350,7 +352,8 @@ final class CarPlayAudio {
         if callPCM {
             callPCMPeak = max(callPCMPeak, packetPeak)
             if nowDuck >= nextStatistics {
-                onLog?("[CALL-RX] \(audioType) PCM 目标 ch\(stream.lane.rawValue)，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
+                let target = stream.uplink?.testing == true ? "自动检测（以分组记录为准）" : "ch\(stream.lane.rawValue)"
+                onLog?("[CALL-RX] \(audioType) PCM 目标 \(target)，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
                 nextStatistics = nowDuck + 5
                 callPCMPeak = 0
             }
@@ -595,6 +598,7 @@ struct MicCombo: Equatable {
 /// On-demand mono PCM/Opus capture for a negotiated voice uplink. All state is main-thread.
 /// Music streams never request microphone permission or activate recording.
 final class NativeMicrophone {
+    var callMeter: CallUplinkMeter?
     private var engine = AVAudioEngine()
     private let packetizer: MicrophonePacketizer
     private let connection: NWConnection
@@ -763,6 +767,7 @@ final class NativeMicrophone {
     private static var carMicHeldIsCall = false
     private static var carMicCallPending = false
     private static var carMicHeldOwnerID: UUID?
+    private static var carMicHeldMeter: CallUplinkMeter?
     private static var carMicLastFrameAt = 0.0
     private static var carMicPendingClose: DispatchWorkItem?
     private static var carMicLease = 0
@@ -771,7 +776,7 @@ final class NativeMicrophone {
     private static let carMicHoldLock = NSLock()
     /// Claim the car-mic lane. Returns true when an already
     /// open lane is reused (no 65572 resend needed).
-    private static func claimCarMicLane(isCall: Bool, ownerID: UUID, isValid: () -> Bool) -> Bool? {
+    private static func claimCarMicLane(isCall: Bool, ownerID: UUID, meter: CallUplinkMeter?, isValid: () -> Bool) -> Bool? {
         carMicHoldLock.lock(); defer { carMicHoldLock.unlock() }
         ownerLock.lock(); defer { ownerLock.unlock() } // held across lane update+open: owner transfer cannot interleave
         guard isValid(), currentOwnerID == ownerID else { return nil } // superseded/stopped: explicit failure
@@ -787,6 +792,8 @@ final class NativeMicrophone {
         // (65572 + call dual frames) instead of blind reuse.
         let stale = ProcessInfo.processInfo.systemUptime - carMicLastFrameAt > 0.5
         let reused = carMicHeldOpen && carMicHeldIsCall == isCall && !stale && !carMicRecovering
+            && carMicHeldMeter?.needsFreshOpen != true
+        carMicHeldMeter = meter
         carMicLease += 1
         carMicRecovering = false
         carMicHeldOpen = true; carMicHeldIsCall = isCall; carMicHeldOwnerID = ownerID
@@ -968,7 +975,7 @@ final class NativeMicrophone {
         carOpenDeferred = false
         carMicIsOpen = true
         carOpenedAt = ProcessInfo.processInfo.systemUptime
-        guard let reusedLane = Self.claimCarMicLane(isCall: isCall, ownerID: ownerID, isValid: { canMutateSession }) else {
+        guard let reusedLane = Self.claimCarMicLane(isCall: isCall, ownerID: ownerID, meter: callMeter, isValid: { canMutateSession }) else {
             onLog?("[GEN-CHK] 开麦被取代/已停止，终止车机麦启动")
             carMicIsOpen = false
             return
@@ -1041,6 +1048,7 @@ final class NativeMicrophone {
         guard let payload = silencePayload,
               let wire = try? packetizer.seal(payload, frames: UInt32(rate / 50)) else { return }
         silencePackets += 1
+        callMeter?.record(nil)
         if silencePackets == 1 {
             onLog?("\(isCall ? "[CALL-RTP]" : "[SPEECH-CH5]") 麦克风静音保活首包已发（组合「\(combo.label)」，\(rate) Hz \(format.name)，帧长 \(rate / 50)，防 iPhone 立即拆流）")
             if isCall {
@@ -1113,7 +1121,7 @@ final class NativeMicrophone {
             // is still stalled (or never framed), one recovery:
             // 65571, wait 250ms, 65572. Dual frames not resent
             // (isCall=false), no loop, no phone fallback.
-            if self.isCall, self.combo.isCar, self.carMicIsOpen {
+            if self.isCall, self.combo.isCar, self.carMicIsOpen, self.callMeter?.testing != true {
                 let nowStall = ProcessInfo.processInfo.systemUptime
                 let lastFrame = self.carFrames > 0 ? self.lastCarFrameAt : self.carOpenedAt
                 let stall = nowStall - lastFrame
@@ -1383,6 +1391,7 @@ final class NativeMicrophone {
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
                 sentPackets += 1
+                callMeter?.record(pcm)
                 lastRealPacketAt = ProcessInfo.processInfo.systemUptime
                 if sentPackets == 1 || sentPackets % 250 == 0 {
                     onLog?("麦克风已喂回 \(sentPackets) 包（组合「\(combo.label)」，\(rate) Hz \(format.name)，峰值电平 \(comboPeak)/32768）")
@@ -1997,6 +2006,9 @@ final class NativeMicrophone {
         if park { parkEngine() } else { teardownEngine() }
         connection.cancel(); pending.removeAll()
         markStep("已停止")
+        if isCall, combo.isCar {
+            onLog?("[CALL-TX] 结束统计：车机麦 \(carFrames) 帧 / \(carBytes) 字节，采集编码 \(sentPackets) 包，补静音 \(silencePackets) 包，峰值 \(comboPeak)")
+        }
         if wasCapturing, !combo.isCar {
             if activeCounted { Self.changeActiveCaptures(-1); activeCounted = false }
             if sentPackets > 0 || Self.cycleLogDue() {

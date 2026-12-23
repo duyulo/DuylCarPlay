@@ -125,6 +125,97 @@ struct CarLifeAudioSmoke {
         precondition(music.ids.suffix(2) == [196609, 196614])
         session.close(reason: "测试结束")
         precondition(music.ids.last == 196610)
+        try testProbe()
         print("PASS: CarLife handshake, role lanes, PCM, silence, teardown, mic, VR, focus, manual ch3/ch4")
+    }
+
+    /// 用虚拟时钟跑完整通话，检查真实写出的帧、屏幕提示，以及取消后遗留的定时器。
+    static func testProbe() throws {
+        let session = CarLifeSession(peer: "probe", width: 1280, height: 720, maxFPS: 30)
+        let cmd = AudioTestLink(1), music = AudioTestLink(3), prompt = AudioTestLink(4), voice = AudioTestLink(5)
+        for link in [cmd, music, prompt, voice] { session.attach(link) }
+        try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
+        try session.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data()))
+        precondition(session.authenticated)
+        var now = 0.0
+        var scheduled: [(Double, () -> Void)] = []
+        session.audioTime = { now }
+        session.scheduleAfter = { delay, body in scheduled.append((now + delay, body)) }
+        func advance(to target: Double) {
+            while let i = scheduled.indices.min(by: { scheduled[$0].0 < scheduled[$1].0 }), scheduled[i].0 <= target {
+                let (at, work) = scheduled.remove(at: i)
+                now = at
+                work()
+            }
+            now = target
+        }
+        var status = CallProbeStatus(prompt: "")
+        func test(_ action: CallProbeAction) { session.callTest(action) { status = $0 } }
+        test(.start)
+        precondition(status.step == nil && status.prompt.contains("双向通话"))
+        let meter = CallUplinkMeter()
+        let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
+                                      plan: 2, overrideChannel: 0, uplink: meter)
+        session.audio(.started(call))
+        session.setCarMicOpen(true, isCall: true)
+        test(.start)
+        let mono = Data([0x34, 0x12])
+        var lastStep: UUID?
+        for (i, link) in [voice, music, prompt, voice, music, prompt].enumerated() {
+            let base = Double(i * 9)
+            let step = status.step!
+            precondition(meter.testing && meter.needsFreshOpen == (i >= 3))
+            precondition(status.prompt.contains("第\(i + 1)组") && status.prompt.contains("听车机"))
+            if let lastStep { test(.heard(lastStep, voice: true)) }
+            lastStep = step
+            let start = link.frames.count
+            session.audio(.pcm(call, mono, peak: 4660))
+            precondition(link.frames.count == start)
+            advance(to: base + 0.5)
+            let format = try CarLifeProto(parsing: link.frames[start].payload)
+            let channels = link.channel == 5 ? 1 : 2
+            precondition(format.number(1) == 48_000 && format.number(2) == Int64(channels))
+            let cueBytes = link.frames.dropFirst(start + 1).reduce(0) { $0 + $1.payload.count }
+            precondition(cueBytes == channels * 48_000)
+            if i == 0 { test(.heard(step, voice: false)) }
+            meter.record(Data([0x01, 0x00]))
+            advance(to: base + 2)
+            precondition(status.prompt.contains("听对方"))
+            session.audio(.pcm(call, mono, peak: 4660))
+            precondition(link.frames.last?.payload == (channels == 1 ? mono : mono + mono))
+            if i == 1 { test(.heard(step, voice: true)) }
+            advance(to: base + 5.5)
+            precondition(status.prompt.contains("请说"))
+            try session.receive(CarLifeMessage(channel: 5, id: 360449, payload: mono))
+            meter.record(Data([0x80, 0x00]))
+            meter.record(nil)
+            advance(to: base + 9)
+        }
+        let lines = status.report.components(separatedBy: "\n").filter { $0.contains("下行收包=") }
+        precondition(status.step == nil && !meter.testing && !meter.needsFreshOpen && status.prompt.contains("挂断"))
+        precondition(lines.count == 6 && lines.allSatisfy { $0.contains("下行收包=1 峰值=4660") &&
+            $0.contains("车机麦帧=1 编码包=2 有电平包=2 峰值=32768 补静音=1") && $0.contains("报组时有电平=1/采集=1") })
+        precondition(lines[0].contains("提示音=听到") && lines[1].contains("人声=听到"))
+        precondition(lines.filter { $0.contains("人声=听到") }.count == 1)
+        precondition(cmd.frames.filter { $0.id == 65572 }.map(\.stamp) == [3, 0, 3])
+        precondition(cmd.frames.filter { $0.id == 65571 }.map(\.stamp) == [3, 0])
+        session.audio(.pcm(call, mono, peak: 4660))
+        precondition(voice.frames.last?.payload == mono)
+
+        test(.start)
+        test(.stop)
+        let count = voice.frames.count
+        advance(to: 56)
+        precondition(!meter.testing && status.report.contains("未完成") && voice.frames.count == count)
+        test(.start)
+        advance(to: 84)
+        precondition(meter.needsFreshOpen)
+        session.audio(.ended(call))
+        let commands = cmd.frames.count
+        advance(to: 130)
+        precondition(!meter.testing && meter.needsFreshOpen && status.report.contains("通话流结束"))
+        precondition(cmd.frames.count == commands && cmd.frames.last?.id == 65571 && cmd.frames.last?.stamp == 0)
+        session.close(reason: "检测测试结束")
+        print("PASS: guided call probe, six groups, cue/voice, meter, restore, cancellation, early teardown")
     }
 }

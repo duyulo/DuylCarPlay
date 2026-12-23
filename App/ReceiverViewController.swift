@@ -73,6 +73,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     /// Live phone-microphone state shown on the sound settings page.
     private var microphoneStatusText = CWL("未启动（Siri/通话/语音输入时自动采集）")
+    private let callTestPrompt = StatusLabel()
+    private let callTestDetail = StatusLabel()
+    private var callTestStep: UUID?
+    private var callTestReport = ""
     private var soundOutput: SoundOutput {
         // CarLife output: wired audio claims the CarPlay audio
         // resource (audioEnabled) so PCM reaches the app and is
@@ -2946,6 +2950,11 @@ extension ReceiverViewController {
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             [
+                SettingsSection([
+                    .page(CWL("一通电话自动检测"), icon: ("waveform.badge.mic", .systemBlue)) { [unowned self] in
+                        self.callTestPage()
+                    }
+                ]),
                 SettingsSection(footer: CWL("自动：CarLife 连接时优先有线发声，无需蓝牙。MyLife（有线）：声音经 USB 发给车机。车机蓝牙需先配对并选中车机蓝牙。改出口后下次连接生效。车机音量自动记忆，下次连接恢复。"), [
                     .control(CWL("声音出口"), icon: ("speaker.wave.2.fill", .systemOrange), audioRouteControl),
                     self.sliderRow(icon: "speaker.wave.3.fill", color: .systemOrange, title: CWL("车机音量"),
@@ -2977,6 +2986,82 @@ extension ReceiverViewController {
                     .control(CWL("通话"), icon: ("phone.fill", .systemGreen), audioRouteCallControl)
                 ])
             ]
+        }
+    }
+
+    private func callTestPage() -> SettingsPageController {
+        callTestPrompt.numberOfLines = 0
+        callTestPrompt.font = .preferredFont(forTextStyle: .title3)
+        callTestPrompt.adjustsFontForContentSizeCategory = true
+        if callTestStep == nil, callTestReport.isEmpty {
+            let settings = UserDefaults.standard
+            if !wiredAudioActive || outputMode != .carLifeWired {
+                callTestPrompt.text = "先选 CarLife 有线（USB），声音出口选自动或 MyLife（有线）。"
+            } else if !phoneMicrophoneEnabled || settings.integer(forKey: "duylCallPlan") != 2
+                        || settings.integer(forKey: "duylCallDownlinkChannel") != 0 {
+                callTestPrompt.text = "请返回声音设置，打开麦克风，选择方案 2 和自动 ch5，再接通微信。"
+            } else if !carLifeConnected {
+                callTestPrompt.text = "停车后，连接有线 CarLife。\n等车机显示画面，再接通微信语音。"
+            } else {
+                callTestPrompt.text = "停车后接通微信语音。\n保持通话，回到这里点开始。"
+            }
+            callTestDetail.text = "建议先播放音乐，再拨微信语音。请对方持续数数，记住听见你报的组号。每组先听两声提示音，再听人声，最后按屏幕提示说话。"
+        }
+        let controller = page(CWL("一通电话自动检测")) { [unowned self] in
+            var controls: [SettingsRow]
+            if let step = self.callTestStep {
+                controls = [
+                    .action("听到车机提示音", icon: ("speaker.wave.2.fill", .systemBlue)) { [weak self] in
+                        self?.runCallTest(.heard(step, voice: false))
+                    },
+                    .action("听到对方人声", icon: ("ear.fill", .systemGreen)) { [weak self] in
+                        self?.runCallTest(.heard(step, voice: true))
+                    },
+                    .action("停止检测", icon: ("stop.circle.fill", .systemRed), destructive: true) { [weak self] in
+                        self?.runCallTest(.stop)
+                    }
+                ]
+            } else {
+                controls = [
+                    .action("已接通，开始自动检测", icon: ("play.circle.fill", .systemGreen)) { [weak self] in
+                        self?.runCallTest(.start)
+                    }
+                ]
+                if !self.callTestReport.isEmpty {
+                    controls.insert(.action("分享检测报告", icon: ("square.and.arrow.up", .systemBlue)) { [weak self] in
+                        guard let self else { return }
+                        let file = FileManager.default.temporaryDirectory.appendingPathComponent("DuylCarPlay-通话检测.txt")
+                        do {
+                            try self.callTestReport.write(to: file, atomically: true, encoding: .utf8)
+                            self.presentShareSheet(for: file)
+                        } catch { self.alert("报告导出失败", error.localizedDescription) }
+                    }, at: 0)
+                }
+            }
+            let help = self.callTestStep == nil
+                ? "方案 2 · 自动 ch5 · 麦克风开启。6 组约 54 秒，自动对比两种开麦方式和三个下行通道。只临时切换，不改默认设置。"
+                : "听到才点，再点撤销。没听见不用操作。请留在此页，离开会停止检测。"
+            return [
+                SettingsSection("现在请做", [.view(self.callTestPrompt)]),
+                SettingsSection(footer: help, controls),
+                SettingsSection(self.callTestStep == nil ? "说明与结果" : "实时数据", [.note(self.callTestDetail)])
+            ]
+        }
+        controller.onLeave = { [weak self] in self?.runCallTest(.stop) }
+        return controller
+    }
+
+    private func runCallTest(_ action: CallProbeAction) {
+        receiver.callTest(action) { [weak self] status in
+            guard let self else { return }
+            let changed = self.callTestStep != status.step
+            self.callTestStep = status.step
+            self.callTestPrompt.text = status.prompt
+            self.callTestDetail.text = status.step == nil && status.report.isEmpty && !self.callTestReport.isEmpty
+                ? "这次尚未开始。分享按钮仍对应上一次的报告。" : status.detail
+            if !status.report.isEmpty { self.callTestReport = status.report }
+            else if status.step != nil { self.callTestReport = "" }
+            if changed { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
         }
     }
 

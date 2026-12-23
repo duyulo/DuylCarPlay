@@ -27,6 +27,11 @@
 16. 【猜测】**车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 【猜测】构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.11.0（build 127）· 2026-12-23
+
+- 【猜测】新增「设置 → 声音 → 一通电话自动检测」。有线方案 2 自动档、48k 单声道微信语音接通后手动启动一次。按屏幕倒计时先听提示音、再听对方、最后报组号。每组 9 秒，A/B 各测 ch5、ch3、ch4。A 沿用方案 2，B 退出原通话控制后单独对照公开 [CarlifeSession.kt](https://github.com/OpenXPlay/OpenXPlay-Stream/blob/fd4fc810619ea6c1bf620876b661b359c2892588/kotlin/carlife/src/main/kotlin/org/openxplay/stream/carlife/CarlifeSession.kt#L355-L380) 和 [CarlifeFraming.kt](https://github.com/OpenXPlay/OpenXPlay-Stream/blob/fd4fc810619ea6c1bf620876b661b359c2892588/kotlin/carlife/src/main/kotlin/org/openxplay/stream/carlife/CarlifeFraming.kt#L22-L32) 的 type 0 开关麦帧，不代表 iOS 版实测。
+- 【猜测】只在当前检测临时切换，不覆盖手动通道、不修改握手与后台保活。报告分列提示音、真人下行、麦克风回传、上行编码与补静音，记录手动听感标记，不保存音频。写入成功不等于车机出声；仍需双方确认。
+
 ## 1.10.43（build 126）· 2026-12-23
 
 - 【猜测】方案 2 增加自动分流，依据 OpenXPlay 公开的 [AudioPolicy.kt](https://github.com/OpenXPlay/OpenXPlay-Relay/blob/main/android/app/src/main/java/org/openxplay/direlay/bridge/AudioPolicy.kt) 和 [CarlifeAudio.kt](https://github.com/OpenXPlay/OpenXPlay-Stream/blob/fd4fc810619ea6c1bf620876b661b359c2892588/kotlin/carlife/src/main/kotlin/org/openxplay/stream/carlife/CarlifeAudio.kt)，并非 iOS 版逐帧实证。音乐 ch3；提示、default 等 ch4；通话、语音识别 ch5，非音乐保留原采样率和声道。旧的手动 ch3/ch4 选择保留，实测新路径请选「自动」。
