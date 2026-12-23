@@ -151,6 +151,7 @@ final class CarPlayAudio {
     let audioType: String
     private var pcmAccumulator = Data()
     private var wiredLogged = false
+    private var callPCMPeak = 0
     /// Wired route (MyLife 有线 / 自动+CarLife 输出): forward PCM to
     /// the head unit and do not play locally (no Bluetooth needed,
     /// no speaker echo). Bluetooth/speaker routes keep local playback.
@@ -323,21 +324,16 @@ final class CarPlayAudio {
         let inFrames = Int(buffer.frameLength)
         let inRate = format.sampleRate
         let outFrames = max(1, inFrames * 48000 / max(1, inRate))
-        // OpenXPlay sends Siri, navigation and call audio on the voice lane.
-        // CarPlay reports the call downlink as `default` on some iOS builds,
-        // while the uplink is reported as `telephony`; both must reach the
-        // CarLife navigation voice channel instead of the music channel.
-        let promptStream = ["alert", "navigation", "prompt", "telephony", "default"].contains(audioType)
+        // 恢复实车用过的 ch3 通话下行；ch4 留给短提示，避免把通话送入 TTS。
+        let promptStream = ["alert", "navigation", "prompt"].contains(audioType)
+        let callPCM = audioType == "telephony" || audioType == "default"
         let nowDuck = ProcessInfo.processInfo.systemUptime
         if promptStream {
             Self.promptDuckUntil = nowDuck + 0.3
         }
-        // 1.10.35 方案2 PCMMusicDuck: telephony ducks music;
-        // 方案1 unchanged (ringback not ducked).
-        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
-        // GPT对标: telephony duck只压音乐(media/空), 不压navigation/speech等
+        // 通话期间只对音乐应用通话压低，不压通话下行或回铃。
         let musicStream = audioType == "media" || audioType.isEmpty
-        let ducking = !promptStream && audioType != "telephony"
+        let ducking = !promptStream && !callPCM
             && (nowDuck < Self.promptDuckUntil || (musicStream && Self.telephonyDuckCount > 0))
         if ducking, !Self.duckLogged {
             Self.duckLogged = true
@@ -345,10 +341,9 @@ final class CarPlayAudio {
         } else if !ducking, nowDuck >= Self.promptDuckUntil {
             Self.duckLogged = false
         }
-        // 对标OpenXPlay: 方案2 telephony跟随车机音量
-        // wiredVolume, 撤1.10.37独立增益1.2与软膝限幅。
-        // 方案1 telephony gain 1.0原样。音乐跟随wiredVolume。
-        let gain: Float = (audioType == "telephony" ? (callPlan2 ? Self.wiredVolume : 1.0) : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
+        // 通话下行不受音乐滑杆影响；增益 1.0，不额外放大。
+        let gain: Float = (audioType == "telephony" ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
+        var packetPeak = 0
         var chunk = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let src = min(inFrames - 1, frame * inRate / 48000)
@@ -356,17 +351,26 @@ final class CarPlayAudio {
                 let plane = planes[min(channel, format.channels - 1)]
                 var value = plane[src].isFinite ? plane[src] : 0
                 value = max(-1, min(1, value)) * gain
-                let sample = UInt16(bitPattern: Int16((value.isFinite ? max(-1, min(1, value)) : 0) * 32767))
+                let signed = Int16((value.isFinite ? max(-1, min(1, value)) : 0) * 32767)
+                if callPCM { packetPeak = max(packetPeak, abs(Int(signed))) }
+                let sample = UInt16(bitPattern: signed)
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }
         }
         pcmAccumulator.append(chunk)
-        let prompt = ["alert", "navigation", "prompt", "telephony", "default"].contains(audioType)
         while pcmAccumulator.count >= 3840 {
             let piece = Data(pcmAccumulator.prefix(3840))
             pcmAccumulator.removeFirst(3840)
-            onPCM?(piece, prompt)
+            onPCM?(piece, promptStream)
+        }
+        if callPCM {
+            callPCMPeak = max(callPCMPeak, packetPeak)
+            if nowDuck >= nextStatistics {
+                onLog?("[CALL-RX] \(audioType) PCM → ch3，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
+                nextStatistics = nowDuck + 5
+                callPCMPeak = 0
+            }
         }
     }
 

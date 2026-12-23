@@ -121,15 +121,11 @@ final class BackgroundKeepAlive {
         guard isRunning else { return }
         if carPlayActive {
             reviveSkips += 1
-            // OpenXPlay BackgroundRunner rebuilds its silent graph after a
-            // route/interruption stop. Restart only the silent player here;
-            // changing category or activating the shared session during a
-            // live CarPlay stream can interrupt the media/event channels.
-            let ok = restartPlayerOnly()
-            if reviveSkips <= 3 || reviveSkips % 10 == 0 || !ok {
-                onLog?(ok
-                    ? "[KEEPALIVE] CarPlay活跃期已恢复静音播放（\(reason)，第\(reviveSkips)次）"
-                    : "[KEEPALIVE] CarPlay活跃期恢复静音播放失败（\(reason)，第\(reviveSkips)次）")
+            // CarPlay 活跃期不触碰共享 AVAudioSession，也不重建静音播放器。
+            // 历史上 play-only 恢复后约 1–2 秒会关闭事件通道；活跃流由
+            // CarPlayAudio 自己持有音频会话，保活只记录跳过原因。
+            if reviveSkips <= 3 || reviveSkips % 10 == 0 {
+                onLog?("[KEEPALIVE] CarPlay活跃期跳过静音播放器恢复，保护事件通道（\(reason)，第\(reviveSkips)次）")
             }
             return
         }
@@ -171,25 +167,6 @@ final class BackgroundKeepAlive {
             return true
         } catch {
             if reason == nil { onLog?(CWL("后台保持开启失败：{1}", [String(describing: error.localizedDescription)])) }
-            return false
-        }
-    }
-
-    /// Rebuild only the silent player while a CarPlay stream owns the shared
-    /// AVAudioSession. This is the recovery path used after the route changes
-    /// or iOS stops an AVAudioPlayer in the background.
-    private func restartPlayerOnly() -> Bool {
-        if player?.isPlaying == true { return true }
-        player?.stop()
-        do {
-            let next = try AVAudioPlayer(data: Self.silentWAV)
-            next.numberOfLoops = -1
-            next.volume = 0
-            next.prepareToPlay()
-            guard next.play() else { return false }
-            player = next
-            return next.isPlaying
-        } catch {
             return false
         }
     }

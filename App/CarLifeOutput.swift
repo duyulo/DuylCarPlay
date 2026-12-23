@@ -1082,20 +1082,10 @@ final class CarLifeSession {
                 plan2ProbeCleaned = true
                 log?("[CALL-PLAN2] 通话接管清 speech 探针 VR，再独立开麦")
             }
-            // 1.10.38/39 方案2 (GPT 按 OpenXPlay build457
-            // 规格): VR 常驻, 通话态分离 (见下)。
-            // GPT质检: plan2 VR常驻表不依赖carMicScheme
-            // (scheme0旧设置下原漏发, 与规格不等价)。
+            // 保留方案2通话开麦时的模块表，不改上行开麦帧序。
             if callPlan2, isCall {
-                // 1.10.38 redo (GPT gpt-6.3-astra, OpenXPlay
-                // build457 spec): VR module resident running
-                // (initialModules/activeModulesResend), call
-                // state separate; VR=0 starved ch5 (1 silent
-                // frame, log F5FCBE22). Sequence: VR=1 table
-                // (MIC=car) -> 65560+(1,1) -> 65572, no VR
-                // toggle at call open/close.
                 sendModuleStatus(force: true, vrRunning: true)
-                log?("[CALL-PLAN2] 通话开麦 VR常驻全表（模块4=1 MIC=车机）")
+                log?("[CALL-PLAN2] 通话开麦模块表（模块4=1 MIC=车机）")
             }
             // 1.10.25: revert 1.10.24 VR=0 separation (real-car
             // 2026-12-21: telephony VR=false ch5 1-18 frames then
@@ -1112,9 +1102,9 @@ final class CarLifeSession {
             // QC: carMicOpen=true does not prove HU still
             // VR=1 (0x26/handshake tables may overwrite VR=0);
             // call open always re-sends VR=1 window.
-            // 方案2通话 VR 表已在上方常驻发送, 此处不重复;
+            // 方案2通话 VR 表已在上方发送，此处不重复；
             // 方案1/非通话 speech 原样。
-            if carMicScheme == 1, !(callPlan2 && isCall),
+            if (carMicScheme == 1 || callPlan2), !(callPlan2 && isCall),
                callPlan2 ? !carMicOpen : (isCall || !carMicOpen) {
                 sendModuleStatus(force: true, vrRunning: true)
             }
@@ -1133,8 +1123,8 @@ final class CarLifeSession {
         let wasOpen = carMicOpen
         carMicOpen = false
         if wasOpen { _ = send(1, 65571, wireType: carMicScheme == 0 ? 0 : nil) }
-        let hadCallState = callStateActive
-        if isCall, !preserveCallState { plan2CallActive = false }
+        let hadCallState = callStateActive || plan2CallActive
+        if !preserveCallState { plan2CallActive = false }
         if callStateActive, !preserveCallState {
             if callSchemeA || callPlan2 { sendCallState(0) }
             callStateActive = false
@@ -1142,13 +1132,10 @@ final class CarLifeSession {
         // QC: no spurious VR=0 table during handshake when
         // nothing was open and no call state was pending;
         // recovery close (preserve) sends no table either.
-        var tableSent = false
         if carMicScheme == 1 || callPlan2, !preserveCallState, wasOpen || hadCallState {
-            // plan2: VR stays resident after hangup (OpenXPlay)
-            sendModuleStatus(force: true, vrRunning: callPlan2 && hadCallState)
-            tableSent = true
+            sendModuleStatus(force: true)
+            log?("[CALL-STATE] 车机麦最终收尾：更新模块表 VR=0")
         }
-        log?("[CALL-STATE] 车机麦关麦收敛：wasOpen=\(wasOpen) callState已清 \(tableSent ? (callPlan2 ? "VR常驻全表已发" : "VR=0 全表已发") : "未发模块表")")
     }
     /// First ch5 frames logged with header facts (lane detector
     /// evidence: id/len/stamp), then counted silently.
@@ -1161,19 +1148,13 @@ final class CarLifeSession {
     }
     /// MODULE_STATUS 0x10026: module table 1..6; navigation
     /// (2) and music (3) RUNNING so the head unit forwards
-    /// hard keys (1.8.7). Plan2: VR (4) resident RUNNING,
-    /// MIC (6)=0 car mic. No periodic resend (period
-    /// unconfirmed in build457 spec), no variant rotation.
+    /// hard keys (1.8.7). VR (4) 只在使用语音时运行；MIC (6)=0 车机麦。
     private func sendModuleStatus(force: Bool = false, oxPayload: Bool = false, vrRunning: Bool = false, baiduPayload: Bool = false) {
         guard active, force || profile != nil else { return }
         _ = oxPayload
-        // 1.10.39 (GPT gpt-6.3-astra, OpenXPlay build457
-        // initialModules/activeModulesResend): plan2 VR
-        // resident on every table (initial handshake,
-        // 0x26 resend, call open/close), MIC=car (module6=0);
-        // call state separate, no VR toggle. Plan1 untouched.
         let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
-        let vrRunning = vrRunning || plan2CallActive || (plan2 && !baiduPayload)
+        // 保留通话重开麦克风的短窗口；真正结束后的查询重发也必须是 VR=0。
+        let vrRunning = vrRunning || plan2CallActive || (plan2 && carMicOpen)
         // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
         // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)
         // stalled Baidu handshake (98371 then no 98313).
