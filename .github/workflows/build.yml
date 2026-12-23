@@ -19,6 +19,13 @@ jobs:
           persist-credentials: false
       - name: Show Xcode
         run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+      - name: Test CarLife audio with simulated head unit
+        run: |
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
+            Sources/TDSCarKitCore/{Binary,VideoCodec,AnnexB,Localization,CarLifeAudio}.swift \
+            App/CarPlayControls.swift App/CarLifeOutput.swift Tools/CarLifeAudioSmoke.swift \
+            -o "$RUNNER_TEMP/carlife-audio"
+          "$RUNNER_TEMP/carlife-audio"
       - name: Placeholder AppIcon if missing
         run: |
           ICON="App/Assets.xcassets/AppIcon.appiconset/AppIcon.png"

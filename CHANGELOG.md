@@ -27,6 +27,11 @@
 16. 【猜测】**车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 【猜测】构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.43（build 126）· 2026-12-23
+
+- 【猜测】方案 2 增加自动分流，依据 OpenXPlay 公开的 [AudioPolicy.kt](https://github.com/OpenXPlay/OpenXPlay-Relay/blob/main/android/app/src/main/java/org/openxplay/direlay/bridge/AudioPolicy.kt) 和 [CarlifeAudio.kt](https://github.com/OpenXPlay/OpenXPlay-Stream/blob/fd4fc810619ea6c1bf620876b661b359c2892588/kotlin/carlife/src/main/kotlin/org/openxplay/stream/carlife/CarlifeAudio.kt)，并非 iOS 版逐帧实证。音乐 ch3；提示、default 等 ch4；通话、语音识别 ch5，非音乐保留原采样率和声道。旧的手动 ch3/ch4 选择保留，实测新路径请选「自动」。
+- 【猜测】每条流独立开关。ch4/ch5 从最后有声起静默 0.8/2 秒或拆流发送 END，短语音补足 16 KiB。车机麦只接收 ch5 的 360449。按车机模块 3 处理音乐焦点，恢复焦点、播放键或新媒体流解除暂停限制，不在挂断时强制播放。通话双向、仪表退出和音乐恢复待实车验证；保活未改。
+
 ## 1.10.42（build 125）· 2026-12-23
 
 - 「设置 → 声音 → 通话下行测试」新增 ch3（媒体，默认）/ ch4（导航语音）手动选择。仅切换 CarLife 的 telephony/default PCM 目标，下次建立音频流生效；麦克风、通话控制和保活不变。诊断日志记录目标通道与 PCM 峰值，供实车对照。

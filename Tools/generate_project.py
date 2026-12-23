@@ -63,6 +63,7 @@ SOURCE_PATHS = [
     'Sources/TDSCarKitCore/AudioStream.swift',
     'Sources/TDSCarKitCore/BLEFrame.swift',
     'Sources/TDSCarKitCore/Binary.swift',
+    'Sources/TDSCarKitCore/CarLifeAudio.swift',
     'Sources/TDSCarKitCore/DiagnosticLogStore.swift',
     'Sources/TDSCarKitCore/IAP2.swift',
     'Sources/TDSCarKitCore/Localization.swift',

@@ -25,9 +25,10 @@ AudioStream.swift and CarPlayAudio.swift adapt PlayPort AudioStream/PCM wire
 formats under GPL-3.0-or-later; playback uses native AVFoundation.
 
 App/CarLifeOutput.swift is a Swift port of OpenXPlay-Stream kotlin/carlife
-(CarlifeFraming, Proto, CarlifeCrypto, CarlifeInput, CarlifeSession, CarlifeOutput, ReceiverProfile),
+(CarlifeFraming, Proto, CarlifeCrypto, CarlifeInput, CarlifeSession, CarlifeAudio, CarlifeOutput, ReceiverProfile),
 Copyright 2026 OpenXPlay.org, licensed AGPL-3.0-only:
 https://github.com/OpenXPlay/OpenXPlay-Stream
+Audio lanes and focus handling: kotlin/carlife at fd4fc810619ea6c1bf620876b661b359c2892588.
 That file stays under AGPL-3.0-only. GPLv3 section 13 permits combining it with this
 GPL-3.0-or-later code, but an app that includes it must meet AGPL-3.0 as a whole, including
 offering the Corresponding Source to users who interact with it over a network.

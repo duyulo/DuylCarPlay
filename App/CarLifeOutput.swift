@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 OpenXPlay.org
 // SPDX-License-Identifier: AGPL-3.0-only
 // Swift port of OpenXPlay-Stream kotlin/carlife (CarlifeFraming, Proto, CarlifeCrypto, CarlifeInput,
-// CarlifeSession, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
+// CarlifeSession, CarlifeAudio, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
 import Foundation
 import Network
 import CryptoKit
@@ -13,12 +13,8 @@ import Darwin
 ///
 /// Wire roles follow the OpenXPlay relay: CarWithin listens on seven TCP ports (one per CarLife
 /// channel), announces itself with a one-byte UDP datagram to port 7999, and the head unit
-/// connects in. Video is H.264 Annex-B on channel 2. Audio (1.8.9, Baidu spec):
-/// music PCM s16le 48 kHz stereo on channel 3 (MEDIA_INIT 0x30001 /
-/// MEDIA_DATA 0x30006), prompt/alert PCM on channel 4 (NAV_TTS_INIT
-/// 0x40001 / NAV_TTS_DATA 0x40003 / NAV_TTS_END 0x40002). AAC_SUPPORT=0
-/// declares PCM (no AAC). Microphone uplink: ch5 VR PCM from the
-/// head unit, triggered by MODULE_STATUS VR=running (1.10.2).
+/// connects in. Video is H.264 Annex-B on channel 2.
+/// ch3 音乐、ch4 提示、ch5 语音/通话下行。ch5 上行仅接收车机麦 0x58001。
 final class CarLifeOutput {
     static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
     static let discoveryPort: UInt16 = 7999
@@ -49,7 +45,7 @@ final class CarLifeOutput {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
-    /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
+    /// 车机麦克风上行（ch5 0x58001）。
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
@@ -90,10 +86,8 @@ final class CarLifeOutput {
         queue.async { [weak self] in self?.appendOnQueue(accessUnit, codec: codec) }
     }
 
-    /// 1.8.9 wired audio: PCM s16le 48 kHz stereo from the CarPlay
-    /// session, forwarded to the head unit (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool) {
-        queue.async { [weak self] in self?.session?.audio(pcm, prompt: prompt) }
+    func appendAudio(_ event: CarLifeAudioEvent) {
+        queue.async { [weak self] in self?.session?.audio(event) }
     }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
@@ -616,6 +610,16 @@ private final class CarLifeCrypto {
 
 // MARK: - Session
 
+private extension CarLifeAudioStream.Lane {
+    var messages: (start: Int, data: Int, end: Int) {
+        switch self {
+        case .music: (196609, 196614, 196610)
+        case .prompt: (262145, 262147, 262146)
+        case .voice: (327682, 327683, 327684)
+        }
+    }
+}
+
 /// One head unit and one authenticated lifetime; a reconnect always gets a new instance.
 /// Confined to the CarLifeOutput queue.
 final class CarLifeSession {
@@ -673,7 +677,7 @@ final class CarLifeSession {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
-    /// 1.9.9: head-unit microphone PCM frames (ch5 VR / small-id 0x24).
+    /// 车机麦克风上行（ch5 0x58001）。
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// Owner-queue delayed execution (session is queue-confined); set by both owners.
     var scheduleAfter: ((TimeInterval, @escaping () -> Void) -> Void)?
@@ -698,11 +702,22 @@ final class CarLifeSession {
     private var statisticChainSent = false
     private var dataSubscribeAnswered = false
     private var heartbeatLogged = false
-    // 1.8.9 wired audio state: init sent per channel, prompt silence
-    // close (0.8 s), drop counter for backpressure logging.
-    private var musicInitSent = false, promptInitSent = false
-    private var lastPromptAt: DispatchTime?
-    private var audioFramesSent = 0, audioDropped = 0
+    // 对照 OpenXPlay-Stream CarlifeAudio.kt：每条通道只允许一条流持有。
+    private typealias AudioLane = CarLifeAudioStream.Lane
+    private final class OpenAudio {
+        let stream: CarLifeAudioStream
+        var lastSound: TimeInterval
+        var silenceDeadline: TimeInterval { lastSound + (stream.lane == .prompt ? 0.8 : 2) }
+        var bytes = 0
+        init(_ stream: CarLifeAudioStream, now: TimeInterval) {
+            self.stream = stream
+            lastSound = now
+        }
+    }
+    private var openAudio: [AudioLane: OpenAudio] = [:]
+    var audioTime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var musicHeld = false
+    private var audioDropped = 0
     private var lastHeartbeatAt: DispatchTime?
     // 1.10.8 (三方分析定版): MODULE_STATUS is only the navi
     // module table 1..6 with 4/5 = 0. The car mic lane opens
@@ -727,6 +742,8 @@ final class CarLifeSession {
     }
 
     func attach(_ link: CarLifeLink) {
+        // 新链路没有接收过旧 INIT，既不续发数据，也不向它补发旧 END。
+        if let lane = AudioLane(rawValue: link.channel) { openAudio[lane] = nil }
         channels.updateValue(link, forKey: link.channel)?.close()
         if link.channel == 1 { log?(CWL("车机 {1} 已连接", [String(describing: peer)])) }
     }
@@ -741,6 +758,14 @@ final class CarLifeSession {
             // log (never silently drop) so a car log shows pre-version ids.
             log?(CWL("版本帧前收到命令 ch{1} id={2} len={3}（未应答，待确证）",
                      [String(message.channel), String(message.id), String(message.payload.count)]))
+            return
+        }
+        // ch5 双向复用：下行 INIT / PCM / END 及未知命令均不是麦克风数据。
+        if message.channel == 5 {
+            guard authenticated, message.id == 0x58001, !message.payload.isEmpty,
+                  message.payload.count.isMultiple(of: 2) else { return }
+            noteCarMicFrame(message)
+            onCarMicPCM?(message.payload, message.channel, message.id)
             return
         }
         // 1.8.3: notify auto session-layer judge (98305 arrival/repeat,
@@ -772,7 +797,7 @@ final class CarLifeSession {
                 statisticChainSent = false; dataSubscribeAnswered = false
                 streaming = false; waitingForKeyframe = true
                 lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
-                musicInitSent = false; promptInitSent = false; lastPromptAt = nil
+                openAudio.removeAll(); musicHeld = false
                 lastHeartbeatAt = nil
                 log?(CWL("车机重复发送协议版本 {1}，幂等重答全批 MATCH+MD_INFO+FOREGROUND", [String(describing: major)]))
                 sendBatch(match: CarLifeProtoWriter().number(1, 1).data)
@@ -820,6 +845,20 @@ final class CarLifeSession {
                 log?(CWL("98307 兜底重发 FOREGROUND+MODULE 一次"))
             }
         case 98343, 98344, 98316, 98345:
+            // 仅模块 3 是音乐焦点；模块 4 的语音状态不得暂停或恢复音乐。
+            if message.id == 98344, authenticated, let status = try? proto(),
+               status.number(1) == 3, let value = status.number(2) {
+                if value == 0 {
+                    if openAudio[.music]?.stream.role == .media {
+                        musicHeld = true
+                        endAudio(.music, reason: "车机失去音乐焦点")
+                        onControl?(.pause)
+                    }
+                } else if musicHeld {
+                    musicHeld = false
+                    log?("[音频] 车机恢复音乐焦点，允许音乐重新开流")
+                }
+            }
             // 1.7.2 statistic chain default (v171-log.md): Baidu
             // onHandleStatisticMessage packs MD_AUTHEN_RESULT
             // 65611 (type2, result=1) then HU_CONFIG_REQUEST
@@ -947,13 +986,17 @@ final class CarLifeSession {
                      [String(describing: code), Self.keyName(forKey: code),
                       control?.title ?? CWL("未映射（仅记录）"),
                       String(describing: authenticated)]))
-            if authenticated, let control { onControl?(control) }
+            if authenticated, let control {
+                let playingMusic = openAudio[.music]?.stream.role == .media
+                if code == 31 {
+                    musicHeld = false
+                    if playingMusic { break }
+                }
+                if code == 32, !playingMusic { break }
+                onControl?(control)
+            }
         case 0x24, 0x50002, 0x50003, 0x50004, 0x50006, 0x58001:
-            // 1.9.9: head-unit microphone (Baidu VR ch5 / small-id
-            // 0x24, OpenXPlay route): forward payload to the mic
-            // uplink; no proven reply spec, so answer nothing.
-            noteCarMicFrame(message)
-            onCarMicPCM?(message.payload, message.channel, message.id)
+            break // 非 ch5 不作为车机麦克风上行。
         case 0x26:
             // Small-id module-status space: reply supported only
             // (OpenXPlay replyWithSupportedModule).
@@ -962,14 +1005,6 @@ final class CarLifeSession {
                  "，应答 MODULE_STATUS（supported，模块表 1..6，4/5=0）")
             sendModuleStatus(force: true)
         default:
-            if message.channel == 5 {
-                // 1.10.6: ch5 is the VR mic lane (Crelay framing:
-                // ch5 inbound-only, 12B header). Accept any id on
-                // it as PCM instead of dropping unknown ids.
-                noteCarMicFrame(message)
-                onCarMicPCM?(message.payload, message.channel, message.id)
-                break
-            }
             // Wired EA head units also speak small-id commands (capability/module/
             // audio/heartbeat space) we do not implement yet; log payload hex so a
             // car session shows exactly what to answer next.
@@ -1142,8 +1177,7 @@ final class CarLifeSession {
     private func noteCarMicFrame(_ message: CarLifeMessage) {
         carMicFramesSeen += 1
         if carMicFramesSeen <= 3 {
-            log?("车机麦 ch5 帧 #\(carMicFramesSeen)：id=\(message.id) (0x\(String(message.id, radix: 16))) len=\(message.payload.count) stamp=\(message.stamp) 前16字节=" +
-                 message.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
+            log?("车机麦 ch5 帧 #\(carMicFramesSeen)：id=\(message.id) (0x\(String(message.id, radix: 16))) len=\(message.payload.count) stamp=\(message.stamp)")
         }
     }
     /// MODULE_STATUS 0x10026: module table 1..6; navigation
@@ -1236,48 +1270,93 @@ final class CarLifeSession {
         }
     }
 
-    /// 1.8.9: forward CarPlay PCM to the head unit, Baidu spec.
-    /// Music: ch3 MEDIA_INIT 0x30001 {1:sampleRate 48000, 2:channels 2,
-    /// 3:bits 16} once, then MEDIA_DATA 0x30006 raw s16le frames.
-    /// Prompt/alert: ch4 NAV_TTS_INIT 0x40001 same payload, NAV_TTS_DATA
-    /// 0x40003, NAV_TTS_END 0x40002 after 0.8 s silence (tick).
-    /// Even if the head unit declined audio we still send PCM 48k/16/2
-    /// (Baidu behaviour); backpressure drops instead of queueing stale
-    /// audio. Media channels keep stamp 0 like video.
-    func audio(_ pcm: Data, prompt: Bool) {
-        guard active, authenticated, !pcm.isEmpty else { return }
-        let channel = prompt ? 4 : 3
-        guard let link = channels[channel] else { return }
+    /// 只在首个有效包开通道；回调和链路都在会话队列上串行处理。
+    func audio(_ event: CarLifeAudioEvent) {
+        guard active else { return }
+        switch event {
+        case .started(let stream):
+            if stream.role == .media { musicHeld = false }
+        case .ended(let stream):
+            if openAudio[stream.lane]?.stream.id == stream.id { endAudio(stream.lane, reason: "拆流") }
+        case let .pcm(stream, pcm, peak):
+            audioPacket(stream, pcm, peak: peak)
+        }
+    }
+
+    private func audioPacket(_ stream: CarLifeAudioStream, _ pcm: Data, peak: Int) {
+        guard authenticated,
+              (8_000...48_000).contains(stream.rate), (1...2).contains(stream.channels),
+              !pcm.isEmpty, pcm.count.isMultiple(of: stream.channels * 2),
+              !(stream.role == .media && musicHeld) else { return }
+        let lane = stream.lane
+        guard let link = channels[lane.rawValue] else { return }
         if link.pendingBytes > 256 * 1024 {
             audioDropped += 1
             if audioDropped == 1 || audioDropped % 100 == 0 {
                 log?(CWL("有线音频积压丢帧 ch{1} 累计 {2}（车机读速跟不上）",
-                         [String(channel), String(audioDropped)]))
+                         [String(lane.rawValue), String(audioDropped)]))
             }
             return
         }
-        let initPayload = CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data
-        if prompt {
-            if !promptInitSent {
-                guard send(4, 262145, initPayload) else { return }
-                promptInitSent = true
-                log?(CWL("有线音频：提示音通道初始化 NAV_TTS_INIT 48k/16bit/立体声"))
-            }
-            lastPromptAt = .now()
-            if send(4, 262147, pcm) { audioFramesSent += 1 }
+        let now = audioTime()
+        let audible = stream.role == .media || peak > 32
+        if let current = openAudio[lane], current.stream.id != stream.id {
+            // 自动模式不抢同一通道。手动/经典通话与音乐或提示共用 ch3/ch4 时让通话优先。
+            guard lane != .voice, audible, current.stream.role != .telephony,
+                  stream.role == .telephony || (lane == .music && current.stream.role == .media) else { return }
+            endAudio(lane, reason: "通话接管")
+        }
+        if openAudio[lane] == nil {
+            guard audible else { return }
+            let format = CarLifeProtoWriter().number(1, Int64(stream.rate))
+                .number(2, Int64(stream.channels)).number(3, 16).data
+            guard send(lane.rawValue, lane.messages.start, format) else { return }
+            let opened = OpenAudio(stream, now: now)
+            openAudio[lane] = opened
+            log?("[音频] INIT ch\(lane.rawValue) \(stream.role.rawValue) \(stream.rate)Hz/\(stream.channels)声道")
+            if stream.role != .media { checkSilence(opened) }
+        }
+        guard let current = openAudio[lane] else { return }
+        if audible { current.lastSound = now }
+        writeAudio(pcm, to: current)
+        if !audible, now >= current.silenceDeadline {
+            endAudio(lane, reason: "静音")
+        }
+    }
+
+    /// 停包时也要及时收尾。每个打开的通道只有一个待检查任务，不改变心跳周期。
+    private func checkSilence(_ current: OpenAudio) {
+        let lane = current.stream.lane
+        guard openAudio[lane] === current else { return }
+        let remaining = current.silenceDeadline - audioTime()
+        if remaining <= 0 {
+            endAudio(lane, reason: "停包")
         } else {
-            if !musicInitSent {
-                guard send(3, 196609, initPayload) else { return }
-                musicInitSent = true
-                log?(CWL("有线音频：音乐通道初始化 MEDIA_INIT 48k/16bit/立体声（AAC_SUPPORT=0 走 PCM）"))
-            }
-            if send(3, 196614, pcm) {
-                audioFramesSent += 1
-                if audioFramesSent == 1 {
-                    log?(CWL("有线音频：首帧 PCM 已发往车机 ch3"))
-                }
+            scheduleAfter?(remaining) { [weak self, weak current] in
+                if let current { self?.checkSilence(current) }
             }
         }
+    }
+
+    private func writeAudio(_ pcm: Data, to current: OpenAudio) {
+        let stream = current.stream
+        let chunkBytes = (stream.rate / 25) * stream.channels * 2 // 每包最多 40 ms，按样本帧对齐
+        for offset in stride(from: pcm.startIndex, to: pcm.endIndex, by: chunkBytes) {
+            let chunk = pcm.count <= chunkBytes ? pcm : pcm.subdata(in: offset..<min(offset + chunkBytes, pcm.endIndex))
+            guard send(stream.lane.rawValue, stream.lane.messages.data, chunk) else { break }
+            current.bytes += chunk.count
+        }
+    }
+
+    private func endAudio(_ lane: AudioLane, reason: String) {
+        guard let current = openAudio.removeValue(forKey: lane) else { return }
+        let bytes = current.bytes
+        // 短提示和短语音不足车机预缓冲时补零，再发 END；音乐不补。
+        if lane != .music, bytes < 16_384 {
+            writeAudio(Data(count: 16_384 - bytes), to: current)
+        }
+        let sent = send(lane.rawValue, lane.messages.end)
+        log?("[音频] END ch\(lane.rawValue) \(current.stream.role.rawValue) \(reason) PCM=\(bytes) 补零=\(current.bytes - bytes) 发送=\(sent)")
     }
 
     private func sendHeartbeat() {
@@ -1319,14 +1398,6 @@ final class CarLifeSession {
             // waiting for video negotiation/authenticated; gating it
             // deadlocked (HU never sent 98311, we never heartbeated).
             sendHeartbeat()
-        }
-        // 1.8.9: prompt channel silence close (0.8 s) -> NAV_TTS_END,
-        // next prompt re-inits. Music channel stays initialized.
-        if promptInitSent, let last = lastPromptAt,
-           Double(now - last.uptimeNanoseconds) / 1e9 >= 0.8 {
-            promptInitSent = false; lastPromptAt = nil
-            send(4, 262146)
-            log?(CWL("有线音频：提示音静默 0.8 秒，NAV_TTS_END 关闭提示通道"))
         }
         // 1.10.29: 低频 IDR 恢复（GPT 定版）。停滞（无帧≥3 秒）或
         // 首个实时 IDR 缺失≥3 秒走停滞分支（10 秒冷却）；启动补帧
@@ -1393,7 +1464,7 @@ final class CarLifeSession {
         }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, stamp: wireStamp), encrypt: true)
-            if id != 131073, id != 131074, id != 196614, id != 262147 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
+            if id != 131073, id != 131074, id != 196614, id != 262147, id != 327683 { log?(CWL("发 ch{1} id={2} len={3}", [String(channel), String(id), String(payload.count)])) }
             link.write(try CarLifeFraming.encode(message))
             lastSent = .now()
             return true
@@ -1523,8 +1594,13 @@ final class CarLifeSession {
         }
     }
 
-    func close(reason: String) {
+    func close(reason: String, linkClosed: Bool = false) {
         guard active else { return }
+        if linkClosed {
+            openAudio.removeAll()
+        } else {
+            for lane in AudioLane.allCases { endAudio(lane, reason: "会话结束") }
+        }
         active = false
         log?(CWL("会话结束：{1}（已发送 {2} 帧）", [String(describing: reason), String(describing: framesSent)]))
         channels.values.forEach { $0.close() }

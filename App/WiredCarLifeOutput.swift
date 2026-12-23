@@ -79,7 +79,7 @@ final class WiredCarLifeOutput: NSObject {
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
-    /// 1.9.9: head-unit microphone PCM (ch5 VR / 0x24).
+    /// 车机麦克风上行（ch5 0x58001）。
     var onCarMicPCM: ((Data, Int, Int) -> Void)?
     /// 1.10.8: forward car mic open/close (65572/65571).
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
@@ -132,11 +132,10 @@ final class WiredCarLifeOutput: NSObject {
         }
     }
 
-    /// 1.8.9 wired audio PCM forward (music ch3 / prompt ch4).
-    func appendAudio(_ pcm: Data, prompt: Bool) {
+    func appendAudio(_ event: CarLifeAudioEvent) {
         queue.async { [weak self] in
             guard let self, self.running else { return }
-            self.session?.audio(pcm, prompt: prompt)
+            self.session?.audio(event)
         }
     }
 
@@ -388,7 +387,7 @@ final class WiredCarLifeOutput: NSObject {
         // Bump generation so the old stream thread exits even if a reopen
         // sets eaSession again before it next checks its loop condition.
         generation = UUID()
-        session?.close(reason: reason); session = nil
+        session?.close(reason: reason, linkClosed: true); session = nil
         eaSession = nil; accessory = nil; streamThread = nil
         inbound = Data(); outbound = []; outboundBytes = 0
     }
@@ -407,12 +406,12 @@ final class WiredCarLifeOutput: NSObject {
     // MARK: Stream I/O (delegate callbacks hop to queue)
 
     fileprivate var queuedBytes: Int { outboundBytes }
-    fileprivate func enqueue(_ data: Data) {
+    fileprivate func enqueue(_ data: Data, audio: Bool = false) {
         // Called on queue via EALink.write. Cap the queue: if the head unit
         // stops draining, drop oldest whole frames instead of growing memory.
         // E1 (1.5.3): full outbound frame hex (EA outer header + inner frame)
         // for handshake-size frames, to compare byte-for-byte with inbound.
-        if data.count <= 512 {
+        if !audio, data.count <= 512 {
             log("CarLife 有线：E1 出站帧 \(data.count) 字节 hex=" + data.map { String(format: "%02x", $0) }.joined())
         } else {
             bigFrameCount += 1; bigFrameBytes += data.count
@@ -559,7 +558,7 @@ final class WiredCarLifeOutput: NSObject {
                     continue
                 }
                 if !inner.isEmpty { log("CarLife 有线：ch\(channel) id=\(message.id) 内层余 \(inner.count) 字节") }
-                log("CarLife 有线：收 ch\(message.channel) id=\(message.id) len=\(message.payload.count)")
+                if channel != 5 { log("CarLife 有线：收 ch\(message.channel) id=\(message.id) len=\(message.payload.count)") }
                 // E1 (1.5.3): inbound 98305 full hex beside outbound frames.
                 if message.id == 98305 {
                     log("CarLife 有线：E1 入站98305完整帧 \(rawFrame.count) 字节 hex=" + rawFrame.map { String(format: "%02x", $0) }.joined())
@@ -620,7 +619,7 @@ private final class EALink: CarLifeLink {
             withUnsafeBytes(of: value.bigEndian) { wrapped.append(contentsOf: $0) }
         }
         wrapped.append(data)
-        owner?.enqueue(wrapped)
+        owner?.enqueue(wrapped, audio: (3...5).contains(channel))
     }
     func close() {}
 }

@@ -46,8 +46,7 @@ final class CarPlayMediaSession {
     private(set) var videoSourceActive = false
     var onLog: ((String) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
-    /// 1.8.9: decoded PCM tap (s16le 48k stereo, prompt flag).
-    var onAudioPCM: ((Data, Bool) -> Void)?
+    var onAudio: ((CarLifeAudioEvent) -> Void)?
     /// 1.9.0: phone-microphone capture state for UI.
     var onMicrophoneState: ((Bool, String) -> Void)?
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
@@ -103,12 +102,8 @@ final class CarPlayMediaSession {
                     audio.removeValue(forKey: type.intValue)?.stop()
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
-                        audioType: audioType)
+                        type: type.intValue, audioType: audioType, onAudio: onAudio)
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    // Keep the callback nil when no CarLife output is active.
-                    // A non-nil tap makes CarPlayAudio assume that decoded PCM
-                    // is being forwarded to a head unit and skip local playback.
-                    output.onPCM = onAudioPCM
                     output.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                     // Capture starts at SETUP, not on first downlink
                     // packet: Siri/call uplink is requested before
@@ -374,6 +369,11 @@ final class CarPlayMediaSession {
         for stream in streams {
             guard let type = stream["type"] as? NSNumber else { continue }
             if type.intValue == 110 { stopVideoSource() }
+            if let id = stream["streamConnectionID"] as? NSNumber,
+               let current = audio[type.intValue], current.connectionID != id.uint64Value {
+                onLog?("[音频] 忽略旧流 TEARDOWN type=\(type.intValue)，新流继续")
+                continue
+            }
             audio.removeValue(forKey: type.intValue)?.stop()
         }
         return false

@@ -123,10 +123,9 @@ final class CarPlayAudio {
     private static var hasSpeakerOverride = false
     #endif
     var onLog: ((String) -> Void)?
-    /// 1.8.9: decoded PCM tap for wired CarLife audio. Receives
-    /// s16le 48 kHz stereo chunks (~20 ms) and whether this stream is
-    /// prompt/alert (CarLife TTS ch4) vs music (ch3).
-    var onPCM: ((Data, Bool) -> Void)?
+    private let stream: CarLifeAudioStream
+    private let onAudio: ((CarLifeAudioEvent) -> Void)?
+    private let audioRoute: Int
     /// 1.9.0: phone-microphone state for UI (capturing, detail).
     var onMicrophoneState: ((Bool, String) -> Void)?
     private var microphoneStarted = false
@@ -149,21 +148,21 @@ final class CarPlayAudio {
         microphone?.feedCarPCM(data, channel: channel, id: id)
     }
     let audioType: String
-    private let callDownlinkChannel: Int
-    private var pcmAccumulator = Data()
     private var wiredLogged = false
     private var callPCMPeak = 0
-    /// Wired route (MyLife 有线 / 自动+CarLife 输出): forward PCM to
-    /// the head unit and do not play locally (no Bluetooth needed,
-    /// no speaker echo). Bluetooth/speaker routes keep local playback.
-    private var wiredAudio: Bool {
-        let route = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
-        return route == 3 || route == 0
-    }
-    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil, audioType: String = "") throws {
+    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat,
+         microphonePort: UInt16? = nil, type: Int, audioType: String, onAudio: ((CarLifeAudioEvent) -> Void)?) throws {
         self.audioType = audioType
-        // 本次音频流只走一个通道，避免通话中切换时在车机端留下旧通道状态。
-        callDownlinkChannel = UserDefaults.standard.integer(forKey: "duylCallDownlinkChannel") == 4 ? 4 : 3
+        let settings = UserDefaults.standard
+        let plan = settings.object(forKey: "duylCallPlan") as? Int ?? 2
+        let stream = CarLifeAudioStream(type: type, audioType: audioType, rate: format.sampleRate,
+                                        channels: format.channels, plan: plan,
+                                        overrideChannel: settings.integer(forKey: "duylCallDownlinkChannel"))
+        self.stream = stream
+        // 建流时固定出口；本机预览没有 CarLife 接收端，仍由 AVAudioEngine 播放。
+        let audioRoute = settings.integer(forKey: "duylAudioRoute")
+        self.audioRoute = audioRoute
+        self.onAudio = (audioRoute == 0 || audioRoute == 3) ? onAudio : nil
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output
@@ -174,10 +173,9 @@ final class CarPlayAudio {
         if let microphonePort, !format.isAAC, format.channels == 1 {
             microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format, audioType: audioType)
         }
-        data.onPacket = { [weak self] in self?.receive($0) }
-        // GPT对标: 方案2通话建立即持有duck, 不等首个下行PCM帧
-        if audioType == "telephony",
-           (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 {
+        // 开始、音频包和结束均经同一串行队列，旧流的结束先于替代流开始。
+        if let tap = self.onAudio { queue.async { tap(.started(stream)) } }
+        if stream.role == .telephony, plan == 2 {
             duckCounted = true
             Self.renderQueue.async { [weak self] in
                 guard let self else { return }
@@ -185,6 +183,7 @@ final class CarPlayAudio {
                 Self.telephonyDuckCount += 1
             }
         }
+        data.onPacket = { [weak self] in self?.receive($0) }
     }
     private func receive(_ wire: Data) {
         guard active else { return }
@@ -197,14 +196,10 @@ final class CarPlayAudio {
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }
-            if wiredAudio, onPCM != nil {
-                // 1.8.9: forward decoded PCM to CarLife, skip local
-                // playback entirely (head unit is the speaker now).
+            if onAudio != nil {
                 if !wiredLogged {
                     wiredLogged = true
-                    onLog?(CWL("有线音频：CarPlay 音频流 {1} 转发车机（{2} Hz/{3} 声道→48k/16bit/立体声），本机不播放",
-                               [audioType.isEmpty ? CWL("media") : audioType,
-                                String(describing: format.sampleRate), String(describing: format.channels)]))
+                    onLog?("[音频] \(audioType) → \(stream.role.rawValue) ch\(stream.lane.rawValue) PCM \(stream.rate)Hz/\(stream.channels)声道")
                 }
                 forwardPCM(buffer)
                 return
@@ -223,10 +218,9 @@ final class CarPlayAudio {
                 #if os(iOS)
                 let session = AVAudioSession.sharedInstance()
                 // DuylCarPlay 声音出口：0 自动 / 1 车机蓝牙 / 2 iPhone 扬声器 / 3 MyLife（有线，PCM 转发车机）；自动+CarLife 输出同样走有线
-                let audioRoute = UserDefaults.standard.object(forKey: "duylAudioRoute") as? Int ?? 0
-                let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || audioRoute == 2
-                var options: AVAudioSession.CategoryOptions = (Self.hasSpeakerOverride || audioRoute == 2) ? [.defaultToSpeaker] : []
-                if audioRoute != 2 { options.insert(.allowBluetoothA2DP) }
+                let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride || self.audioRoute == 2
+                var options: AVAudioSession.CategoryOptions = (Self.hasSpeakerOverride || self.audioRoute == 2) ? [.defaultToSpeaker] : []
+                if self.audioRoute != 2 { options.insert(.allowBluetoothA2DP) }
                 // 1.9.6: never interrupt the app that asked for
                 // speech (WeChat voice occupied) — mix always when
                 // a microphone uplink exists or keep-alive holds.
@@ -236,14 +230,14 @@ final class CarPlayAudio {
                     try session.setCategory(category, mode: .default, options: options)
                 }
         try session.setActive(true)
-                if audioRoute == 2 {
+                if self.audioRoute == 2 {
                     if session.category != .playAndRecord {
                         try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
                     }
                     try session.overrideOutputAudioPort(.speaker)
                     Self.hasSpeakerOverride = true
                     onLog?(CWL("声音出口：iPhone 扬声器"))
-                } else if audioRoute == 1 {
+                } else if self.audioRoute == 1 {
                     try? session.overrideOutputAudioPort(.none)
                     Self.hasSpeakerOverride = false
                     onLog?(CWL("声音出口：车机蓝牙（需已配对并选中车机蓝牙）"))
@@ -319,59 +313,44 @@ final class CarPlayAudio {
         }
     }
 
-    /// Convert decoded Float32 PCM to s16le 48 kHz stereo, chunked
-    /// to ~20 ms (960 frames). Linear resample when the CarPlay
-    /// stream is not already 48 kHz; mono is duplicated.
+    /// 按建流时选定的格式转 s16le。分包由车机输出端完成，不缓存或丢弃尾帧。
     private func forwardPCM(_ buffer: AVAudioPCMBuffer) {
         guard let planes = buffer.floatChannelData, buffer.frameLength > 0 else { return }
         let inFrames = Int(buffer.frameLength)
         let inRate = format.sampleRate
-        let outFrames = max(1, inFrames * 48000 / max(1, inRate))
-        // 只切换通话下行的 CarLife 目标；导航提示及音乐压低规则保持不变。
-        let promptStream = ["alert", "navigation", "prompt"].contains(audioType)
-        let callPCM = audioType == "telephony" || audioType == "default"
-        let sendAsPrompt = promptStream || (callPCM && callDownlinkChannel == 4)
+        let outFrames = max(1, inFrames * stream.rate / max(1, inRate))
+        let callPCM = stream.role == .telephony || stream.role == .voice || audioType == "default"
         let nowDuck = ProcessInfo.processInfo.systemUptime
-        if promptStream {
-            Self.promptDuckUntil = nowDuck + 0.3
-        }
-        // 通话期间只对音乐应用通话压低，不压通话下行或回铃。
-        let musicStream = audioType == "media" || audioType.isEmpty
-        let ducking = !promptStream && !callPCM
-            && (nowDuck < Self.promptDuckUntil || (musicStream && Self.telephonyDuckCount > 0))
+        let ducking = stream.role == .media && (nowDuck < Self.promptDuckUntil || Self.telephonyDuckCount > 0)
         if ducking, !Self.duckLogged {
             Self.duckLogged = true
-            onLog?("声音 ducking：提示音/导航播报期间音乐压到 30%（OpenXPlay 默认）")
-        } else if !ducking, nowDuck >= Self.promptDuckUntil {
+            onLog?("通话或提示音期间音乐压到 30%")
+        } else if stream.role == .media, !ducking {
             Self.duckLogged = false
         }
         // 通话下行不受音乐滑杆影响；增益 1.0，不额外放大。
         let gain: Float = (audioType == "telephony" ? 1.0 : Self.wiredVolume) * (ducking ? 0.3 : 1.0)
         var packetPeak = 0
-        var chunk = Data(capacity: outFrames * 4)
+        var chunk = Data(capacity: outFrames * stream.channels * 2)
         for frame in 0..<outFrames {
-            let src = min(inFrames - 1, frame * inRate / 48000)
-            for channel in 0..<2 {
+            let src = min(inFrames - 1, frame * inRate / stream.rate)
+            for channel in 0..<stream.channels {
                 let plane = planes[min(channel, format.channels - 1)]
                 var value = plane[src].isFinite ? plane[src] : 0
                 value = max(-1, min(1, value)) * gain
                 let signed = Int16((value.isFinite ? max(-1, min(1, value)) : 0) * 32767)
-                if callPCM { packetPeak = max(packetPeak, abs(Int(signed))) }
+                if stream.role != .media { packetPeak = max(packetPeak, abs(Int(signed))) }
                 let sample = UInt16(bitPattern: signed)
                 chunk.append(UInt8(truncatingIfNeeded: sample))
                 chunk.append(UInt8(truncatingIfNeeded: sample >> 8))
             }
         }
-        pcmAccumulator.append(chunk)
-        while pcmAccumulator.count >= 3840 {
-            let piece = Data(pcmAccumulator.prefix(3840))
-            pcmAccumulator.removeFirst(3840)
-            onPCM?(piece, sendAsPrompt)
-        }
+        if stream.role == .alert, packetPeak > 32 { Self.promptDuckUntil = nowDuck + 0.3 }
+        onAudio?(.pcm(stream, chunk, peak: packetPeak))
         if callPCM {
             callPCMPeak = max(callPCMPeak, packetPeak)
             if nowDuck >= nextStatistics {
-                onLog?("[CALL-RX] \(audioType) PCM 目标 ch\(callDownlinkChannel)，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
+                onLog?("[CALL-RX] \(audioType) PCM 目标 ch\(stream.lane.rawValue)，累计数据包=\(packets)，窗口峰值=\(callPCMPeak)/32768")
                 nextStatistics = nowDuck + 5
                 callPCMPeak = 0
             }
@@ -413,6 +392,7 @@ final class CarPlayAudio {
     }
     private func stopOnQueue() {
         guard active else { return }; active = false
+        onAudio?(.ended(stream))
         if duckCounted { duckCounted = false; if duckGeneration == Self.telephonyDuckGeneration { Self.telephonyDuckCount = max(0, Self.telephonyDuckCount - 1) } }
         microphone?.stop(); microphone = nil // 1.9.7: stop is queue-serialized
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
@@ -830,7 +810,8 @@ final class NativeMicrophone {
             // between the owner check and the close frame.
             carMicOpen?(false, wasCall, false)
             carMicHoldLock.unlock()
-            if wasCall { CarPlayAudio.resetDuckForNewSession(); CarPlayAudio.deactivateSessionIfIdle(releaseSpeakerOverride: true) }
+            // 通话压低随对应下行流结束而释放；旧麦克风延迟关闭不得清空新通话计数。
+            if wasCall { CarPlayAudio.endMediaSession() }
             onLog?("车机麦保持开麦 2 秒到期，已发关麦 65571")
         }
         carMicPendingClose = work
@@ -1321,7 +1302,7 @@ final class NativeMicrophone {
         }
         return mono
     }
-    /// 1.9.9: head-unit mic PCM (CarLife ch5 / 0x24), s16le at
+    /// 1.9.9: head-unit mic PCM (CarLife ch5 / 0x58001), s16le at
     /// the configured/detected rate+channels; lane fold +
     /// linear resample to the uplink rate, 20 ms packets.
     func feedCarPCM(_ data: Data, channel: Int, id: Int) {
