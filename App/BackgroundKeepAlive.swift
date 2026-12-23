@@ -120,22 +120,16 @@ final class BackgroundKeepAlive {
     private func revive(reason: String) {
         guard isRunning else { return }
         if carPlayActive {
-            // 1.10.28: play-only fully banned while CarPlay
-            // streams (user order, GPT照OpenXPlay
-            // BackgroundRunner/PiP规格). Evidence: 1.10.27
-            // 18:10:36 play-only -> 18:10:38 event channel
-            // closed; 18:16:19 closed before any play.
-            // Never touch shared AVAudioSession here (no
-            // player.play/setCategory/setActive); background
-            // credential is PiP live playback only. Silent
-            // player started pre-session is left as-is.
             reviveSkips += 1
-            // 1.10.39: play-only revive removed (GPT
-            // gpt-6.3-astra, OpenXPlay BackgroundRunner/PiP):
-            // active session never plays/restarts silent
-            // player; PiP is the background credential.
-            if reviveSkips <= 3 || reviveSkips % 10 == 0 {
-                onLog?("[KEEPALIVE] CarPlay活跃期跳过后台保持恢复（\(reason)，第\(reviveSkips)次），不改音频会话，靠画中画保活")
+            // OpenXPlay BackgroundRunner rebuilds its silent graph after a
+            // route/interruption stop. Restart only the silent player here;
+            // changing category or activating the shared session during a
+            // live CarPlay stream can interrupt the media/event channels.
+            let ok = restartPlayerOnly()
+            if reviveSkips <= 3 || reviveSkips % 10 == 0 || !ok {
+                onLog?(ok
+                    ? "[KEEPALIVE] CarPlay活跃期已恢复静音播放（\(reason)，第\(reviveSkips)次）"
+                    : "[KEEPALIVE] CarPlay活跃期恢复静音播放失败（\(reason)，第\(reviveSkips)次）")
             }
             return
         }
@@ -177,6 +171,25 @@ final class BackgroundKeepAlive {
             return true
         } catch {
             if reason == nil { onLog?(CWL("后台保持开启失败：{1}", [String(describing: error.localizedDescription)])) }
+            return false
+        }
+    }
+
+    /// Rebuild only the silent player while a CarPlay stream owns the shared
+    /// AVAudioSession. This is the recovery path used after the route changes
+    /// or iOS stops an AVAudioPlayer in the background.
+    private func restartPlayerOnly() -> Bool {
+        if player?.isPlaying == true { return true }
+        player?.stop()
+        do {
+            let next = try AVAudioPlayer(data: Self.silentWAV)
+            next.numberOfLoops = -1
+            next.volume = 0
+            next.prepareToPlay()
+            guard next.play() else { return false }
+            player = next
+            return next.isPlaying
+        } catch {
             return false
         }
     }

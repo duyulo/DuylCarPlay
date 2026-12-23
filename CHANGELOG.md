@@ -25,6 +25,12 @@
 16. **车机麦靠 65572/65571 开关，不靠 MODULE_STATUS**：三方分析定版（1.10.8）——上行 SETUP 发 ch1 65572 开麦、结束/切组合/停止发 65571 关麦，ch5 才送 PCM；MODULE_STATUS 只是导航模块表 1..6 且 4/5=0，VR/MIC 永不置运行。常驻 VR=1（1.10.6）把仪表钉在语音聆听态、周期重发与 8 变体轮换（1.10.7）均未开通道，已撤。silent 时重发开麦帧+断蓝牙 HFP 提示。
 17. 构建走 GitHub Actions `xcode-27` 未签名 IPA + 侧载；本地 Mac Xcode 14.2 编不了 iOS 27。仓库推送用部署钥匙 git 直推（`~/.ssh/duylcarplay_deploy`），推前仍需用户批准。
 
+## 1.10.40（build 123）· 2026-12-23
+
+- 对照 OpenXPlay build464 和 2026-12-22/23 断线日志修复通话与保活：`default`/`telephony` 下行 PCM 统一送 CarLife 导航语音通道，避免通话被当成音乐送入 ch3；无 CarLife 转发回调时不再误判为有线输出，恢复本机音频播放；未设置通话方案的安装默认使用 OpenXPlay 方案2（VR 模块常驻、车机麦 ch5）。
+- 保活在 CarPlay 活跃期检测到静音播放器停止时重建并播放静音播放器，保持现有 AVAudioSession 类别，不再连续跳过恢复；覆盖日志中锁屏约 7–9 分钟后事件通道关闭的路径。
+- 改动文件：`App/BackgroundKeepAlive.swift`、`App/CarPlayAudio.swift`、`App/CarPlayMediaSession.swift`、`App/CarLifeOutput.swift`、`App/ReceiverViewController.swift`、版本文件。静态检查通过，GitHub Actions 与实车仍需验证。
+
 ## 1.10.39（build 122）· 2026-12-22
 
 - 对齐 OpenXPlay build457 逐帧时点+保活细节（GPT 最高可用 gpt-6.3-astra 定版，代码自写只借规格）：方案2 VR 全路径常驻——initialModules 握手表、0x26 activeModulesResend、通话开/关全表均模块4=1、MIC=车机（模块6=0），通话序列 VR常驻全表→65560+(1,1)→65572 串行不加延时不等待 ACK，挂断 VR 不联动关闭；方案1 原样不动，车机麦 only。撤 1.10.37 play-only 保活原地恢复及 60 秒节流变量，活跃期不扰动音频会话，保活靠 PiP（BackgroundRunner/PiP 规格）。无确证：T0→T1→T2 毫秒间隔、activeModulesResend 准确周期，不猜不加新变量。模拟 group 115，旧版本/play 断言同步。

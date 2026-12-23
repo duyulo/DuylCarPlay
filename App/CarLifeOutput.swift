@@ -1070,7 +1070,7 @@ final class CarLifeSession {
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
         // 1.10.35 通话方案: 1=1.10.26通话版(默认) 2=OpenXPlay行为规格
-        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
+        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
         if open {
             var plan2ProbeCleaned = false
             if callPlan2, isCall { plan2CallActive = true }
@@ -1172,7 +1172,7 @@ final class CarLifeSession {
         // resident on every table (initial handshake,
         // 0x26 resend, call open/close), MIC=car (module6=0);
         // call state separate, no VR toggle. Plan1 untouched.
-        let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
+        let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
         let vrRunning = vrRunning || plan2CallActive || (plan2 && !baiduPayload)
         // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
         // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)

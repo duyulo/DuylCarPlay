@@ -173,7 +173,7 @@ final class CarPlayAudio {
         data.onPacket = { [weak self] in self?.receive($0) }
         // GPT对标: 方案2通话建立即持有duck, 不等首个下行PCM帧
         if audioType == "telephony",
-           (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2 {
+           (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 {
             duckCounted = true
             Self.renderQueue.async { [weak self] in
                 guard let self else { return }
@@ -323,14 +323,18 @@ final class CarPlayAudio {
         let inFrames = Int(buffer.frameLength)
         let inRate = format.sampleRate
         let outFrames = max(1, inFrames * 48000 / max(1, inRate))
-        let promptStream = ["alert", "navigation", "prompt"].contains(audioType)
+        // OpenXPlay sends Siri, navigation and call audio on the voice lane.
+        // CarPlay reports the call downlink as `default` on some iOS builds,
+        // while the uplink is reported as `telephony`; both must reach the
+        // CarLife navigation voice channel instead of the music channel.
+        let promptStream = ["alert", "navigation", "prompt", "telephony", "default"].contains(audioType)
         let nowDuck = ProcessInfo.processInfo.systemUptime
         if promptStream {
             Self.promptDuckUntil = nowDuck + 0.3
         }
         // 1.10.35 方案2 PCMMusicDuck: telephony ducks music;
         // 方案1 unchanged (ringback not ducked).
-        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 1) == 2
+        let callPlan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
         // GPT对标: telephony duck只压音乐(media/空), 不压navigation/speech等
         let musicStream = audioType == "media" || audioType.isEmpty
         let ducking = !promptStream && audioType != "telephony"
@@ -358,7 +362,7 @@ final class CarPlayAudio {
             }
         }
         pcmAccumulator.append(chunk)
-        let prompt = ["alert", "navigation", "prompt"].contains(audioType)
+        let prompt = ["alert", "navigation", "prompt", "telephony", "default"].contains(audioType)
         while pcmAccumulator.count >= 3840 {
             let piece = Data(pcmAccumulator.prefix(3840))
             pcmAccumulator.removeFirst(3840)

@@ -713,7 +713,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UserDefaults.standard.register(defaults: ["debugModeEnabled": false,
                                                   "duylSessionLayer": 3, "duylCarMicScheme": 1,
                                                   "duylCallTiming": 0,
-                                                  "duylVoiceScheme": 0, "duylCallScheme": 0])
+                                                  "duylVoiceScheme": 0, "duylCallScheme": 0,
+                                                  // OpenXPlay build 464 call path:
+                                                  // resident VR module table + call state frames.
+                                                  "duylCallPlan": 2])
         // 1.10.18 OpenXPlay defaults (user: set his as
         // default; build464 voice/video call proven): car
         // mic voice, call A dual-frame deferred open.
@@ -736,6 +739,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV11025CallTiming")
             d.set(0, forKey: "duylCallTiming")
+        }
+        // Existing installs did not have a stored call-plan value because the
+        // setting was introduced after the original defaults. Preserve an
+        // explicit user choice, but make an untouched install use OpenXPlay.
+        if UserDefaults.standard.object(forKey: "duylCallPlan") == nil {
+            UserDefaults.standard.set(2, forKey: "duylCallPlan")
         }
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard

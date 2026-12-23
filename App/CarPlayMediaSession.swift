@@ -105,7 +105,10 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
                         audioType: audioType)
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    output.onPCM = { [weak self] pcm, prompt in self?.onAudioPCM?(pcm, prompt) }
+                    // Keep the callback nil when no CarLife output is active.
+                    // A non-nil tap makes CarPlayAudio assume that decoded PCM
+                    // is being forwarded to a head unit and skip local playback.
+                    output.onPCM = onAudioPCM
                     output.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                     // Capture starts at SETUP, not on first downlink
                     // packet: Siri/call uplink is requested before
