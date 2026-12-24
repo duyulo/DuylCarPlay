@@ -162,14 +162,11 @@ struct CarLifeAudioSmoke {
         session.setCarMicOpen(true, isCall: true)
         test(.start)
         let mono = Data([0x34, 0x12])
-        var lastStep: UUID?
         for (i, link) in [voice, music, prompt, voice, music, prompt].enumerated() {
             let base = Double(i * 9)
             let step = status.step!
             precondition(meter.testing && meter.needsFreshOpen == (i >= 3))
             precondition(status.prompt.contains("第\(i + 1)组") && status.prompt.contains("听车机"))
-            if let lastStep { test(.heard(lastStep, voice: true)) }
-            lastStep = step
             let start = link.frames.count
             session.audio(.pcm(call, mono, peak: 4660))
             precondition(link.frames.count == start)
@@ -179,25 +176,31 @@ struct CarLifeAudioSmoke {
             precondition(format.number(1) == 48_000 && format.number(2) == Int64(channels))
             let cueBytes = link.frames.dropFirst(start + 1).reduce(0) { $0 + $1.payload.count }
             precondition(cueBytes == channels * 48_000)
-            if i == 0 { test(.heard(step, voice: false)) }
+            if i == 0 { test(.mark(step, .cue)) }
             meter.record(Data([0x01, 0x00]))
             advance(to: base + 2)
             precondition(status.prompt.contains("听对方"))
             session.audio(.pcm(call, mono, peak: 4660))
             precondition(link.frames.last?.payload == (channels == 1 ? mono : mono + mono))
-            if i == 1 { test(.heard(step, voice: true)) }
+            if i == 1 { test(.mark(step, .voice)) }
+            if i == 2 { test(.mark(step, .uplink)) }
             advance(to: base + 5.5)
             precondition(status.prompt.contains("请说"))
             try session.receive(CarLifeMessage(channel: 5, id: 360449, payload: mono))
             meter.record(Data([0x80, 0x00]))
             meter.record(nil)
             advance(to: base + 9)
+            precondition(status.step == step && status.waitingForSubmit)
+            test(.submit(step))
+            if i + 1 < 6 {
+                precondition(status.step != nil && !status.waitingForSubmit)
+            }
         }
         let lines = status.report.components(separatedBy: "\n").filter { $0.contains("下行收包=") }
         precondition(status.step == nil && !meter.testing && !meter.needsFreshOpen && status.prompt.contains("挂断"))
         precondition(lines.count == 6 && lines.allSatisfy { $0.contains("下行收包=1 峰值=4660") &&
             $0.contains("车机麦帧=1 编码包=2 有电平包=2 峰值=32768 补静音=1") && $0.contains("报组时有电平=1/采集=1") })
-        precondition(lines[0].contains("提示音=听到") && lines[1].contains("人声=听到"))
+        precondition(lines[0].contains("提示音=听到") && lines[1].contains("人声=听到") && lines[2].contains("对方听到我=听到"))
         precondition(lines.filter { $0.contains("人声=听到") }.count == 1)
         precondition(cmd.frames.filter { $0.id == 65572 }.map(\.stamp) == [3, 0, 3])
         precondition(cmd.frames.filter { $0.id == 65571 }.map(\.stamp) == [3, 0])
@@ -205,13 +208,14 @@ struct CarLifeAudioSmoke {
         precondition(voice.frames.last?.payload == mono)
 
         test(.start)
+        advance(to: 65)
+        precondition(status.waitingForSubmit)
         test(.stop)
         let count = voice.frames.count
-        advance(to: 56)
         precondition(!meter.testing && status.report.contains("未完成") && voice.frames.count == count)
         test(.start)
-        advance(to: 84)
-        precondition(meter.needsFreshOpen)
+        advance(to: 74)
+        precondition(status.waitingForSubmit)
         session.audio(.ended(call))
         let commands = cmd.frames.count
         advance(to: 130)

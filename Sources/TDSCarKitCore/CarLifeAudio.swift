@@ -96,9 +96,15 @@ final class CallUplinkMeter {
     }
 }
 
+enum CallProbeMark: String {
+    case cue, voice, uplink
+}
+
 enum CallProbeAction {
     case start, stop
     case heard(UUID, voice: Bool)
+    case mark(UUID, CallProbeMark)
+    case submit(UUID)
 }
 
 struct CallProbeStatus {
@@ -106,4 +112,5 @@ struct CallProbeStatus {
     var prompt: String
     var detail = ""
     var report = ""
+    var waitingForSubmit = false
 }

@@ -76,6 +76,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let callTestPrompt = StatusLabel()
     private let callTestDetail = StatusLabel()
     private var callTestStep: UUID?
+    private var callTestWaitingForSubmit = false
     private var callTestReport = ""
     private var soundOutput: SoundOutput {
         // CarLife output: wired audio claims the CarPlay audio
@@ -3012,15 +3013,23 @@ extension ReceiverViewController {
             if let step = self.callTestStep {
                 controls = [
                     .action("听到车机提示音", icon: ("speaker.wave.2.fill", .systemBlue)) { [weak self] in
-                        self?.runCallTest(.heard(step, voice: false))
+                        self?.runCallTest(.mark(step, .cue))
                     },
                     .action("听到对方人声", icon: ("ear.fill", .systemGreen)) { [weak self] in
-                        self?.runCallTest(.heard(step, voice: true))
+                        self?.runCallTest(.mark(step, .voice))
                     },
-                    .action("停止检测", icon: ("stop.circle.fill", .systemRed), destructive: true) { [weak self] in
-                        self?.runCallTest(.stop)
+                    .action("对方听到我的声音", icon: ("waveform.and.mic", .systemOrange)) { [weak self] in
+                        self?.runCallTest(.mark(step, .uplink))
                     }
                 ]
+                if self.callTestWaitingForSubmit {
+                    controls.append(.action("提交本组并进入下一组", icon: ("checkmark.circle.fill", .systemGreen)) { [weak self] in
+                        self?.runCallTest(.submit(step))
+                    })
+                }
+                controls.append(.action("停止检测", icon: ("stop.circle.fill", .systemRed), destructive: true) { [weak self] in
+                        self?.runCallTest(.stop)
+                })
             } else {
                 controls = [
                     .action("已接通，开始自动检测", icon: ("play.circle.fill", .systemGreen)) { [weak self] in
@@ -3038,9 +3047,14 @@ extension ReceiverViewController {
                     }, at: 0)
                 }
             }
-            let help = self.callTestStep == nil
-                ? "方案 2 · 自动 ch5 · 麦克风开启。6 组约 54 秒，自动对比两种开麦方式和三个下行通道。只临时切换，不改默认设置。"
-                : "听到才点，再点撤销。没听见不用操作。请留在此页，离开会停止检测。"
+            let help: String
+            if self.callTestStep == nil {
+                help = "方案 2 · 自动 ch5 · 麦克风开启。6 组覆盖 A/B × ch5/ch3/ch4。每组自动记录下行、车机麦回传、编码和静音收尾，并等待人工提交。"
+            } else if self.callTestWaitingForSubmit {
+                help = "本组已结束。请按实际听感选择三项结果，再点「提交本组并进入下一组」；未提交不会进入下一组。"
+            } else {
+                help = "听见对应声音才点，再点一次可撤销。最后请按提示说话；本组结束后会暂停，等待你选择并提交。"
+            }
             return [
                 SettingsSection("现在请做", [.view(self.callTestPrompt)]),
                 SettingsSection(footer: help, controls),
@@ -3055,13 +3069,15 @@ extension ReceiverViewController {
         receiver.callTest(action) { [weak self] status in
             guard let self else { return }
             let changed = self.callTestStep != status.step
+            let waitingChanged = self.callTestWaitingForSubmit != status.waitingForSubmit
             self.callTestStep = status.step
+            self.callTestWaitingForSubmit = status.waitingForSubmit
             self.callTestPrompt.text = status.prompt
             self.callTestDetail.text = status.step == nil && status.report.isEmpty && !self.callTestReport.isEmpty
                 ? "这次尚未开始。分享按钮仍对应上一次的报告。" : status.detail
             if !status.report.isEmpty { self.callTestReport = status.report }
             else if status.step != nil { self.callTestReport = "" }
-            if changed { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
+            if changed || waitingChanged { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
         }
     }
 

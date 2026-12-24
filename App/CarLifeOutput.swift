@@ -632,7 +632,8 @@ private final class CallProbe {
     var started = 0.0
     var received = 0, peak = 0, written = 0, micFrames = 0, cueBytes = 0
     var speechStart: CallUplinkMeter.Counts?
-    var heardCue = false, heardVoice = false
+    var heardCue = false, heardVoice = false, heardUplink = false
+    var waitingForSubmit = false
     var results: [String] = []
     var summary: [String] = []
     var relayMic: Bool { index >= 3 }
@@ -659,17 +660,23 @@ private final class CallProbe {
         return data
     }
 
-    func show(elapsed: Int) {
+    func show(elapsed: Int, waitingForSubmit: Bool = false) {
         let instruction: String
-        if elapsed < 2 { instruction = "听车机，听见两声就点「听到车机提示音」" }
+        if waitingForSubmit {
+            instruction = "本组已结束，请选择人工结果后点「提交本组」"
+        } else if elapsed < 2 { instruction = "听车机，听见两声就点「听到车机提示音」" }
         else if elapsed < 5 { instruction = "听对方数数，听见人声就点下方按钮" }
         else { instruction = "请说：“第\(index + 1)组，一二三”，重复两遍" }
         let tx = meter.snapshot()
-        let marks = [heardCue ? "已标提示音" : "", heardVoice ? "已标人声" : ""].filter { !$0.isEmpty }
+        let marks = [heardCue ? "已标提示音" : "", heardVoice ? "已标人声" : "",
+                     heardUplink ? "已标对方听到我" : ""].filter { !$0.isEmpty }
         let detail = "车机麦 \(micFrames) 帧 · 有电平上行 \(tx.audible) 包\n通话下行峰值 \(peak) · 已送车机 \(written) 字节\n" +
-            (marks.isEmpty ? "没听见就等下一组，自动切换" : marks.joined(separator: " / "))
+            (marks.isEmpty ? (waitingForSubmit ? "未标记人工结果" : "听见对应声音后点下方标记") : marks.joined(separator: " / "))
         update(CallProbeStatus(step: source.id,
-            prompt: "\(title)  /  共6组  ·  \(max(0, Self.seconds - elapsed)) 秒\n\(instruction)", detail: detail))
+            prompt: waitingForSubmit
+                ? "\(title)  /  共6组  ·  已结束\n\(instruction)"
+                : "\(title)  /  共6组  ·  \(max(0, Self.seconds - elapsed)) 秒\n\(instruction)",
+            detail: detail, waitingForSubmit: waitingForSubmit))
     }
 
     func finishStep(partial: Bool, log: ((String) -> Void)?) {
@@ -679,11 +686,13 @@ private final class CallProbe {
         let rx = received == 0 ? "未收包" : (peak <= 32 ? "电平低" : (written == 0 ? "未送出" : "有数据"))
         let label = title + (partial ? "（未完成）" : "")
         summary.append("\(label)  麦：\(mic)；下行：\(rx)" +
-            (heardCue ? "；听到提示" : "") + (heardVoice ? "；听到人声" : ""))
+            (heardCue ? "；听到提示" : "") + (heardVoice ? "；听到人声" : "") +
+            (heardUplink ? "；对方听到我" : ""))
         let line = "\(label) | 下行收包=\(received) 峰值=\(peak) 送车机PCM=\(written)B 提示音=\(cueBytes)B" +
             " | 车机麦帧=\(micFrames) 编码包=\(tx.packets) 有电平包=\(tx.audible) 峰值=\(tx.peak) 补静音=\(tx.padding)" +
             " | 报组时\(speech)" +
-            " | 提示音=\(heardCue ? "听到" : "未标记") 人声=\(heardVoice ? "听到" : "未标记")"
+            " | 提示音=\(heardCue ? "听到" : "未标记") 人声=\(heardVoice ? "听到" : "未标记")" +
+            " 对方听到我=\(heardUplink ? "听到" : "未标记")"
         results.append(line)
         log?("[通话检测] \(line)")
     }
@@ -1380,7 +1389,29 @@ final class CarLifeSession {
         case .heard(let step, let voice):
             guard let probe = callProbe, probe.source.id == step else { return }
             if voice { probe.heardVoice.toggle() } else { probe.heardCue.toggle() }
-            probe.show(elapsed: Int(audioTime() - probe.started))
+            probe.show(elapsed: min(CallProbe.seconds, Int(audioTime() - probe.started)),
+                       waitingForSubmit: probe.waitingForSubmit)
+        case .mark(let step, let mark):
+            guard let probe = callProbe, probe.source.id == step else { return }
+            switch mark {
+            case .cue: probe.heardCue.toggle()
+            case .voice: probe.heardVoice.toggle()
+            case .uplink: probe.heardUplink.toggle()
+            }
+            probe.show(elapsed: min(CallProbe.seconds, Int(audioTime() - probe.started)),
+                       waitingForSubmit: probe.waitingForSubmit)
+        case .submit(let step):
+            guard let probe = callProbe, probe.source.id == step, probe.waitingForSubmit else { return }
+            probe.finishStep(partial: false, log: log)
+            if openAudio[probe.source.lane]?.stream.id == step {
+                endAudio(probe.source.lane, reason: "提交检测组")
+            }
+            if probe.index + 1 == CallProbe.lanes.count {
+                finishProbe("检测完成", restore: true)
+            } else {
+                probe.index += 1
+                beginProbeStep(probe)
+            }
         case .stop:
             finishProbe("手动停止", restore: true)
         }
@@ -1392,7 +1423,8 @@ final class CarLifeSession {
                                          channels: 1, plan: 2, overrideChannel: lane)
         probe.received = 0; probe.peak = 0; probe.written = 0; probe.micFrames = 0; probe.cueBytes = 0
         probe.speechStart = nil
-        probe.heardCue = false; probe.heardVoice = false
+        probe.heardCue = false; probe.heardVoice = false; probe.heardUplink = false
+        probe.waitingForSubmit = false
         _ = probe.meter.snapshot(reset: true, alternateMic: probe.relayMic)
         probe.started = audioTime()
         log?("[通话检测] \(probe.title) 开始")
@@ -1424,14 +1456,9 @@ final class CarLifeSession {
             scheduleAfter?(max(0.05, floor(elapsed) + 1 - elapsed)) { [weak self] in self?.probeTick(step) }
             return
         }
-        probe.finishStep(partial: false, log: log)
-        if probe.index + 1 == CallProbe.lanes.count {
-            finishProbe("检测完成", restore: true)
-        } else {
-            if openAudio[probe.source.lane]?.stream.id == step { endAudio(probe.source.lane, reason: "切换检测组") }
-            probe.index += 1
-            beginProbeStep(probe)
-        }
+        guard !probe.waitingForSubmit else { return }
+        probe.waitingForSubmit = true
+        probe.show(elapsed: CallProbe.seconds, waitingForSubmit: true)
     }
 
     private func finishProbe(_ reason: String, restore: Bool, linkClosed: Bool = false) {
