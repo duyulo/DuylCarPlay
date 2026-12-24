@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       build_host:
-        description: 构建机（Xcode 27 排队超时时可选标准 macOS）
+        description: 构建机（Xcode 27 排队超时时可选 Intel macOS）
         type: choice
         default: xcode-27
         options:
           - xcode-27
-          - macos-latest
+          - macos-15-intel
   push:
     branches: [main]
 
@@ -19,7 +19,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.build_host == 'macos-latest' && 'macos-latest' || 'xcode-27' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.build_host == 'macos-15-intel' && 'macos-15-intel' || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
