@@ -9,6 +9,11 @@ import CommonCrypto
 import Security
 import Darwin
 
+/// Call state shared by the CallKit observer and both CarLife transports.
+enum CarLifeCallState: String {
+    case idle, ringing, dialing, active, ending
+}
+
 /// Sends the CarPlay picture to a head unit's CarLife app and takes its touches and keys back.
 ///
 /// Wire roles follow the OpenXPlay relay: CarWithin listens on seven TCP ports (one per CarLife
@@ -33,6 +38,7 @@ final class CarLifeOutput {
     private var queryReplies = 0
     private var discoveryErrorLogged = false
     private var timer: DispatchSourceTimer?
+    private var pendingPhoneCallState: CarLifeCallState = .idle
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -50,6 +56,15 @@ final class CarLifeOutput {
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
+    }
+
+    /// Publish a call state even before a telephony audio stream exists.
+    func setPhoneCallState(_ state: CarLifeCallState) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPhoneCallState = state
+            self.session?.setPhoneCallState(state)
+        }
     }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
@@ -154,6 +169,7 @@ final class CarLifeOutput {
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife：\($0)") }
         session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
+        session.setPhoneCallState(pendingPhoneCallState)
         return session
     }
 
@@ -801,6 +817,7 @@ final class CarLifeSession {
     /// 1.10.24: call lifecycle independent of mic lane/VR.
     private var callStateActive = false
     private var plan2CallActive = false  // 1.10.36 方案2通话态(不依赖callSchemeA)
+    private var phoneCallState: CarLifeCallState = .idle
     // 1.10.14: scheme snapshot at session creation (immutable
     // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
     private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 0 ? 0 : 1  // 1.10.15 默认 B（实测命中）
@@ -1148,6 +1165,11 @@ final class CarLifeSession {
 
     private func established(reason: String) {
         authenticated = true
+        if phoneCallState != .idle, !callStateActive {
+            sendCallState(1)
+            callStateActive = true
+            log?("[PHONE-CALL] phoneNoticeReady=true notifiedPhoneCallState=\(phoneCallState.rawValue) sentPhoneCallEvent=true")
+        }
         onState?(CWL("CarLife：已与车机 {1} 建立会话（{2}）", [String(describing: peer), String(describing: reason)]))
     }
 
@@ -1178,7 +1200,30 @@ final class CarLifeSession {
         let payload = CarLifeProtoWriter().number(1, 1)
             .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, state).data).data
         send(1, 65574, payload)
-        log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B")
+        log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B；sentPhoneCallEvent=true")
+    }
+
+    /// OpenXPlay observes the phone call independently of audio. Publish the
+    /// opening event for ringing/dialing/active and the closing event for
+    /// ending/idle; audio setup still controls the microphone lane separately.
+    func setPhoneCallState(_ state: CarLifeCallState) {
+        phoneCallState = state
+        log?("[PHONE-CALL] phoneCallState=\(state.rawValue) notifiedPhoneCallState=\(state.rawValue)")
+        guard active, authenticated else {
+            log?("[PHONE-CALL] phoneNoticeReady=false（等待 CarLife 认证后发送）")
+            return
+        }
+        let shouldOpen = state != .idle && state != .ending
+        if shouldOpen, !callStateActive {
+            sendCallState(1)
+            callStateActive = true
+            log?("[PHONE-CALL] sentPhoneCallEvent=true state=\(state.rawValue)")
+        } else if !shouldOpen, callStateActive {
+            sendCallState(0)
+            callStateActive = false
+            plan2CallActive = false
+            log?("[PHONE-CALL] sentPhoneCallEvent=true state=idle")
+        }
     }
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         if callProbe != nil {

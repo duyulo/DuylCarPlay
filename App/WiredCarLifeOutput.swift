@@ -58,6 +58,7 @@ final class WiredCarLifeOutput: NSObject {
     private var streamOpenCompleted = false
     private var openCompletedDowngradeDone = false
     private var forceDefaultSchedule = false
+    private var pendingPhoneCallState: CarLifeCallState = .idle
     // EA 拆除无条件执行（2026-12-15 日志：按当前调度模式决定
     // 拆不拆，旧流残留导致新 EASession 恒 nil）；open() 等旧
     // 会话释放宽限期。
@@ -84,6 +85,15 @@ final class WiredCarLifeOutput: NSObject {
     /// 1.10.8: forward car mic open/close (65572/65571).
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
+    }
+
+    /// Publish a call state even before a telephony audio stream exists.
+    func setPhoneCallState(_ state: CarLifeCallState) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPhoneCallState = state
+            self.session?.setPhoneCallState(state)
+        }
     }
 
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
@@ -273,6 +283,7 @@ final class WiredCarLifeOutput: NSObject {
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
+        session.setPhoneCallState(pendingPhoneCallState)
         self.session = session
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.

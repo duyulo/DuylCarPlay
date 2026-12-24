@@ -34,6 +34,11 @@ struct CarLifeAudioSmoke {
         try receive(98311, CarLifeProtoWriter().number(1, 1280).number(2, 720).number(3, 30).data)
         try receive(98313)
         precondition(session.authenticated && cmd.ids.contains(65538) && cmd.ids.contains(65544))
+        session.setPhoneCallState(.ringing)
+        precondition(cmd.ids.contains(65560) && cmd.ids.contains(65574))
+        session.setPhoneCallState(.active)
+        session.setPhoneCallState(.idle)
+        precondition(cmd.ids.contains(65557))
         var now = 0.0
         var pending: [() -> Void] = []
         session.audioTime = { now }

@@ -1,5 +1,11 @@
 # DuylCarPlay 版本记录
 
+## 1.11.2（build 129）· 2026-12-24
+
+- 【对标】按 OpenXPlay Phone HID 描述修正电话设备：Phone application、Hook Switch/Drop 三项报告，避免车机把接听/挂断报告当成 Keypad 输入。
+- 【对标】新增 CallKit 来电状态观察，ringing/dialing/active/ended 独立于音频流同步到有线和无线 CarLife；CarLife 握手完成后补发缓存的来电事件，并记录 `phoneCallState`、`notifiedPhoneCallState`、`sentPhoneCallEvent`、`phoneNoticeReady`。
+- 【限制】仅能观察系统向 CallKit 发布的电话；微信未发布 CallKit 状态时，仍需用实车日志确认来电通知和铃声是否到达车机。
+
 [返回 README](README.md) · [项目说明](DUYLCARPLAY.md)
 
 只记 DuylCarPlay 自身版本；底座 CarWithin 的上游版本记录已随上游文档删除。

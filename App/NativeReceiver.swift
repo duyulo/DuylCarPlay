@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CoreGraphics
+import CallKit
 
 /// All listener/session state is confined to queue. UI callbacks are always main-thread.
 final class NativeReceiver {
@@ -35,6 +36,8 @@ final class NativeReceiver {
     private var airPlayIdentity: AirPlayCredentials?
     private let carLife = CarLifeOutput()
     private let wiredCarLife = WiredCarLifeOutput()
+    private let phoneCallObserver = PhoneCallObserver()
+    private var phoneCallState: CarLifeCallState = .idle
     /// When true, the wired EA session is held until openWiredSession()
     /// (iAP2 identification accepted, or the caller's 2 s fallback),
     /// mirroring Crelay's pairing gate before opening the head-unit session.
@@ -70,6 +73,10 @@ final class NativeReceiver {
         wiredCarLife.callTest(action, update: update)
     }
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true) {
+        phoneCallObserver.onState = { [weak self] state in
+            self?.queue.async { [weak self] in self?.applyPhoneCallState(state) }
+        }
+        phoneCallObserver.start()
         NativeMicrophone.carMicOpen = { [weak self] open, isCall, preserve in
             self?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserve)
         }
@@ -125,6 +132,13 @@ final class NativeReceiver {
             self.log(CWL("请求 {1}×{2} @ {3} FPS，{4}；音频{5}", [String(describing: configuration.width), String(describing: configuration.height), String(describing: configuration.maxFPS), String(describing: configuration.videoCodec.displayName), String(describing: configuration.audioEnabled ? CWL("已启用（PCM/AAC/Opus）") : CWL("已关闭"))]))
             self.listen(configuration: configuration, identity: identity, port: configuration.port, onReady: listening)
         }
+    }
+    private func applyPhoneCallState(_ state: CarLifeCallState) {
+        guard state != phoneCallState else { return }
+        phoneCallState = state
+        log("[PHONE-CALL] observer=CallKit state=\(state.rawValue)；同步 CarLife 有线/无线来电事件")
+        wiredCarLife.setPhoneCallState(state)
+        carLife.setPhoneCallState(state)
     }
     private func listen(configuration: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?, onReady: ((UInt16) -> Void)?) {
         let generation = self.generation
@@ -536,4 +550,38 @@ final class NativeReceiver {
         }
     }
     private func log(_ message: String) { DispatchQueue.main.async { [weak self] in self?.onLog?(message) } }
+}
+
+/// Mirrors OpenXPlay's CallKit phone observer. It only reports system calls
+/// visible to CallKit; apps that do not publish a CallKit call remain a logged
+/// limitation rather than being guessed from an audio stream.
+private final class PhoneCallObserver: NSObject, CXCallObserverDelegate {
+    private let observer = CXCallObserver()
+    private var started = false
+    var onState: ((CarLifeCallState) -> Void)?
+
+    func start() {
+        guard !started else { return }
+        started = true
+        observer.setDelegate(self, queue: .main)
+        for call in observer.calls { callChanged(call) }
+    }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        callChanged(call)
+    }
+
+    private func callChanged(_ call: CXCall) {
+        let state: CarLifeCallState
+        if call.hasEnded {
+            state = .idle
+        } else if call.hasConnected {
+            state = .active
+        } else if call.isOutgoing {
+            state = .dialing
+        } else {
+            state = .ringing
+        }
+        onState?(state)
+    }
 }
