@@ -153,6 +153,12 @@ struct CarLifeAudioSmoke {
         func test(_ action: CallProbeAction) { session.callTest(action) { status = $0 } }
         test(.start)
         precondition(status.step == nil && status.prompt.contains("双向通话"))
+        let speech = CarLifeAudioStream(type: 100, audioType: "speechrecognition", rate: 24_000,
+                                        channels: 1, plan: 2, overrideChannel: 0)
+        session.audio(.started(speech))
+        test(.start)
+        precondition(status.step == nil && status.prompt.contains("speechRecognition") && status.prompt.contains("telephony"))
+        session.audio(.ended(speech))
         let meter = CallUplinkMeter()
         let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
                                       plan: 2, overrideChannel: 0, uplink: meter)

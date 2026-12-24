@@ -785,6 +785,8 @@ final class CarLifeSession {
     }
     private var openAudio: [AudioLane: OpenAudio] = [:]
     private var liveCall: CarLifeAudioStream?
+    private var liveSpeechRecognition: CarLifeAudioStream?
+    private var lastSpeechRecognitionAt: TimeInterval?
     private var callProbe: CallProbe?
     var audioTime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var musicHeld = false
@@ -1365,8 +1367,20 @@ final class CarLifeSession {
                 update(CallProbeStatus(prompt: "请先连接有线 CarLife，等车机显示画面。"))
                 return
             }
-            guard let call = liveCall, let meter = call.uplink, carMicOpen, plan2CallActive else {
-                update(CallProbeStatus(prompt: "还没有可检测的双向通话。请确认方案 2 和麦克风总开关已开，接通微信语音后回到这里再点开始。"))
+            guard let call = liveCall else {
+                let sawSpeechRecognition = liveSpeechRecognition != nil
+                    || lastSpeechRecognitionAt.map { audioTime() - $0 < 60 } == true
+                let prompt = sawSpeechRecognition
+                    ? "当前只看到 speechRecognition（语音识别），没有收到 telephony（电话下行）。请确认微信通话已接通、对方正在讲话；若仍是此提示，这次连接没有提供电话流。"
+                    : "没有收到 telephony（电话下行）流。请确认微信通话已接通、对方正在讲话，再点开始。"
+                let detail = sawSpeechRecognition
+                    ? "日志里车机麦克风有回传，只能证明上行采集正常；语音识别流不代表已收到对方通话声音。"
+                    : "请在实际通话中开始检测。若仍提示没有电话流，请分享运行日志。"
+                update(CallProbeStatus(prompt: prompt, detail: detail))
+                return
+            }
+            guard let meter = call.uplink, carMicOpen, plan2CallActive else {
+                update(CallProbeStatus(prompt: "收到电话流，但车机麦克风尚未就绪。请确认方案 2 与麦克风总开关已开，然后在接通通话时重试。"))
                 return
             }
             guard call.lane == .voice, call.rate == 48_000, call.channels == 1 else {
@@ -1464,12 +1478,16 @@ final class CarLifeSession {
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 liveCall = stream
+            } else if stream.role == .voice {
+                liveSpeechRecognition = stream
+                lastSpeechRecognitionAt = audioTime()
             }
         case .ended(let stream):
             if stream.id == liveCall?.id {
                 finishProbe("通话流结束", restore: false)
                 liveCall = nil
             }
+            if stream.id == liveSpeechRecognition?.id { liveSpeechRecognition = nil }
             if openAudio[stream.lane]?.stream.id == stream.id { endAudio(stream.lane, reason: "拆流") }
         case let .pcm(stream, pcm, peak):
             if let probe = callProbe {
