@@ -1502,6 +1502,7 @@ final class CarLifeSession {
             if let probe = callProbe {
                 if stream.id == liveCall?.id {
                     // 第一秒留给提示音，之后只转发实际通话。手动 ch3/ch4 与原设置同为双声道。
+                    guard !probe.waitingForSubmit else { return }
                     guard audioTime() - probe.started >= 1 else { return }
                     probe.received += 1
                     probe.peak = max(probe.peak, peak)

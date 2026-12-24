@@ -214,8 +214,15 @@ struct CarLifeAudioSmoke {
         let count = voice.frames.count
         precondition(!meter.testing && status.report.contains("未完成") && voice.frames.count == count)
         test(.start)
-        advance(to: 74)
+        for _ in 0..<3 {
+            let step = status.step!
+            advance(to: now + 9)
+            precondition(status.step == step && status.waitingForSubmit)
+            test(.submit(step))
+        }
+        advance(to: now + 9)
         precondition(status.waitingForSubmit)
+        precondition(meter.needsFreshOpen)
         session.audio(.ended(call))
         let commands = cmd.frames.count
         advance(to: 130)
