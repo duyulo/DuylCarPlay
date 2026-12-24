@@ -34,11 +34,6 @@ struct CarLifeAudioSmoke {
         try receive(98311, CarLifeProtoWriter().number(1, 1280).number(2, 720).number(3, 30).data)
         try receive(98313)
         precondition(session.authenticated && cmd.ids.contains(65538) && cmd.ids.contains(65544))
-        session.setPhoneCallState(.ringing)
-        precondition(cmd.ids.contains(65560) && cmd.ids.contains(65574))
-        session.setPhoneCallState(.active)
-        session.setPhoneCallState(.idle)
-        precondition(cmd.ids.contains(65557))
         var now = 0.0
         var pending: [() -> Void] = []
         session.audioTime = { now }
@@ -57,19 +52,21 @@ struct CarLifeAudioSmoke {
         session.audio(.started(song))
         session.audio(.pcm(song, packet, peak: 0))
         session.audio(.pcm(call, Data(count: 40), peak: 32))
-        precondition(music.ids == [196609, 196614] && voice.frames.isEmpty)
+        precondition(music.ids == [196609, 196614] && voice.ids == [327682, 327683])
         session.audio(.pcm(call, packet, peak: 257))
-        precondition(voice.ids == [327682, 327683, 327683])
+        precondition(voice.ids == [327682, 327683, 327683, 327683])
         let format = try CarLifeProto(parsing: voice.frames[0].payload)
         precondition(format.number(1) == 48_000 && format.number(2) == 1 && format.number(3) == 16)
-        precondition(voice.frames[1].payload.count == 3840 && voice.frames[2].payload.count == 160)
+        precondition(voice.frames[1].payload.count == 40 && voice.frames[2].payload.count == 3840 && voice.frames[3].payload.count == 160)
+        session.audio(.pcm(other, Data(count: 40), peak: 0))
+        precondition(prompt.ids == [262145, 262147])
         session.audio(.pcm(siri, packet, peak: 257))
         session.audio(.ended(siri))
         session.audio(.pcm(other, packet, peak: 257))
-        precondition(prompt.ids == [262145, 262147, 262147, 262147, 262147])
+        precondition(prompt.ids == [262145, 262147, 262147, 262147, 262147, 262147])
         now = 0.8
         session.audio(.pcm(other, Data(count: 2), peak: 0))
-        precondition(prompt.ids.last == 262146 && voice.frames.count == 3)
+        precondition(prompt.ids.last == 262146 && voice.frames.count == 4)
         let padded = prompt.frames.filter { $0.id == 262147 }.reduce(0) { $0 + $1.payload.count }
         precondition(padded == 16_384 && music.frames.count == 2)
         now = 1.9
@@ -157,13 +154,7 @@ struct CarLifeAudioSmoke {
         var status = CallProbeStatus(prompt: "")
         func test(_ action: CallProbeAction) { session.callTest(action) { status = $0 } }
         test(.start)
-        precondition(status.step == nil && status.prompt.contains("telephony"))
-        let speech = CarLifeAudioStream(type: 100, audioType: "speechrecognition", rate: 24_000,
-                                        channels: 1, plan: 2, overrideChannel: 0)
-        session.audio(.started(speech))
-        test(.start)
-        precondition(status.step == nil && status.prompt.contains("speechRecognition") && status.prompt.contains("telephony"))
-        session.audio(.ended(speech))
+        precondition(status.step == nil && status.prompt.contains("双向通话"))
         let meter = CallUplinkMeter()
         let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
                                       plan: 2, overrideChannel: 0, uplink: meter)

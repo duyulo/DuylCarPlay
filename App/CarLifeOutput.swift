@@ -9,11 +9,6 @@ import CommonCrypto
 import Security
 import Darwin
 
-/// Call state shared by the CallKit observer and both CarLife transports.
-enum CarLifeCallState: String {
-    case idle, ringing, dialing, active, ending
-}
-
 /// Sends the CarPlay picture to a head unit's CarLife app and takes its touches and keys back.
 ///
 /// Wire roles follow the OpenXPlay relay: CarWithin listens on seven TCP ports (one per CarLife
@@ -38,7 +33,6 @@ final class CarLifeOutput {
     private var queryReplies = 0
     private var discoveryErrorLogged = false
     private var timer: DispatchSourceTimer?
-    private var pendingPhoneCallState: CarLifeCallState = .idle
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -56,15 +50,6 @@ final class CarLifeOutput {
     /// 1.10.2: forward car-mic MODULE_STATUS trigger to session.
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
-    }
-
-    /// Publish a call state even before a telephony audio stream exists.
-    func setPhoneCallState(_ state: CarLifeCallState) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.pendingPhoneCallState = state
-            self.session?.setPhoneCallState(state)
-        }
     }
 
     func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
@@ -169,7 +154,6 @@ final class CarLifeOutput {
         session.scheduleAfter = { [weak self] delay, work in self?.queue.asyncAfter(deadline: .now() + delay) { work() } }
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife：\($0)") }
         session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
-        session.setPhoneCallState(pendingPhoneCallState)
         return session
     }
 
@@ -801,8 +785,6 @@ final class CarLifeSession {
     }
     private var openAudio: [AudioLane: OpenAudio] = [:]
     private var liveCall: CarLifeAudioStream?
-    private var liveSpeechRecognition: CarLifeAudioStream?
-    private var lastSpeechRecognitionAt: TimeInterval?
     private var callProbe: CallProbe?
     var audioTime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var musicHeld = false
@@ -817,7 +799,6 @@ final class CarLifeSession {
     /// 1.10.24: call lifecycle independent of mic lane/VR.
     private var callStateActive = false
     private var plan2CallActive = false  // 1.10.36 方案2通话态(不依赖callSchemeA)
-    private var phoneCallState: CarLifeCallState = .idle
     // 1.10.14: scheme snapshot at session creation (immutable
     // during handshake): 0=A 双席 type0, 1=B 谷歌 VR窗口.
     private let carMicScheme: Int = UserDefaults.standard.object(forKey: "duylCarMicScheme") as? Int == 0 ? 0 : 1  // 1.10.15 默认 B（实测命中）
@@ -1165,11 +1146,6 @@ final class CarLifeSession {
 
     private func established(reason: String) {
         authenticated = true
-        if phoneCallState != .idle, !callStateActive {
-            sendCallState(1)
-            callStateActive = true
-            log?("[PHONE-CALL] phoneNoticeReady=true notifiedPhoneCallState=\(phoneCallState.rawValue) sentPhoneCallEvent=true")
-        }
         onState?(CWL("CarLife：已与车机 {1} 建立会话（{2}）", [String(describing: peer), String(describing: reason)]))
     }
 
@@ -1200,30 +1176,7 @@ final class CarLifeSession {
         let payload = CarLifeProtoWriter().number(1, 1)
             .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, state).data).data
         send(1, 65574, payload)
-        log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B；sentPhoneCallEvent=true")
-    }
-
-    /// OpenXPlay observes the phone call independently of audio. Publish the
-    /// opening event for ringing/dialing/active and the closing event for
-    /// ending/idle; audio setup still controls the microphone lane separately.
-    func setPhoneCallState(_ state: CarLifeCallState) {
-        phoneCallState = state
-        log?("[PHONE-CALL] phoneCallState=\(state.rawValue) notifiedPhoneCallState=\(state.rawValue)")
-        guard active, authenticated else {
-            log?("[PHONE-CALL] phoneNoticeReady=false（等待 CarLife 认证后发送）")
-            return
-        }
-        let shouldOpen = state != .idle && state != .ending
-        if shouldOpen, !callStateActive {
-            sendCallState(1)
-            callStateActive = true
-            log?("[PHONE-CALL] sentPhoneCallEvent=true state=\(state.rawValue)")
-        } else if !shouldOpen, callStateActive {
-            sendCallState(0)
-            callStateActive = false
-            plan2CallActive = false
-            log?("[PHONE-CALL] sentPhoneCallEvent=true state=idle")
-        }
+        log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B")
     }
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         if callProbe != nil {
@@ -1412,20 +1365,8 @@ final class CarLifeSession {
                 update(CallProbeStatus(prompt: "请先连接有线 CarLife，等车机显示画面。"))
                 return
             }
-            guard let call = liveCall else {
-                let sawSpeechRecognition = liveSpeechRecognition != nil
-                    || lastSpeechRecognitionAt.map { audioTime() - $0 < 60 } == true
-                let prompt = sawSpeechRecognition
-                    ? "当前只看到 speechRecognition（语音识别），没有收到 telephony（电话下行）。请确认微信通话已接通、对方正在讲话；若仍是此提示，这次连接没有提供电话流。"
-                    : "没有收到 telephony（电话下行）流。请确认微信通话已接通、对方正在讲话，再点开始。"
-                let detail = sawSpeechRecognition
-                    ? "日志里车机麦克风有回传，只能证明上行采集正常；语音识别流不代表已收到对方通话声音。"
-                    : "请在实际通话中开始检测。若仍提示没有电话流，请分享运行日志。"
-                update(CallProbeStatus(prompt: prompt, detail: detail))
-                return
-            }
-            guard let meter = call.uplink, carMicOpen, plan2CallActive else {
-                update(CallProbeStatus(prompt: "收到电话流，但车机麦克风尚未就绪。请确认方案 2 与麦克风总开关已开，然后在接通通话时重试。"))
+            guard let call = liveCall, let meter = call.uplink, carMicOpen, plan2CallActive else {
+                update(CallProbeStatus(prompt: "还没有可检测的双向通话。请确认方案 2 和麦克风总开关已开，接通微信语音后回到这里再点开始。"))
                 return
             }
             guard call.lane == .voice, call.rate == 48_000, call.channels == 1 else {
@@ -1523,16 +1464,12 @@ final class CarLifeSession {
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 liveCall = stream
-            } else if stream.role == .voice {
-                liveSpeechRecognition = stream
-                lastSpeechRecognitionAt = audioTime()
             }
         case .ended(let stream):
             if stream.id == liveCall?.id {
                 finishProbe("通话流结束", restore: false)
                 liveCall = nil
             }
-            if stream.id == liveSpeechRecognition?.id { liveSpeechRecognition = nil }
             if openAudio[stream.lane]?.stream.id == stream.id { endAudio(stream.lane, reason: "拆流") }
         case let .pcm(stream, pcm, peak):
             if let probe = callProbe {
@@ -1580,14 +1517,18 @@ final class CarLifeSession {
         }
         let now = audioTime()
         let audible = stream.role == .media || peak > 32
+        // 外呼回铃和系统提示可能从极低电平开始。电话/提示流的首包
+        // 仍要建立对应 lane，不能因峰值门控把整段回铃丢掉；后续静音
+        // 仍由各 lane 的超时收尾。
+        let opensOnFirstPCM = stream.role == .telephony || stream.role == .alert || stream.role == .other
         if let current = openAudio[lane], current.stream.id != stream.id {
             // 自动模式不抢同一通道。手动/经典通话与音乐或提示共用 ch3/ch4 时让通话优先。
-            guard lane != .voice, audible, current.stream.role != .telephony,
+            guard lane != .voice, (audible || opensOnFirstPCM), current.stream.role != .telephony,
                   stream.role == .telephony || (lane == .music && current.stream.role == .media) else { return 0 }
             endAudio(lane, reason: "通话接管")
         }
         if openAudio[lane] == nil {
-            guard audible else { return 0 }
+            guard audible || opensOnFirstPCM else { return 0 }
             let format = CarLifeProtoWriter().number(1, Int64(stream.rate))
                 .number(2, Int64(stream.channels)).number(3, 16).data
             guard send(lane.rawValue, lane.messages.start, format) else { return 0 }
