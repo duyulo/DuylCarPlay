@@ -3000,7 +3000,7 @@ extension ReceiverViewController {
     }
 
     private func callTestManualRows() -> [SettingsRow] {
-        CallProbeCheck.allCases.flatMap { check in
+        CallProbeCheck.allCases.flatMap { check -> [SettingsRow] in
             let detail: () -> String? = { [weak self] in self?.callTestManualState(check) }
             return [
                 .action("\(check.title) · 记录正常", icon: ("checkmark.circle", .systemGreen), detail: detail) { [weak self] in
