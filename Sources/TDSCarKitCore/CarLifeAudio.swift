@@ -100,11 +100,77 @@ enum CallProbeMark: String {
     case cue, voice, uplink
 }
 
+enum CallProbeCheck: String, CaseIterable {
+    case incomingVoiceRing
+    case incomingVoiceUI
+    case incomingVoiceAccept
+    case incomingVoiceHookSwitch
+    case incomingVideoRing
+    case incomingVideoUI
+    case incomingVideoAccept
+    case incomingVideoHookSwitch
+    case incomingPhoneRing
+    case incomingPhoneUI
+    case incomingPhoneAccept
+    case incomingPhoneHookSwitch
+    case outgoingVoiceRing
+    case outgoingVoiceUI
+    case outgoingVoiceAccept
+    case outgoingVoiceHookSwitch
+    case outgoingVideoRing
+    case outgoingVideoUI
+    case outgoingVideoAccept
+    case outgoingVideoHookSwitch
+    case outgoingPhoneRing
+    case outgoingPhoneUI
+    case outgoingPhoneAccept
+    case outgoingPhoneHookSwitch
+    case postHangupInput
+    case postHangupMusic
+    case lockKeepAlive
+    case sessionStable
+
+    var title: String {
+        switch self {
+        case .incomingVoiceRing: return "微信语音来电：车机铃声"
+        case .incomingVoiceUI: return "微信语音来电：车机来电界面"
+        case .incomingVoiceAccept: return "微信语音来电：锁屏接听后双向通话"
+        case .incomingVoiceHookSwitch: return "微信语音来电：车机接听/挂断按键"
+        case .incomingVideoRing: return "微信视频来电：车机铃声"
+        case .incomingVideoUI: return "微信视频来电：车机来电界面"
+        case .incomingVideoAccept: return "微信视频来电：锁屏接听后双向通话"
+        case .incomingVideoHookSwitch: return "微信视频来电：车机接听/挂断按键"
+        case .incomingPhoneRing: return "手机号来电：车机铃声"
+        case .incomingPhoneUI: return "手机号来电：车机来电界面"
+        case .incomingPhoneAccept: return "手机号来电：锁屏接听后双向通话"
+        case .incomingPhoneHookSwitch: return "手机号来电：车机接听/挂断按键"
+        case .outgoingVoiceRing: return "车机外呼微信语音：对方回铃音"
+        case .outgoingVoiceUI: return "车机外呼微信语音：车机呼叫界面"
+        case .outgoingVoiceAccept: return "车机外呼微信语音：接通后双向通话"
+        case .outgoingVoiceHookSwitch: return "车机外呼微信语音：车机接听/挂断按键"
+        case .outgoingVideoRing: return "车机外呼微信视频：对方回铃音"
+        case .outgoingVideoUI: return "车机外呼微信视频：车机呼叫界面"
+        case .outgoingVideoAccept: return "车机外呼微信视频：接通后双向通话"
+        case .outgoingVideoHookSwitch: return "车机外呼微信视频：车机接听/挂断按键"
+        case .outgoingPhoneRing: return "车机外呼手机号：对方回铃音"
+        case .outgoingPhoneUI: return "车机外呼手机号：车机呼叫界面"
+        case .outgoingPhoneAccept: return "车机外呼手机号：接通后双向通话"
+        case .outgoingPhoneHookSwitch: return "车机外呼手机号：车机接听/挂断按键"
+        case .postHangupInput: return "挂断后：语音输入退出"
+        case .postHangupMusic: return "挂断后：音乐自动恢复"
+        case .lockKeepAlive: return "锁屏 10 分钟：CarLife 保持连接"
+        case .sessionStable: return "完整测试期间：CarLife 未断线"
+        }
+    }
+}
+
 enum CallProbeAction {
     case start, stop
+    case resetChecks
     case heard(UUID, voice: Bool)
     case mark(UUID, CallProbeMark)
     case submit(UUID)
+    case check(CallProbeCheck, passed: Bool)
 }
 
 struct CallProbeStatus {
@@ -113,4 +179,5 @@ struct CallProbeStatus {
     var detail = ""
     var report = ""
     var waitingForSubmit = false
+    var manualChecks: [String: Bool] = [:]
 }

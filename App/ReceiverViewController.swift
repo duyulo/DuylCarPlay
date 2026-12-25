@@ -78,6 +78,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var callTestStep: UUID?
     private var callTestWaitingForSubmit = false
     private var callTestReport = ""
+    private var callTestManualResults: [CallProbeCheck: Int] = [:]
     private var soundOutput: SoundOutput {
         // CarLife output: wired audio claims the CarPlay audio
         // resource (audioEnabled) so PCM reaches the app and is
@@ -2990,6 +2991,28 @@ extension ReceiverViewController {
         }
     }
 
+    private func callTestManualState(_ check: CallProbeCheck) -> String {
+        switch callTestManualResults[check] {
+        case 1: return "已记录：正常"
+        case 0: return "已记录：异常"
+        default: return "未记录"
+        }
+    }
+
+    private func callTestManualRows() -> [SettingsRow] {
+        CallProbeCheck.allCases.flatMap { check in
+            let detail: () -> String? = { [weak self] in self?.callTestManualState(check) }
+            return [
+                .action("\(check.title) · 记录正常", icon: ("checkmark.circle", .systemGreen), detail: detail) { [weak self] in
+                    self?.runCallTest(.check(check, passed: true))
+                },
+                .action("\(check.title) · 记录异常", icon: ("xmark.circle", .systemRed), detail: detail) { [weak self] in
+                    self?.runCallTest(.check(check, passed: false))
+                }
+            ]
+        }
+    }
+
     private func callTestPage() -> SettingsPageController {
         callTestPrompt.numberOfLines = 0
         callTestPrompt.font = .preferredFont(forTextStyle: .title3)
@@ -3006,7 +3029,7 @@ extension ReceiverViewController {
             } else {
                 callTestPrompt.text = "停车后接通微信语音。\n保持通话，回到这里点开始。"
             }
-            callTestDetail.text = "建议先播放音乐，再拨微信语音。请对方持续数数，记住听见你报的组号。每组先听两声提示音，再听人声，最后按屏幕提示说话。"
+            callTestDetail.text = "先完成下方人工清单：让对方依次拨微信语音、微信视频和手机号，再做三种车机外呼；每项都记录铃声、界面、接听按键和双方声音。然后保持微信语音接通，做六组协议检测；最后挂断并观察语音输入、音乐和锁屏保活。"
         }
         let controller = page(CWL("一通电话自动检测")) { [unowned self] in
             var controls: [SettingsRow]
@@ -3036,6 +3059,9 @@ extension ReceiverViewController {
                         self?.runCallTest(.start)
                     }
                 ]
+                controls.append(.action("清空人工记录并重新测试", icon: ("arrow.counterclockwise", .systemGray)) { [weak self] in
+                    self?.runCallTest(.resetChecks)
+                })
                 if !self.callTestReport.isEmpty {
                     controls.insert(.action("分享检测报告", icon: ("square.and.arrow.up", .systemBlue)) { [weak self] in
                         guard let self else { return }
@@ -3049,7 +3075,7 @@ extension ReceiverViewController {
             }
             let help: String
             if self.callTestStep == nil {
-                help = "方案 2 · 自动 ch5 · 麦克风开启。6 组覆盖 A/B × ch5/ch3/ch4。每组自动记录下行、车机麦回传、编码和静音收尾，并等待人工提交。"
+                help = "先按下方人工清单逐项实测并点“正常/异常”，再接通微信语音点开始。随后完成 A/B × ch5/ch3/ch4 六组；每组自动记录下行、车机麦回传、编码和静音收尾，并等待人工提交。"
             } else if self.callTestWaitingForSubmit {
                 help = "本组已结束。请按实际听感选择三项结果，再点「提交本组并进入下一组」；未提交不会进入下一组。"
             } else {
@@ -3058,6 +3084,7 @@ extension ReceiverViewController {
             return [
                 SettingsSection("现在请做", [.view(self.callTestPrompt)]),
                 SettingsSection(footer: help, controls),
+                SettingsSection("人工场景记录", footer: "来电、车机铃声/界面、车机接听按键、双向听感、挂断恢复、锁屏保活和完整会话均需按实测结果记录。未记录项目不会被当作正常。", self.callTestManualRows()),
                 SettingsSection(self.callTestStep == nil ? "说明与结果" : "实时数据", [.note(self.callTestDetail)])
             ]
         }
@@ -3066,18 +3093,28 @@ extension ReceiverViewController {
     }
 
     private func runCallTest(_ action: CallProbeAction) {
+        if case .resetChecks = action {
+            callTestReport = ""
+            callTestManualResults.removeAll()
+            (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+        }
         receiver.callTest(action) { [weak self] status in
             guard let self else { return }
             let changed = self.callTestStep != status.step
             let waitingChanged = self.callTestWaitingForSubmit != status.waitingForSubmit
+            let manual = status.manualChecks.reduce(into: [CallProbeCheck: Int]()) { result, item in
+                if let check = CallProbeCheck(rawValue: item.key) { result[check] = item.value ? 1 : 0 }
+            }
+            let manualChanged = self.callTestManualResults != manual
             self.callTestStep = status.step
             self.callTestWaitingForSubmit = status.waitingForSubmit
+            self.callTestManualResults = manual
             self.callTestPrompt.text = status.prompt
             self.callTestDetail.text = status.step == nil && status.report.isEmpty && !self.callTestReport.isEmpty
                 ? "这次尚未开始。分享按钮仍对应上一次的报告。" : status.detail
             if !status.report.isEmpty { self.callTestReport = status.report }
             else if status.step != nil { self.callTestReport = "" }
-            if changed || waitingChanged { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
+            if changed || waitingChanged || manualChanged { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
         }
     }
 

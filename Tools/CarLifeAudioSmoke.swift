@@ -153,6 +153,9 @@ struct CarLifeAudioSmoke {
         }
         var status = CallProbeStatus(prompt: "")
         func test(_ action: CallProbeAction) { session.callTest(action) { status = $0 } }
+        test(.resetChecks)
+        test(.check(.incomingVoiceRing, passed: false))
+        precondition(status.manualChecks[CallProbeCheck.incomingVoiceRing.rawValue] == false)
         test(.start)
         precondition(status.step == nil && status.prompt.contains("双向通话"))
         let meter = CallUplinkMeter()
@@ -200,12 +203,18 @@ struct CarLifeAudioSmoke {
         precondition(status.step == nil && !meter.testing && !meter.needsFreshOpen && status.prompt.contains("挂断"))
         precondition(lines.count == 6 && lines.allSatisfy { $0.contains("下行收包=1 峰值=4660") &&
             $0.contains("车机麦帧=1 编码包=2 有电平包=2 峰值=32768 补静音=1") && $0.contains("报组时有电平=1/采集=1") })
+        precondition(status.report.contains("人工场景检查：") &&
+            status.report.contains("微信语音来电：车机铃声=异常") &&
+            status.report.contains("微信视频来电：车机铃声=未记录"))
         precondition(lines[0].contains("提示音=听到") && lines[1].contains("人声=听到") && lines[2].contains("对方听到我=听到"))
         precondition(lines.filter { $0.contains("人声=听到") }.count == 1)
         precondition(cmd.frames.filter { $0.id == 65572 }.map(\.stamp) == [3, 0, 3])
         precondition(cmd.frames.filter { $0.id == 65571 }.map(\.stamp) == [3, 0])
         session.audio(.pcm(call, mono, peak: 4660))
         precondition(voice.frames.last?.payload == mono)
+
+        test(.check(.incomingVoiceRing, passed: true))
+        precondition(status.report.contains("微信语音来电：车机铃声=正常"))
 
         test(.start)
         advance(to: 65)

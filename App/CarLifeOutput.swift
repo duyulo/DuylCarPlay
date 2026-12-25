@@ -638,10 +638,13 @@ private final class CallProbe {
     var summary: [String] = []
     var relayMic: Bool { index >= 3 }
     var title: String { "第\(index + 1)组 \(relayMic ? "B" : "A") · ch\(source.lane.rawValue)" }
+    let manualChecks: () -> [String: Bool]
 
-    init(meter: CallUplinkMeter, update: @escaping (CallProbeStatus) -> Void) {
+    init(meter: CallUplinkMeter, update: @escaping (CallProbeStatus) -> Void,
+         manualChecks: @escaping () -> [String: Bool]) {
         self.meter = meter
         self.update = update
+        self.manualChecks = manualChecks
     }
 
     /// 低音量双音仅发给车机，不注入麦克风、不调用 iOS 播放器；与真人下行分开计数。
@@ -676,7 +679,8 @@ private final class CallProbe {
             prompt: waitingForSubmit
                 ? "\(title)  /  共6组  ·  已结束\n\(instruction)"
                 : "\(title)  /  共6组  ·  \(max(0, Self.seconds - elapsed)) 秒\n\(instruction)",
-            detail: detail, waitingForSubmit: waitingForSubmit))
+            detail: detail, waitingForSubmit: waitingForSubmit,
+            manualChecks: manualChecks()))
     }
 
     func finishStep(partial: Bool, log: ((String) -> Void)?) {
@@ -795,6 +799,8 @@ final class CarLifeSession {
     private var openAudio: [AudioLane: OpenAudio] = [:]
     private var liveCall: CarLifeAudioStream?
     private var callProbe: CallProbe?
+    private var manualChecks: [CallProbeCheck: Bool] = [:]
+    private var lastCallProbeBaseReport = ""
     var audioTime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var musicHeld = false
     private var audioDropped = 0
@@ -1365,8 +1371,39 @@ final class CarLifeSession {
 
     // MARK: 有线通话检测（只由用户在已接通的电话中显式启动）
 
+    private func manualCheckValues() -> [String: Bool] {
+        manualChecks.reduce(into: [String: Bool]()) { result, item in
+            result[item.key.rawValue] = item.value
+        }
+    }
+
+    private func manualCheckLines() -> [String] {
+        CallProbeCheck.allCases.map { check in
+            let result = manualChecks[check].map { $0 ? "正常" : "异常" } ?? "未记录"
+            return "\(check.title)=\(result)"
+        }
+    }
+
+    private func reportWithManualChecks(_ base: String) -> String {
+        ([base, "人工场景检查："] + manualCheckLines()).joined(separator: "\n")
+    }
+
+    private func manualCheckSummary() -> String {
+        let marked = CallProbeCheck.allCases.compactMap { check -> String? in
+            guard let passed = manualChecks[check] else { return nil }
+            return "\(check.title)：\(passed ? "正常" : "异常")"
+        }
+        return marked.isEmpty ? "人工场景尚未记录" : marked.joined(separator: "\n")
+    }
+
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
         switch action {
+        case .resetChecks:
+            guard callProbe == nil else { return }
+            manualChecks.removeAll()
+            lastCallProbeBaseReport = ""
+            update(CallProbeStatus(prompt: "人工场景已清空，请按清单逐项测试并记录。",
+                                   detail: manualCheckSummary(), manualChecks: manualCheckValues()))
         case .start:
             guard callProbe == nil else { return }
             guard active, authenticated, scheduleAfter != nil,
@@ -1382,8 +1419,12 @@ final class CarLifeSession {
                 update(CallProbeStatus(prompt: "当前是 ch\(call.lane.rawValue) · \(call.rate)Hz/\(call.channels)声道。请将通话下行选「自动」，重新接通微信语音（48k 单声道）。"))
                 return
             }
+            // 首轮允许先填人工清单；已有上一轮报告时，开始新轮次先丢弃旧结果。
+            if !lastCallProbeBaseReport.isEmpty { manualChecks.removeAll() }
             if openAudio[call.lane]?.stream.id == call.id { endAudio(call.lane, reason: "开始检测") }
-            let probe = CallProbe(meter: meter, update: update)
+            lastCallProbeBaseReport = ""
+            let probe = CallProbe(meter: meter, update: update,
+                                  manualChecks: { [weak self] in self?.manualCheckValues() ?? [:] })
             callProbe = probe
             beginProbeStep(probe)
         case .heard(let step, let voice):
@@ -1411,6 +1452,18 @@ final class CarLifeSession {
             } else {
                 probe.index += 1
                 beginProbeStep(probe)
+            }
+        case .check(let check, let passed):
+            manualChecks[check] = passed
+            let values = manualCheckValues()
+            if let probe = callProbe {
+                probe.show(elapsed: min(CallProbe.seconds, Int(audioTime() - probe.started)),
+                           waitingForSubmit: probe.waitingForSubmit)
+            } else {
+                let report = lastCallProbeBaseReport.isEmpty ? "" : reportWithManualChecks(lastCallProbeBaseReport)
+                update(CallProbeStatus(prompt: "已记录：\(check.title) = \(passed ? "正常" : "异常")",
+                                       detail: manualCheckSummary(), report: report,
+                                       manualChecks: values))
             }
         case .stop:
             finishProbe("手动停止", restore: true)
@@ -1476,9 +1529,12 @@ final class CarLifeSession {
             }
         }
         let info = "A：原方案 2；B：公开开关麦帧对照（仅 type 0）。ch5 单声道，ch3/ch4 双声道，均为 48kHz。\n有电平包：编码前峰值 ≥256/32768 的 20ms 采集包。送车机是写入统计，不代表扬声器出声。"
-        let report = (["DuylCarPlay · 有线通话检测 · \(Date())", reason, info] + probe.results).joined(separator: "\n")
+        let baseReport = (["DuylCarPlay · 有线通话检测 · \(Date())", reason, info] + probe.results).joined(separator: "\n")
+        lastCallProbeBaseReport = baseReport
+        let report = reportWithManualChecks(baseReport)
         let prompt = reason == "检测完成" ? "检测完成，请挂断。等 5 秒，看仪表是否退出语音输入、音乐是否恢复。问对方听到了哪几组，再分享报告。" : "\(reason)，已停止。可分享已有数据。"
-        probe.update(CallProbeStatus(prompt: prompt, detail: probe.summary.joined(separator: "\n"), report: report))
+        probe.update(CallProbeStatus(prompt: prompt, detail: probe.summary.joined(separator: "\n"), report: report,
+                                     manualChecks: manualCheckValues()))
         log?("[通话检测] \(reason) · \(probe.results.count) 组记录")
     }
 
