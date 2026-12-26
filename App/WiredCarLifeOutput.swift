@@ -27,6 +27,8 @@ final class WiredCarLifeOutput: NSObject {
     private var generation = UUID()
     private var session: CarLifeSession?
     private var callObserver: CXCallObserver?
+    private var pendingPhoneActivity = false
+    private var callKitObserved = false
     private let feeder = CarLifeVideoFeeder()
     private var eaSession: EASession?
     private var accessory: EAAccessory?
@@ -88,6 +90,10 @@ final class WiredCarLifeOutput: NSObject {
         queue.async { [weak self] in self?.session?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState) }
     }
 
+    func setCarMicFallback(meter: CallUplinkMeter?) {
+        queue.async { [weak self] in self?.session?.setCarMicFallback(meter: meter) }
+    }
+
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
         queue.async { [weak self] in
             guard let session = self?.session else {
@@ -103,6 +109,14 @@ final class WiredCarLifeOutput: NSObject {
                 return
             }
             session.callTest(action) { status in DispatchQueue.main.async { update(status) } }
+        }
+    }
+
+    func setPhoneActivity(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPhoneActivity = active
+            self.session?.setPhoneActivity(active)
         }
     }
 
@@ -285,6 +299,7 @@ final class WiredCarLifeOutput: NSObject {
         session.onKeyframeRequest = { [weak self] in self?.onKeyframeRequest?("CarLife 有线：\($0)") }
         session.onCarMicPCM = { [weak self] data, channel, id in self?.onCarMicPCM?(data, channel, id) }
         self.session = session
+        session.setPhoneActivity(pendingPhoneActivity)
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 4, 5, 6] { session.attach(EALink(channel: channel, owner: self)) } // +ch4 TTS (1.8.9), +ch5 VR mic (1.9.9)
@@ -609,6 +624,7 @@ extension WiredCarLifeOutput: CXCallObserverDelegate {
     // 和有线收发共用串行队列。只读取状态，不保存来电标识或联系人。
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         guard running, self.callObserver === callObserver else { return }
+        callKitObserved = true
         let others = callObserver.calls.filter { $0.uuid != call.uuid }
         updatePhoneState(others + [call])
     }
@@ -616,11 +632,13 @@ extension WiredCarLifeOutput: CXCallObserverDelegate {
     private func updatePhoneState(_ calls: [CXCall]) {
         let active = calls.filter { !$0.hasEnded }
         if active.contains(where: { !$0.hasConnected && !$0.isOutgoing }) {
-            session?.setPhoneState(.incoming)
+            session?.setPhoneStateFromCallKit(.incoming)
         } else if active.contains(where: { !$0.hasConnected && $0.isOutgoing }) {
-            session?.setPhoneState(.dialing)
+            session?.setPhoneStateFromCallKit(.dialing)
         } else {
-            session?.setPhoneState(active.isEmpty ? .idle : .connected)
+            if !active.isEmpty || callKitObserved {
+                session?.setPhoneStateFromCallKit(active.isEmpty ? .idle : .connected)
+            }
         }
     }
 }

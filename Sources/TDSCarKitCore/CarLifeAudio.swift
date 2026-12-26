@@ -195,6 +195,14 @@ enum CallProbeAction {
     case check(CallProbeCheck, passed: Bool)
 }
 
+/// 有限次 B 路径重开后仍停流，改用本次电话持续捕获验证过的 A 控制。
+enum CallMicRecoveryPolicy {
+    static func shouldFallbackToLegacy(recoveryCompleted: Bool, fallbackAlreadyRequested: Bool,
+                                       secondsWithoutFramesAfterRecovery: TimeInterval) -> Bool {
+        recoveryCompleted && !fallbackAlreadyRequested && secondsWithoutFramesAfterRecovery >= 2
+    }
+}
+
 struct CallProbeStatus {
     var step: UUID?
     var prompt: String

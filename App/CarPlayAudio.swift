@@ -772,8 +772,11 @@ final class NativeMicrophone {
     /// 1.10.8: set by NativeReceiver; ch1 65572 open /
     /// 65571 close around the uplink window (三方定版).
     static var carMicOpen: ((Bool, Bool, Bool) -> Void)?  // (open, isCall, preserveCallState)
+    static var carMicFallback: ((CallUplinkMeter?) -> Void)?
     private var carMicIsOpen = false
     private var carMicResent = false
+    private var carRecoveryCompletedAt: TimeInterval?
+    private var carLegacyFallbackRequested = false
     // 1.10.16 telephony fix: the iPhone tore the telephony
     // uplink down ~40 ms after SETUP (real-car log 22:17:51,
     // Opus 48k, 0 real packets) while speechRecognition 24k
@@ -966,6 +969,7 @@ final class NativeMicrophone {
         packetsAtComboStart = sentPackets
         hitMarked = false
         comboPeak = 0; windowPeak = 0; windowStartedAt = ProcessInfo.processInfo.systemUptime; tapBuffers = 0; tapDropped = 0; converterOutFrames = 0
+        carRecoveryCompletedAt = nil; carLegacyFallbackRequested = false
         markStep("组合开始（\(combo.label)）")
         onLog?("麦克风组合开始：「\(combo.label)」（\(comboIndex + 1)/\(combos.count)）")
         DispatchQueue.main.async { self.onState?(false, "组合「\(self.combo.label)」测试中") }
@@ -1170,6 +1174,15 @@ final class NativeMicrophone {
                 let nowStall = ProcessInfo.processInfo.systemUptime
                 let lastFrame = self.carFrames > 0 ? self.lastCarFrameAt : self.carOpenedAt
                 let stall = nowStall - lastFrame
+                if let recoveryAt = self.carRecoveryCompletedAt,
+                   CallMicRecoveryPolicy.shouldFallbackToLegacy(
+                    recoveryCompleted: true, fallbackAlreadyRequested: self.carLegacyFallbackRequested,
+                    secondsWithoutFramesAfterRecovery: nowStall - max(lastFrame, recoveryAt)) {
+                    self.carLegacyFallbackRequested = true
+                    self.onLog?("[CALL-TX] B 型 ch5 一次关开仍未持续回传，切换到本次实车 A 控制，保留电话下行")
+                    Self.carMicFallback?(self.callMeter)
+                    return
+                }
                 if stall >= 1.0, !self.carSuspectLogged {
                     self.carSuspectLogged = true
                     self.onLog?("[CALL-TX] ch5 通道 suspect：\(String(format: "%.1f", stall))s 无 ch5 帧（已收 \(self.carFrames) 帧），不作健康通道复用")
@@ -1183,6 +1196,7 @@ final class NativeMicrophone {
                               self.state == .starting || self.state == .capturing,
                               self.carMicIsOpen else { return }
                         if let recoveryLease, Self.endCarMicRecovery(ownerID: self.ownerID, lease: recoveryLease, isCall: self.isCall, isValid: { self.canMutateSession }) {
+                            self.carRecoveryCompletedAt = ProcessInfo.processInfo.systemUptime
                             self.onLog?("[CALL-TX] ch5 停流有界恢复：已重开 65572，观察 ch5 是否恢复")
                         }
                     }

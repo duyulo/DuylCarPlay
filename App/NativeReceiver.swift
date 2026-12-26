@@ -77,6 +77,9 @@ final class NativeReceiver {
         NativeMicrophone.carMicOpen = { [weak self] open, isCall, preserve in
             self?.setCarMicOpen(open, isCall: isCall, preserveCallState: preserve)
         }
+        NativeMicrophone.carMicFallback = { [weak self] meter in
+            self?.wiredCarLife.setCarMicFallback(meter: meter)
+        }
         MicAutoTester.carMicOpen = NativeMicrophone.carMicOpen
         let listening = onListening
         queue.async { [weak self] in
@@ -580,6 +583,19 @@ final class NativeReceiver {
                     }
                 }
                 if type == "modesChanged", let params = command["params"] as? [String: Any] {
+                    let modes = (params["modes"] as? [String: Any]) ?? params
+                    var phoneActivity: Bool?
+                    for state in modes["appStates"] as? [[String: Any]] ?? [] {
+                        guard let app = (state["appStateID"] as? NSNumber)?.intValue,
+                              app == 2,
+                              let entity = (state["entity"] as? NSNumber)?.intValue,
+                              (0...2).contains(entity) else { continue }
+                        phoneActivity = entity == 1
+                    }
+                    if let phoneActivity {
+                        log("[CALL-STATE] modesChanged appStateID=2 电话占用=\(phoneActivity)")
+                        wiredCarLife.setPhoneActivity(phoneActivity)
+                    }
                     for resource in params["resources"] as? [[String: Any]] ?? [] {
                         // 1.10.20 modesChanged通话实体判别日志
                         let fields = ["resourceID", "entity", "permanentEntity", "transferType", "transferPriority", "takeConstraint", "borrowConstraint", "unborrowConstraint"].compactMap { key -> String? in

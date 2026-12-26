@@ -854,6 +854,8 @@ final class CarLifeSession {
     private var sentPhoneEvent: PhoneState?
     private var phoneNoticeReady = false
     private var phoneNotificationsEnabled = false
+    private var phoneCallKitObserved = false
+    private var carMicFallbackA = false
     private var phoneTimeline: [String] = []
     private var ringingBytes = 0, ringingPeak = 0
     /// 1.10.24: call lifecycle independent of mic lane/VR.
@@ -1273,6 +1275,19 @@ final class CarLifeSession {
         flushPhoneNotice()
     }
 
+    func setPhoneStateFromCallKit(_ state: PhoneState) {
+        phoneCallKitObserved = true
+        setPhoneState(state)
+    }
+
+    /// modesChanged 只证明电话资源被手机占用，不区分来电或外呼。
+    func setPhoneActivity(_ active: Bool) {
+        guard wired, !phoneCallKitObserved else { return }
+        if active, phoneState == .idle { setPhoneState(.connected) }
+        else if !active, phoneState == .connected { setPhoneState(.idle) }
+        log?("[电话通知] modesChanged 只报告电话占用=\(active)，不推断来电/回铃")
+    }
+
     private func flushPhoneNotice() {
         guard wired, active, authenticated, phoneNoticeReady, phoneNotificationsEnabled,
               phoneState != notifiedPhoneState || sentPhoneEvent != nil else { return }
@@ -1303,6 +1318,17 @@ final class CarLifeSession {
         } else {
             applyCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState)
         }
+    }
+
+    func setCarMicFallback(meter: CallUplinkMeter?) {
+        guard let meter, let activeMeter = liveCall?.uplink,
+              wired, activeMeter === meter, !carMicFallbackA,
+              streamMic, carMicOpen else { return }
+        _ = applyStreamMic(false, isCall: true, preserveCallState: true)
+        streamMic = false
+        carMicFallbackA = true
+        applyCarMicOpen(true, isCall: true, preserveCallState: true)
+        log?("[CALL-TX] 自动回退 A 完成：ch3 通话下行未切换")
     }
 
     @discardableResult
@@ -1744,6 +1770,7 @@ final class CarLifeSession {
             if stream.role == .media { musicHeld = false }
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
+                carMicFallbackA = false
                 liveCall = stream
                 callBeganAt = audioTime()
                 callFirstMicCount = carMicFramesSeen
@@ -1764,7 +1791,13 @@ final class CarLifeSession {
             if let probe = callProbe {
                 if stream.id == liveCall?.id {
                     // 第一秒留给提示音，之后只转发实际通话。手动 ch3/ch4 与原设置同为双声道。
-                    guard !probe.waitingForSubmit else { return }
+                    if probe.waitingForSubmit {
+                        // 等待人工选择时冻结本组统计，但继续送出真实通话下行。
+                        let written = audioPacket(stream, pcm, peak: peak)
+                        callDownBytes += written
+                        callDownPeak = max(callDownPeak, peak)
+                        return
+                    }
                     guard audioTime() - probe.started >= 1 else { return }
                     probe.received += 1
                     probe.peak = max(probe.peak, peak)

@@ -361,6 +361,7 @@ struct CarLifeAudioSmoke {
             session.audio(.pcm(call, input, peak: 4660))
             precondition(link.frames.count == start)
             advance(to: base + 0.5)
+            FileHandle.standardError.write(Data("probe wired=\(wired) group=\(i + 1) frames=\(link.frames.count) start=\(start)\n".utf8))
             let format = try CarLifeProto(parsing: link.frames[start].payload)
             let channels = link.channel == 5 ? 1 : 2
             precondition(format.number(1) == 48_000 && format.number(2) == Int64(channels))
