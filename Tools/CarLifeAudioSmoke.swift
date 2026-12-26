@@ -200,6 +200,32 @@ struct CarLifeAudioSmoke {
         print("PASS: wired incoming, dialing, connected, idle, keys, prompt priority, quiet ringback")
     }
 
+    /*
+    static func testPhoneNotificationFallback() throws {
+        let session = CarLifeSession(peer: "legacy-phone", width: 1280, height: 720, maxFPS: 30, wired: true)
+        let cmd = AudioTestLink(1)
+        for link in [cmd, AudioTestLink(2), AudioTestLink(3), AudioTestLink(4), AudioTestLink(5), AudioTestLink(6)] { session.attach(link) }
+        try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
+        try session.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data()))
+        try session.receive(CarLifeMessage(channel: 1, id: 98313, payload: Data()))
+        try session.receive(CarLifeMessage(channel: 1, id: 0x26, payload: Data()))
+        session.setPhoneActivity(true)
+        let meter = CallUplinkMeter()
+        let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1, plan: 2, overrideChannel: 0, uplink: meter, wired: true)
+        session.audio(.started(call)); session.setPhoneActivity(true)
+        precondition(cmd.ids == [65560, 65574] && cmd.frames.map(\.stamp) == [0, 3])
+        session.setPhoneActivity(false); precondition(cmd.ids == [65560, 65574])
+        session.audio(.ended(call)); precondition(cmd.ids == [65560, 65574, 65557, 65574])
+        precondition(Array(cmd.frames.suffix(2)).map(\.stamp) == [3, 3]); session.close(reason: "无 CallKit 兜底结束")
+        let callKit = CarLifeSession(peer: "callkit-phone", width: 1280, height: 720, maxFPS: 30, wired: true); let kitCmd = AudioTestLink(1)
+        for link in [kitCmd, AudioTestLink(2), AudioTestLink(3), AudioTestLink(4), AudioTestLink(5), AudioTestLink(6)] { callKit.attach(link) }
+        try callKit.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0]))); try callKit.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data())); try callKit.receive(CarLifeMessage(channel: 1, id: 98313, payload: Data()))
+        try callKit.receive(CarLifeMessage(channel: 1, id: 0x26, payload: Data()))
+        callKit.setPhoneStateFromCallKit(.incoming); precondition(kitCmd.ids == [65559, 65574] && !kitCmd.ids.contains(65560)); callKit.close(reason: "CallKit 通知回归")
+        print("PASS: no-CallKit 1.10.26 fallback, dedupe and CallKit 464 priority")
+    }
+
+    */
     static func testProjectionRecovery() {
         // 重放 08:50:59 的事件关闭。以事件和媒体数据为准，不以 USB 心跳判断投屏正常。
         let check = ProjectionRecovery.check

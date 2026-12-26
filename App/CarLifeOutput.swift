@@ -855,6 +855,10 @@ final class CarLifeSession {
     private var phoneNoticeReady = false
     private var phoneNotificationsEnabled = false
     private var phoneCallKitObserved = false
+    // 微信来电常不发布 CallKit；无系统状态时沿用 1.10.26 的电话双帧。
+    private var phoneActivityActive = false
+    private var legacyPhoneActive = false
+    private var legacyPhoneNotified: Int64?
     private var carMicFallbackA = false
     private var phoneTimeline: [String] = []
     private var ringingBytes = 0, ringingPeak = 0
@@ -941,6 +945,7 @@ final class CarLifeSession {
                 streaming = false; waitingForKeyframe = true
                 phoneNoticeReady = false
                 notifiedPhoneState = .idle; sentPhoneEvent = nil
+                phoneActivityActive = false; legacyPhoneActive = false; legacyPhoneNotified = nil
                 lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
                 finishProbe("车机重新握手", restore: false)
                 openAudio.removeAll(); musicHeld = false
@@ -1102,6 +1107,7 @@ final class CarLifeSession {
             streaming = true; waitingForKeyframe = true
             phoneNoticeReady = true
             flushPhoneNotice()
+            flushLegacyPhoneNotice()
             streamingSince = .now(); lastVideoFrameAt = .now()
             lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
             lastStallKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
@@ -1276,16 +1282,46 @@ final class CarLifeSession {
     }
 
     func setPhoneStateFromCallKit(_ state: PhoneState) {
+        if legacyPhoneNotified == 1 {
+            legacyPhoneActive = false
+            let wasObserved = phoneCallKitObserved
+            phoneCallKitObserved = false
+            flushLegacyPhoneNotice()
+            phoneCallKitObserved = wasObserved
+        }
         phoneCallKitObserved = true
+        legacyPhoneActive = false
+        legacyPhoneNotified = nil
         setPhoneState(state)
     }
 
-    /// modesChanged 只证明电话资源被手机占用，不区分来电或外呼。
+    private func flushLegacyPhoneNotice() {
+        guard wired, active, authenticated, phoneNoticeReady, !phoneCallKitObserved else { return }
+        if legacyPhoneActive, !phoneNotificationsEnabled {
+            let defaults = UserDefaults.standard
+            phoneNotificationsEnabled = (defaults.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 &&
+                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? true)
+        }
+        guard phoneNotificationsEnabled else { return }
+        let desired: Int64 = legacyPhoneActive ? 1 : 0
+        if desired == 0, legacyPhoneNotified != 1 { return }
+        guard legacyPhoneNotified != desired else { return }
+        sendCallState(desired)
+        legacyPhoneNotified = desired
+        log?("[电话通知] 无 CallKit 兜底 \(legacyPhoneActive ? "开始" : "结束")：1.10.26 双帧")
+    }
+
+    /// modesChanged 只证明电话资源被手机占用；无 CallKit 时按 1.10.26 触发电话双帧。
     func setPhoneActivity(_ active: Bool) {
-        guard wired, !phoneCallKitObserved else { return }
-        if active, phoneState == .idle { setPhoneState(.connected) }
-        else if !active, phoneState == .connected { setPhoneState(.idle) }
-        log?("[电话通知] modesChanged 只报告电话占用=\(active)，不推断来电/回铃")
+        guard wired else { return }
+        phoneActivityActive = active
+        legacyPhoneActive = phoneActivityActive || liveCall != nil
+        if phoneCallKitObserved {
+            log?("[电话通知] modesChanged 电话占用=\(active)，CallKit 优先")
+        } else {
+            flushLegacyPhoneNotice()
+            log?("[电话通知] modesChanged 电话占用=\(active)，无 CallKit 走 1.10.26 兜底")
+        }
     }
 
     private func flushPhoneNotice() {
@@ -1772,6 +1808,10 @@ final class CarLifeSession {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 carMicFallbackA = false
                 liveCall = stream
+                if !phoneCallKitObserved {
+                    legacyPhoneActive = true
+                    flushLegacyPhoneNotice()
+                }
                 callBeganAt = audioTime()
                 callFirstMicCount = carMicFramesSeen
                 callLastMicAt = nil; callLongestGap = 0
@@ -1785,6 +1825,10 @@ final class CarLifeSession {
                 log?("[通话实况] \(lastCallSummary)")
                 lastCallEndedAt = audioTime()
                 liveCall = nil
+                if !phoneCallKitObserved {
+                    legacyPhoneActive = phoneActivityActive
+                    flushLegacyPhoneNotice()
+                }
             }
             if openAudio[stream.lane]?.stream.id == stream.id { endAudio(stream.lane, reason: "拆流") }
         case let .pcm(stream, pcm, peak):
@@ -1939,6 +1983,7 @@ final class CarLifeSession {
     func tick() {
         guard active, profile != nil else { return }
         if phoneState != notifiedPhoneState || sentPhoneEvent != nil { flushPhoneNotice() }
+        flushLegacyPhoneNotice()
         // MD_INFO goes out in the start batch right after MATCH (1.5.0);
         // tick only handles heartbeat/keyframe refresh.
         let now = DispatchTime.now().uptimeNanoseconds
