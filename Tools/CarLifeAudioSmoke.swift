@@ -190,7 +190,7 @@ struct CarLifeAudioSmoke {
         session.setPhoneState(.connected)
         session.setPhoneState(.idle)
         let notices = Array(cmd.frames.dropFirst(start))
-        precondition(notices.map(\.id) == [65559, 65574, 65574, 65574, 65558, 65574, 65557, 65574, 65574, 65558, 65574])
+        precondition(notices.map(\.id) == [65559, 65574, 65574, 65574, 65558, 65574, 65563, 65574, 65557, 65574, 65574, 65558, 65574, 65563, 65574])
         precondition(notices.allSatisfy { $0.stamp == 3 })
         let states = notices.filter { $0.id == 65574 && $0.payload.count == 8 }.map(\.payload)
         precondition(states == [1, 3, 0, 2, 3, 0].map { Data([8, 1, 18, 4, 8, 1, 16, UInt8($0)]) })
