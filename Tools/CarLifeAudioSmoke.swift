@@ -127,10 +127,91 @@ struct CarLifeAudioSmoke {
         precondition(music.ids.suffix(2) == [196609, 196614])
         session.close(reason: "测试结束")
         precondition(music.ids.last == 196610)
+        try testPhoneNotices()
+        testProjectionRecovery()
         try testWiredCall()
         try testProbe(wired: false)
         try testProbe(wired: true)
         print("PASS: CarLife handshake, role lanes, PCM, silence, teardown, mic, VR, focus, manual ch3/ch4")
+    }
+
+    /// 校验车机真正收到的指令和模块载荷。来电可以早于 USB 就绪和音频建流。
+    static func testPhoneNotices() throws {
+        let session = CarLifeSession(peer: "phone", width: 1280, height: 720, maxFPS: 30, wired: true)
+        let cmd = AudioTestLink(1), prompt = AudioTestLink(4)
+        for link in [cmd, AudioTestLink(2), AudioTestLink(3), prompt, AudioTestLink(5), AudioTestLink(6)] {
+            session.attach(link)
+        }
+        var keys: [CarPlayControl] = []
+        session.onControl = { keys.append($0) }
+        session.setPhoneState(.incoming)
+        precondition(cmd.frames.isEmpty)
+        try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
+        try session.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data()))
+        precondition(!cmd.ids.contains(65559))
+        let start = cmd.frames.count
+        try session.receive(CarLifeMessage(channel: 1, id: 98313, payload: Data()))
+        session.setPhoneState(.incoming)
+        precondition(Array(cmd.ids.dropFirst(start)) == [65559, 65574])
+        try session.receive(CarLifeMessage(channel: 1, id: 0x26, payload: Data()))
+        let modules = try CarLifeProto(parsing: cmd.frames.last!.payload).messages(2)
+        precondition(modules.contains { $0.number(1) == 1 && $0.number(2) == 1 })
+        let other = CarLifeAudioStream(type: 101, audioType: "default", rate: 48_000, channels: 1,
+                                       plan: 2, overrideChannel: 0, wired: true)
+        let alert = CarLifeAudioStream(type: 100, audioType: "alert", rate: 48_000, channels: 1,
+                                       plan: 2, overrideChannel: 0, wired: true)
+        session.audio(.pcm(other, Data(count: 80), peak: 0))
+        session.audio(.pcm(alert, Data([1, 0]), peak: 1))
+        precondition(prompt.frames.last?.payload == Data([1, 0]))
+        session.audio(.ended(alert))
+        try session.receive(CarLifeMessage(channel: 6, id: 425992, payload: Data([8, 2])))
+        session.setPhoneState(.connected)
+        session.setPhoneState(.connected)
+        try session.receive(CarLifeMessage(channel: 6, id: 425992, payload: Data([8, 3])))
+        // 用户实车确认 Duyl 的方向盘有效；保留原按键、媒体及电话切换行为。
+        for code: UInt8 in [14, 15, 16, 20, 21, 22, 33, 17, 18] {
+            try session.receive(CarLifeMessage(channel: 6, id: 425992, payload: Data([8, code])))
+        }
+        precondition(keys == [.hookSwitch, .hookSwitch, .back, .previous, .next, .select, .knobPrevious, .knobNext, .siri])
+        session.setPhoneState(.idle)
+        session.setPhoneState(.dialing)
+        var now = 0.0
+        session.audioTime = { now }
+        let before = prompt.frames.count
+        for i in 0..<150 {
+            now = Double(i) / 50
+            session.audio(.pcm(other, Data(count: 40), peak: 0))
+        }
+        session.audio(.pcm(other, Data([5, 0]), peak: 5))
+        precondition(prompt.frames.dropFirst(before).filter { $0.id == 262145 }.count == 1)
+        precondition(prompt.frames.last?.payload == Data([5, 0]))
+        session.audio(.ended(other))
+        session.setPhoneState(.connected)
+        session.setPhoneState(.idle)
+        let notices = Array(cmd.frames.dropFirst(start))
+        precondition(notices.map(\.id) == [65559, 65574, 65574, 65574, 65558, 65574, 65557, 65574, 65574, 65558, 65574])
+        precondition(notices.allSatisfy { $0.stamp == 3 })
+        let states = notices.filter { $0.id == 65574 && $0.payload.count == 8 }.map(\.payload)
+        precondition(states == [1, 3, 0, 2, 3, 0].map { Data([8, 1, 18, 4, 8, 1, 16, UInt8($0)]) })
+        session.callTest(.inspect) { status in
+            precondition(status.detail.contains("dialing 等待期非音乐下行写入 6002B"))
+        }
+        session.close(reason: "电话通知结束")
+        print("PASS: wired incoming, dialing, connected, idle, keys, prompt priority, quiet ringback")
+    }
+
+    static func testProjectionRecovery() {
+        // 重放 08:50:59 的事件关闭。以事件和媒体数据为准，不以 USB 心跳判断投屏正常。
+        let check = ProjectionRecovery.check
+        precondition(check(2, false, false, false, false, false, false) == .reconnect)
+        precondition(check(2, true, false, false, false, false, false) == .healthy)
+        precondition(check(2, false, false, false, true, false, false) == .wait)
+        precondition(check(10, false, false, true, true, false, false) == .reconnect)
+        precondition(check(2, true, true, false, true, false, false) == .healthy)
+        precondition(check(2, true, true, false, false, false, false) == .reconnect)
+        precondition(check(420, false, false, false, false, true, true) == .wait)
+        precondition(check(422, false, false, false, false, true, false) == .reconnect)
+        print("PASS: channel loss, stalled projection, recovered feedback and live call protection")
     }
 
     /// 重放语音转电话、连续静音、停包、重开和挂断。实况读取不应发任何车机控制。

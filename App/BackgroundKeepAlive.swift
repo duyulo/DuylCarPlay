@@ -1,6 +1,7 @@
 import AVFoundation
 #if os(iOS)
 import UIKit
+import CallKit
 #endif
 
 /// Keeps CarWithin running after the user leaves the app or locks the phone.
@@ -27,7 +28,10 @@ final class BackgroundKeepAlive {
     private var observers: [NSObjectProtocol] = []
     private var watchdog: Timer?
     private var restarts = 0
+    // isRunning 表示监测已启用，实际播放状态单独读取，避免中断后误报。
     private(set) var isRunning = false
+    private var interrupted = false
+    var isPlaying: Bool { player?.isPlaying == true }
     /// 1.10.22: while CarPlay is streaming, revive must not touch the shared
     /// audio session (setCategory/setActive/player.play): both 2026-12-18
     /// freezes followed a revive within a second, then the event channel
@@ -70,21 +74,23 @@ final class BackgroundKeepAlive {
 
     @discardableResult
     func start() -> Bool {
-        guard !isRunning else { return true }
+        guard !isRunning else { return isPlaying }
         Self.setHolding(true)
-        guard play(reason: nil) else { Self.setHolding(false); return false }
+        if !carPlayActive && !play(reason: nil) { Self.setHolding(false); return false }
         isRunning = true; restarts = 0
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                      AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-                // Resume whether or not iOS sets shouldResume: staying silent means being suspended.
-                self?.revive(reason: CWL("音频中断结束"))
+                guard let self, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                self.interrupted = type == .began
+                self.onLog?("[KEEPALIVE] 音频中断=\(self.interrupted)，播放器运行=\(self.isPlaying)")
+                if !self.interrupted { self.revive(reason: CWL("音频中断结束")) }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 // Every player is invalid after a media services reset; build a new one.
                 self?.player = nil
+                self?.interrupted = false
                 self?.revive(reason: CWL("系统媒体服务重置"))
             },
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -99,13 +105,13 @@ final class BackgroundKeepAlive {
         }
         RunLoop.main.add(timer, forMode: .common)
         watchdog = timer
-        onLog?(CWL("后台保持已开启"))
-        return true
+        onLog?(isPlaying ? CWL("后台保持已开启") : "[KEEPALIVE] 已开启监测，投屏活跃，暂不启动播放器")
+        return isPlaying
     }
 
     func stop() {
         guard isRunning else { return }
-        isRunning = false
+        isRunning = false; interrupted = false; reviveSkips = 0
         Self.setHolding(false)
         watchdog?.invalidate(); watchdog = nil
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -117,8 +123,19 @@ final class BackgroundKeepAlive {
         onLog?(CWL("后台保持已关闭"))
     }
 
+    func recoverBetweenProjections() {
+        guard !isPlaying, !interrupted else { return }
+        #if os(iOS)
+        guard !CXCallObserver().calls.contains(where: { !$0.hasEnded }) else { return }
+        #endif
+        carPlayActive = false
+        defer { carPlayActive = true }
+        if isRunning { revive(reason: "投屏已停止，准备重连") }
+        else { start() }
+    }
+
     private func revive(reason: String) {
-        guard isRunning else { return }
+        guard isRunning, !interrupted, !isPlaying else { return }
         if carPlayActive {
             reviveSkips += 1
             // CarPlay 活跃期不触碰共享 AVAudioSession，也不重建静音播放器。
@@ -138,7 +155,7 @@ final class BackgroundKeepAlive {
 
     private func play(reason: String?) -> Bool {
         // QC: unified ban, all entry points.
-        if carPlayActive { return true }
+        if carPlayActive || interrupted { return isPlaying }
         do {
             let session = AVAudioSession.sharedInstance()
             if reason == nil {

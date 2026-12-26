@@ -291,18 +291,24 @@ final class NativeReceiver {
     }
     private func sendKeyFrameRequest() {
         guard keyframeWantedSince != nil else { return }
-        guard let media = sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else { return }
+        guard let media = currentMedia, media.hasEventChannel else { return }
         keyframeAttempts += 1
         keyframeLastSent = .now()
         guard media.requestKeyFrame() else { return }
         if keyframeAttempts == 1 { log(CWL("已请求关键帧（{1}）", [String(describing: keyframeReason)])) }
         guard keyframeAttempts < 8 else {
             log(CWL("iPhone 未响应关键帧请求（已重试 {1} 次），等待自然关键帧", [String(describing: keyframeAttempts)]))
-            keyframeWantedSince = nil; return
+            keyframeWantedSince = nil
+            // 只处理曾正常出图且有反馈的有线投屏。静态画面、单次缺帧不是断线。
+            if media.wiredCarLifeEnabled, let frame = lastProjectionFrameAt, let feedback = lastFeedbackAt,
+               ProcessInfo.processInfo.systemUptime - max(frame, feedback) >= 10 {
+                channelClosed("关键帧请求耗尽，画面与反馈均停滞", unresponsive: true)
+            }
+            return
         }
-        let run = generation
+        let run = generation, pending = keyframeWantedSince
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, self.generation == run, self.keyframeWantedSince != nil else { return }
+            guard let self, self.generation == run, self.keyframeWantedSince == pending else { return }
             self.sendKeyFrameRequest()
         }
     }
@@ -315,13 +321,13 @@ final class NativeReceiver {
     private static func containsRandomAccess(_ accessUnit: Data, codec: VideoCodec) -> Bool {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
-    // 只在真实通道异常关闭后复查。按接收队列中的帧和反馈判断，不依赖前台预览或 USB 心跳。
-    private func channelClosed(_ reason: String) {
+    // 通道关闭或关键帧重试耗尽后复核，不用 USB 心跳代替本机投屏健康状态。
+    private func channelClosed(_ reason: String, unresponsive: Bool = false) {
         guard lastProjectionFrameAt != nil, let stalled = onMediaStalled else { return }
         let check = UUID()
         channelCheckID = check
         let closedAt = ProcessInfo.processInfo.systemUptime
-        log("[MEDIA-HEALTH] \(reason) 关闭，2秒后复核投屏")
+        log("[MEDIA-HEALTH] \(reason)，2秒后复核投屏")
         func recheck() {
             guard self.channelCheckID == check, let lastFrame = self.lastProjectionFrameAt else { return }
             let media = self.currentMedia
@@ -329,17 +335,16 @@ final class NativeReceiver {
             let event = media?.hasEventChannel == true
             let now = ProcessInfo.processInfo.systemUptime
             let feedback = self.lastFeedbackAt ?? 0
-            if event && video {
+            let decision = ProjectionRecovery.check(elapsed: now - closedAt, channelsReady: event && video,
+                unresponsive: unresponsive, newFrame: lastFrame > closedAt && now - lastFrame < 6,
+                newFeedback: feedback > closedAt && now - feedback < 6, call: media?.callInProgress == true,
+                callPCM: media?.hasRecentCallPCM == true)
+            if decision == .healthy {
                 self.log("[MEDIA-HEALTH] 通道已恢复，取消重连")
                 return
             }
-            let freshFrame = lastFrame > closedAt && now - lastFrame < 6
-            let freshFeedback = feedback > closedAt && now - feedback < 6
-            let liveCall = media?.callInProgress == true &&
-                (now - closedAt < 10 || freshFeedback || media?.hasRecentCallPCM == true)
-            // 有画面或反馈也不代表触控事件还能送达。非通话期最多给通道 10 秒自行恢复。
-            if liveCall || ((freshFrame || freshFeedback) && now - closedAt < 10) {
-                if now - closedAt < 4 { self.log("[MEDIA-HEALTH] 仍有活动，暂缓重连：视频=\(video) 反馈=\(freshFeedback) 电话=\(liveCall)") }
+            if decision == .wait {
+                if now - closedAt < 4 { self.log("[MEDIA-HEALTH] 仍有活动，暂缓重连：视频=\(video) 电话=\(media?.callInProgress == true)") }
                 self.queue.asyncAfter(deadline: .now() + 2) { recheck() }
                 return
             }
@@ -512,6 +517,7 @@ final class NativeReceiver {
                 // 以便新流在首帧前断开时也能恢复；旧时间早于关闭时间，不算新帧。
                 projectionCallback?.cancel(); projectionCallback = nil
                 channelCheckID = UUID(); lastFeedbackAt = nil
+                keyframeWantedSince = nil; keyframeLastSent = nil
                 currentMedia = media
             }
             do {

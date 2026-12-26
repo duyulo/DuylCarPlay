@@ -17,6 +17,7 @@
 //     protobuf {1:2, 2:0} protocol version 2.0. Outbound frames get the same wrap.
 import Foundation
 import ExternalAccessory
+import CallKit
 
 final class WiredCarLifeOutput: NSObject {
     static let protocolName = "com.baidu.CarLifeVehicleProtocol"
@@ -25,6 +26,7 @@ final class WiredCarLifeOutput: NSObject {
     private var running = false
     private var generation = UUID()
     private var session: CarLifeSession?
+    private var callObserver: CXCallObserver?
     private let feeder = CarLifeVideoFeeder()
     private var eaSession: EASession?
     private var accessory: EAAccessory?
@@ -109,6 +111,9 @@ final class WiredCarLifeOutput: NSObject {
             guard let self else { return }
             self.stopOnQueue()
             self.running = true
+            let observer = CXCallObserver()
+            self.callObserver = observer
+            observer.setDelegate(self, queue: self.queue)
             self.eaOpenRetryCount = 0
             self.streamOpenCompleted = false
             self.openCompletedDowngradeDone = false; self.forceDefaultSchedule = false
@@ -283,6 +288,7 @@ final class WiredCarLifeOutput: NSObject {
         if sawStreamFrame { session.markStreamReady(backfilled: true) }
         // One EA stream carries every channel; attach a link per channel sharing the stream.
         for channel in [1, 2, 3, 4, 5, 6] { session.attach(EALink(channel: channel, owner: self)) } // +ch4 TTS (1.8.9), +ch5 VR mic (1.9.9)
+        if let callObserver { updatePhoneState(callObserver.calls) }
         emitUSBState(true, acc.name)
         state(CWL("CarLife 有线：USB 已连接，等待车机握手"))
         log("CarLife 有线：EASession 已打开，等待车机首包（若 15 秒无数据，检查车机是否已进百度 CarLife）")
@@ -412,6 +418,8 @@ final class WiredCarLifeOutput: NSObject {
 
     private func stopOnQueue() {
         generation = UUID(); running = false
+        callObserver?.setDelegate(nil, queue: nil)
+        callObserver = nil
         eaOpenRetryCount = 0
         streamOpenCompleted = false
         openCompletedDowngradeDone = false; forceDefaultSchedule = false
@@ -594,6 +602,26 @@ final class WiredCarLifeOutput: NSObject {
     private func state(_ message: String) {
         onLog?(message)
         DispatchQueue.main.async { [weak self] in self?.onState?(message) }
+    }
+}
+
+extension WiredCarLifeOutput: CXCallObserverDelegate {
+    // 和有线收发共用串行队列。只读取状态，不保存来电标识或联系人。
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        guard running, self.callObserver === callObserver else { return }
+        let others = callObserver.calls.filter { $0.uuid != call.uuid }
+        updatePhoneState(others + [call])
+    }
+
+    private func updatePhoneState(_ calls: [CXCall]) {
+        let active = calls.filter { !$0.hasEnded }
+        if active.contains(where: { !$0.hasConnected && !$0.isOutgoing }) {
+            session?.setPhoneState(.incoming)
+        } else if active.contains(where: { !$0.hasConnected && $0.isOutgoing }) {
+            session?.setPhoneState(.dialing)
+        } else {
+            session?.setPhoneState(active.isEmpty ? .idle : .connected)
+        }
     }
 }
 

@@ -244,6 +244,7 @@ final class CarPlayMediaSession {
                                                               : "CarPlay screen: EOF at record boundary; waiting for new SETUP")
             }
             self.stopVideoSource()
+            self.onChannelClosed?("视频 \(reason)")
         }
         connection.start()
         armFirstVideoRecovery()
@@ -356,7 +357,9 @@ final class CarPlayMediaSession {
         } catch {
             onLog?(CWL("{1}写入失败：{2}", [String(describing: label), String(describing: error)]))
             event.stop()
-            if verifiedStreams != nil { self.event = nil; self.eventCipher = nil }
+            // stop() 会清空 onClose，不能把已停的连接留给 HID 和关键帧请求。
+            self.event = nil; self.eventCipher = nil
+            onChannelClosed?("事件写入失败：\(label)")
             return false
         }
     }

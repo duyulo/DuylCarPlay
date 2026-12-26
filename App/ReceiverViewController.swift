@@ -540,7 +540,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
-    private var projectionRecoveryID: UUID?
+    private var projectionRecoveryTask: UIBackgroundTaskIdentifier = .invalid
+    private var projectionRecoveryID: UUID? {
+        didSet {
+            if projectionRecoveryID == nil { endProjectionRecoveryTask() }
+        }
+    }
     private var lastAutoRestartAt: Date?
     private var identity: AccessoryIdentity?
     private var running = false
@@ -2159,6 +2164,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard let self, self.running, self.localStartupID == startupID, self.projectionRecoveryID == nil else { return }
                 let recovery = UUID()
                 self.projectionRecoveryID = recovery
+                if config.carLifeWiredEnabled, self.keepAliveSwitch.isOn {
+                    // 接收端已退役旧投屏。只在重连空档恢复播放器，不碰活跃的通话或投屏。
+                    self.projectionRecoveryTask = UIApplication.shared.beginBackgroundTask(withName: "DuylCarPlay 投屏重连") { [weak self] in
+                        guard let self, self.projectionRecoveryID == recovery else { return }
+                        self.endProjectionRecoveryTask()
+                    }
+                    self.keepAlive.recoverBetweenProjections()
+                    self.log("[MEDIA-HEALTH] 投屏重连保护：后台任务=\(self.projectionRecoveryTask != .invalid) 播放器=\(self.keepAlive.isPlaying)")
+                }
                 let restarted = self.sameDevice.restartWiredProjection()
                 guard self.running, self.localStartupID == startupID, self.projectionRecoveryID == recovery else { return }
                 guard restarted else {
@@ -2466,6 +2480,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         restartCarPlay(reason: reason)
     }
+    private func endProjectionRecoveryTask() {
+        guard projectionRecoveryTask != .invalid else { return }
+        let task = projectionRecoveryTask
+        projectionRecoveryTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
+    }
     private func autoRestartCarPlay(reason: String) {
         guard running, modeControl.selectedSegmentIndex == 1 else { return }
         if let last = lastAutoRestartAt, Date().timeIntervalSince(last) < 30 {
@@ -2478,7 +2498,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             return
         }
         lastAutoRestartAt = Date()
-        restartCarPlay(reason: reason)
+        restartCarPlay(reason: reason, preservingBackgroundAudio: projectionRecoveryID != nil && keepAliveSwitch.isOn)
     }
     private func restartCarPlay(reason: String, preservingBackgroundAudio: Bool = false) {
         guard running, modeControl.selectedSegmentIndex == 1 else { return }
@@ -2536,7 +2556,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // before deciding the session cannot survive in the background.
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
         if canRunInBackground {
-            log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
+            log("[KEEPALIVE] 进入后台：监测=\(keepAlive.isRunning) 播放器=\(keepAlive.isPlaying) 画中画=\(pictureInPicture.canKeepSessionInBackground)")
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
             stop(reason: "进入后台且无画中画/后台保持")
@@ -2990,6 +3010,12 @@ extension ReceiverViewController {
                     .control(CWL("通话方案"), icon: ("phone.arrow.up.right.fill", .systemGreen),
                              savedChoice("duylCallPlan", items: [CWL("1 经典通话"), CWL("2 OpenXPlay通话")], values: [1, 2]) { [weak self] idx in
                                  self?.log(idx == 1 ? CWL("通话方案已切 2 OpenXPlay通话（下次通话生效）") : CWL("通话方案已切 1 经典通话（下次通话生效）"))
+                             })
+                ]),
+                SettingsSection(CWL("车机电话通知"), footer: CWL("有线方案 2 根据 iOS 提供的来电、外呼、接通和结束状态通知车机。微信未上报系统通话时，仍以手机推送的声音和画面为准。"), [
+                    .control(CWL("通话时通知车机"), icon: ("phone.badge.waveform.fill", .systemGreen),
+                             savedSwitch("duylPhoneNotifications", defaultValue: true) { [weak self] on in
+                                 self?.log("车机电话通知\(on ? "已开启" : "已关闭")，下次通话生效")
                              })
                 ]),
                 SettingsSection(CWL("通话下行通道"), footer: CWL("有线方案 2 自动：对方声音走 ch3，车机麦回传走 ch5；语音识别走 ch5，提示音走 ch4。手动档只改下行，挂断后再切换。"), [

@@ -702,6 +702,19 @@ private final class CallProbe {
     }
 }
 
+/// 有线投屏恢复判据。健康连接不能仅因画面静止而重启，通话仍有数据时不打断。
+enum ProjectionRecovery {
+    case healthy, wait, reconnect
+
+    static func check(elapsed: TimeInterval, channelsReady: Bool, unresponsive: Bool,
+                      newFrame: Bool, newFeedback: Bool, call: Bool, callPCM: Bool) -> Self {
+        if channelsReady && (!unresponsive || newFrame || newFeedback) { return .healthy }
+        if call && (elapsed < 10 || callPCM || newFeedback) { return .wait }
+        if elapsed < 10 && (newFrame || newFeedback) { return .wait }
+        return .reconnect
+    }
+}
+
 /// One head unit and one authenticated lifetime; a reconnect always gets a new instance.
 /// Confined to the CarLifeOutput queue.
 final class CarLifeSession {
@@ -824,6 +837,25 @@ final class CarLifeSession {
     private var carMicOpen = false
     private let wired: Bool
     private var streamMic = false
+    // build 464：电话通知独立于麦克风和 VR，不能用是否开麦代替接听状态。
+    enum PhoneState: Int64 {
+        case idle = 0, incoming = 1, dialing = 2, connected = 3
+        var event: Int? {
+            switch self {
+            case .idle: 65558
+            case .incoming: 65559
+            case .dialing: 65557
+            case .connected: nil
+            }
+        }
+    }
+    private var phoneState: PhoneState = .idle
+    private var notifiedPhoneState: PhoneState = .idle
+    private var sentPhoneEvent: PhoneState?
+    private var phoneNoticeReady = false
+    private var phoneNotificationsEnabled = false
+    private var phoneTimeline: [String] = []
+    private var ringingBytes = 0, ringingPeak = 0
     /// 1.10.24: call lifecycle independent of mic lane/VR.
     private var callStateActive = false
     private var plan2CallActive = false  // 1.10.36 方案2通话态(不依赖callSchemeA)
@@ -905,6 +937,8 @@ final class CarLifeSession {
                 huInfoFallbackSent = false
                 statisticChainSent = false; dataSubscribeAnswered = false
                 streaming = false; waitingForKeyframe = true
+                phoneNoticeReady = false
+                notifiedPhoneState = .idle; sentPhoneEvent = nil
                 lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
                 finishProbe("车机重新握手", restore: false)
                 openAudio.removeAll(); musicHeld = false
@@ -1064,6 +1098,8 @@ final class CarLifeSession {
         case 98313:
             try require(authenticated, "unexpected_phase")
             streaming = true; waitingForKeyframe = true
+            phoneNoticeReady = true
+            flushPhoneNotice()
             streamingSince = .now(); lastVideoFrameAt = .now()
             lastLiveIDRWriteAt = nil; startupKeyframeDueAt = nil
             lastStallKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
@@ -1216,6 +1252,43 @@ final class CarLifeSession {
         send(1, 65574, payload)
         log?("通话方案A助理双帧：已发 \(state == 1 ? "65560 type0" : "65557 type3") + MODULE_STATUS单项(1,\(state)) 载荷\(payload.count)B")
     }
+    func setPhoneState(_ state: PhoneState) {
+        guard wired, active, state != phoneState else { return }
+        // 在一次通话开始时锁定设置，避免中途关开关漏发结束或只送半套状态。
+        if phoneState == .idle {
+            let defaults = UserDefaults.standard
+            phoneNotificationsEnabled = (defaults.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 &&
+                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? true)
+        }
+        if phoneState == .incoming || phoneState == .dialing {
+            let result = "\(phoneState) 等待期非音乐下行写入 \(ringingBytes)B，峰值 \(ringingPeak)"
+            phoneTimeline.append(result)
+            log?("[电话通知] \(result)")
+        }
+        ringingBytes = 0; ringingPeak = 0
+        phoneState = state
+        phoneTimeline.append("CallKit → \(state)")
+        if phoneTimeline.count > 16 { phoneTimeline.removeFirst(phoneTimeline.count - 16) }
+        log?("[电话通知] CallKit=\(state) 就绪=\(phoneNoticeReady)")
+        flushPhoneNotice()
+    }
+
+    private func flushPhoneNotice() {
+        guard wired, active, authenticated, phoneNoticeReady, phoneNotificationsEnabled,
+              phoneState != notifiedPhoneState || sentPhoneEvent != nil else { return }
+        // 来电、外呼、结束先发独立事件。接通只更新模块 1，不发送 SCREEN_ON。
+        if let id = phoneState.event, sentPhoneEvent != phoneState {
+            guard send(1, id, wireType: 3) else { return }
+            sentPhoneEvent = phoneState
+        }
+        let payload = CarLifeProtoWriter().number(1, 1)
+            .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, phoneState.rawValue).data).data
+        guard send(1, 65574, payload, wireType: 3) else { return }
+        notifiedPhoneState = phoneState
+        sentPhoneEvent = nil
+        log?("[电话通知] 已写入 \(phoneState) 事件=\(phoneState.event ?? 0) 模块1=\(phoneState.rawValue)")
+    }
+
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
         if callProbe != nil {
             // 一次检测只服务当前通话。旧的看门狗回调不得在检测中重开麦。
@@ -1281,7 +1354,7 @@ final class CarLifeSession {
             // prove HU physical ch5 supply separation (GPT
             // gpt-6.2-astra). Close still converges VR=0 +
             // callState 0 (dash/volume exit).
-            if isCall, callSchemeA || callPlan2, !callStateActive {
+            if isCall, callSchemeA || callPlan2, !callStateActive, !(wired && callPlan2) {
                 sendCallState(1); callStateActive = true
             }
             // QC: carMicOpen=true does not prove HU still
@@ -1346,7 +1419,8 @@ final class CarLifeSession {
         let modules: [Int64] = baiduPayload ? [1, 2, 3, 4, 6, 8, 9] : [1, 2, 3, 4, 5, 6]
         var writer = CarLifeProtoWriter().number(1, Int64(modules.count))
         for module in modules {
-            let status: Int64 = baiduPayload ? 0 : ((module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0)
+            let status: Int64 = module == 1 ? notifiedPhoneState.rawValue :
+                (baiduPayload ? 0 : ((module == 2 || module == 3 || (vrRunning && module == 4)) ? 1 : 0))
             writer = writer.bytes(2, CarLifeProtoWriter().number(1, module).number(2, status).data)
         }
         send(1, 65574, writer.data)
@@ -1518,9 +1592,14 @@ final class CarLifeSession {
         case .inspect:
             guard callProbe == nil else { return }
             pendingProbe = nil
-            let summary = liveCall.map { callSummary($0) } ?? lastCallSummary
+            var summary = liveCall.map { callSummary($0) } ?? lastCallSummary
             let prompt = liveCall != nil ? "当前通话实况，未切换音频。" :
                 (summary.isEmpty ? "本次连接尚未收到电话流。" : "本次连接最近一次通话已结束。")
+            if !phoneTimeline.isEmpty {
+                summary += "\n本次连接电话状态（最近记录）：\n" + phoneTimeline.joined(separator: "\n")
+            } else if wired {
+                summary += "\n本次连接尚未收到系统 CallKit 通话状态。"
+            }
             log?("[通话实况] \(prompt) \(summary)")
             update(CallProbeStatus(prompt: prompt, detail: summary, manualChecks: manualCheckValues(),
                                    observation: "\(Date()) \(prompt)\n\(summary)"))
@@ -1716,6 +1795,10 @@ final class CarLifeSession {
                 if stream.lane == probe.source.lane { return }
             }
             let written = audioPacket(stream, pcm, peak: peak)
+            if (phoneState == .incoming || phoneState == .dialing), stream.role != .media {
+                ringingBytes += written
+                ringingPeak = max(ringingPeak, peak)
+            }
             if stream.id == liveCall?.id {
                 callDownBytes += written
                 callDownPeak = max(callDownPeak, peak)
@@ -1744,11 +1827,13 @@ final class CarLifeSession {
         // 外呼回铃和系统提示可能从极低电平开始。电话/提示流的首包
         // 仍要建立对应 lane，不能因峰值门控把整段回铃丢掉；后续静音
         // 仍由各 lane 的超时收尾。
-        let opensOnFirstPCM = stream.role == .telephony || stream.role == .alert || stream.role == .other
+        let ringing = phoneNotificationsEnabled && (phoneState == .incoming || phoneState == .dialing)
+        let opensOnFirstPCM = stream.role == .telephony || stream.role == .alert || stream.role == .other || ringing
         if let current = openAudio[lane], current.stream.id != stream.id {
             // 自动模式不抢同一通道。手动/经典通话与音乐或提示共用 ch3/ch4 时让通话优先。
             guard lane != .voice, (audible || opensOnFirstPCM), current.stream.role != .telephony,
-                  stream.role == .telephony || (lane == .music && current.stream.role == .media) else { return 0 }
+                  stream.role == .telephony || (lane == .music && current.stream.role == .media) ||
+                  (ringing && stream.role == .alert && current.stream.role == .other) else { return 0 }
             endAudio(lane, reason: "通话接管")
         }
         if openAudio[lane] == nil {
@@ -1763,7 +1848,8 @@ final class CarLifeSession {
         }
         guard let current = openAudio[lane] else { return 0 }
         // 双向电话即使无人说话也在持续传包。只在真正停包、拆流或替换时释放其下行。
-        if audible || (wired && stream.role == .telephony) { current.lastSound = now }
+        if audible || (wired && stream.role == .telephony) ||
+            (ringing && (stream.role == .alert || stream.role == .other)) { current.lastSound = now }
         let before = current.bytes
         writeAudio(pcm, to: current)
         let written = current.bytes - before
@@ -1819,6 +1905,7 @@ final class CarLifeSession {
 
     func tick() {
         guard active, profile != nil else { return }
+        if phoneState != notifiedPhoneState || sentPhoneEvent != nil { flushPhoneNotice() }
         // MD_INFO goes out in the start batch right after MATCH (1.5.0);
         // tick only handles heartbeat/keyframe refresh.
         let now = DispatchTime.now().uptimeNanoseconds
