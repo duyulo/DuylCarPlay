@@ -270,7 +270,8 @@ struct CarLifeAudioSmoke {
         session.audio(.started(call))
         session.setCarMicOpen(true, isCall: true)
         session.setCarMicOpen(true, isCall: true)
-        precondition(Array(cmd.ids.dropFirst(start)) == [65572] && cmd.frames.last?.stamp == 0)
+        // 1.11.11: telephony 建流重置 speech 遗留的 ch5 租约，先关再开。
+        precondition(Array(cmd.ids.dropFirst(start)) == [65572, 65571, 65572] && cmd.frames.last?.stamp == 0)
         let silence = Data(count: 3840)
         for i in 0...500 {
             now = Double(i) / 50
@@ -286,7 +287,7 @@ struct CarLifeAudioSmoke {
             precondition(status.observation.contains("ch3 48000Hz/2声道") && status.detail.contains("ch5 收到 1 帧"))
             precondition(status.detail.contains("有电平 1 包，补静音 1 包"))
         }
-        precondition(!meter.testing && cmd.frames.count == start + 1 && music.ids.last == 196614)
+        precondition(!meter.testing && cmd.frames.count == start + 3 && music.ids.last == 196614)
         now = 12.1
         pending.removeFirst()()
         precondition(music.ids.last == 196610)
@@ -296,8 +297,9 @@ struct CarLifeAudioSmoke {
         session.audio(.ended(call))
         session.setCarMicOpen(false, isCall: true)
         precondition(music.ids.suffix(3) == [196609, 196614, 196610])
-        precondition(Array(cmd.ids.dropFirst(start)) == [65572, 65571, 65572, 65571])
-        precondition(cmd.frames.dropFirst(start).allSatisfy { $0.stamp == 0 })
+        // 末尾 65574 为方案B通话收尾的 VR=0 模块表（1.11.11）。
+        precondition(Array(cmd.ids.dropFirst(start)) == [65572, 65571, 65572, 65571, 65572, 65571, 65574])
+        precondition(cmd.frames.dropFirst(start).filter { $0.id == 65572 || $0.id == 65571 }.allSatisfy { $0.stamp == 0 })
         session.callTest(.inspect) { status in
             precondition(status.prompt.contains("已结束") && status.detail.contains("有电平 1 包"))
         }
