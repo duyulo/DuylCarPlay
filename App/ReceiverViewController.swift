@@ -760,6 +760,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if UserDefaults.standard.object(forKey: "duylCallPlan") == nil {
             UserDefaults.standard.set(2, forKey: "duylCallPlan")
         }
+        // 1.11.12 用户定调：通话走蓝牙，CarPlay 电话弹窗不盖上来、
+        // 通话音频 mute，挂断接回 CarPlay 音道。一次性关电话通知，
+        // 之后用户在设置里改的值不再被覆盖。
+        if !UserDefaults.standard.bool(forKey: "duylV11112BluetoothCall") {
+            let d = UserDefaults.standard
+            d.set(true, forKey: "duylV11112BluetoothCall")
+            d.set(false, forKey: "duylPhoneNotifications")
+        }
         if !UserDefaults.standard.bool(forKey: "duylV180DefaultsReset") {
             let d = UserDefaults.standard
             d.set(true, forKey: "duylV180DefaultsReset")
@@ -3014,7 +3022,7 @@ extension ReceiverViewController {
                 ]),
                 SettingsSection(CWL("车机电话通知"), footer: CWL("有线方案 2 根据 iOS 提供的来电、外呼、接通和结束状态通知车机。微信未上报系统通话时，仍以手机推送的声音和画面为准。"), [
                     .control(CWL("通话时通知车机"), icon: ("phone.badge.waveform.fill", .systemGreen),
-                             savedSwitch("duylPhoneNotifications", defaultValue: true) { [weak self] on in
+                             savedSwitch("duylPhoneNotifications", defaultValue: false) { [weak self] on in
                                  self?.log("车机电话通知\(on ? "已开启" : "已关闭")，下次通话生效")
                              })
                 ]),

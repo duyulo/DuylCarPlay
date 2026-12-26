@@ -53,6 +53,7 @@ final class BackgroundKeepAlive {
         }
     }
     private var reviveSkips = 0
+    private var lastPlayOnlyRevive: Date?
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
@@ -93,8 +94,14 @@ final class BackgroundKeepAlive {
                 self?.interrupted = false
                 self?.revive(reason: CWL("系统媒体服务重置"))
             },
-            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.isRunning, self.player?.isPlaying != true else { return }
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self, self.isRunning else { return }
+                let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+                    .flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+                    .map { $0.portType.rawValue }.joined(separator: ",")
+                self.onLog?("[KEEPALIVE] 音频路由变化 reason=\(String(describing: reason)) outputs=\(outputs) 播放器运行=\(self.isPlaying)")
+                guard self.player?.isPlaying != true else { return }
                 self.revive(reason: CWL("音频路由变化"))
             }
         ]
@@ -138,12 +145,26 @@ final class BackgroundKeepAlive {
         guard isRunning, !interrupted, !isPlaying else { return }
         if carPlayActive {
             reviveSkips += 1
-            // CarPlay 活跃期不触碰共享 AVAudioSession，也不重建静音播放器。
-            // 历史上 play-only 恢复后约 1–2 秒会关闭事件通道；活跃流由
-            // CarPlayAudio 自己持有音频会话，保活只记录跳过原因。
-            if reviveSkips <= 3 || reviveSkips % 10 == 0 {
-                onLog?("[KEEPALIVE] CarPlay活跃期跳过静音播放器恢复，保护事件通道（\(reason)，第\(reviveSkips)次）")
+            // 1.11.12【猜测】18:10 路由变化停静音播放器后跳过恢复，
+            // 2.6 秒后事件通道 ioError(54)、视频停、导航丢。有线媒体
+            // 只转发 PCM 不激活音频会话，静音播放器是后台存活唯一
+            // 音频活动。活跃期只对既有播放器 play()，绝不触碰共享
+            // AVAudioSession 的 category/active（历史杀事件通道的
+            // 是 setCategory/setActive 类恢复）；10 秒节流防反复抢道。
+            let now = Date()
+            if let last = lastPlayOnlyRevive, now.timeIntervalSince(last) < 10 {
+                if reviveSkips <= 3 || reviveSkips % 10 == 0 {
+                    onLog?("[KEEPALIVE] CarPlay活跃期静音恢复节流跳过（\(reason)，第\(reviveSkips)次）")
+                }
+                return
             }
+            lastPlayOnlyRevive = now
+            var ok = player?.play() == true
+            if !ok, let fresh = try? AVAudioPlayer(data: Self.silentWAV) {
+                fresh.numberOfLoops = -1; fresh.volume = 0; player = fresh
+                ok = fresh.play()
+            }
+            onLog?("[KEEPALIVE] CarPlay活跃期静音播放器 play-only 恢复=\(ok)（\(reason)，第\(reviveSkips)次，不动音频会话）")
             return
         }
         restarts += 1

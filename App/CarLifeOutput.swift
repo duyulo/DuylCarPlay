@@ -1015,12 +1015,9 @@ final class CarLifeSession {
                         onControl?(.pause)
                     }
                 } else if musicHeld {
-                    musicHeld = false
-                    // 车机失焦时我们主动暂停了媒体；仅清除标记不会让
-                    // iOS 播放器自动恢复，导致挂断后一直无声。焦点恢复
-                    // 时只补一次播放 HID，下一次媒体 SETUP 仍由车机发起。
-                    onControl?(.play)
-                    log?("[音频] 车机恢复音乐焦点，已发送播放并允许音乐重新开流")
+                    // 1.11.12：焦点恢复走挂断接回音道全套并复核，
+                    // 不再只补一次 play（实测媒体流 31–35 秒才重开）。
+                    restoreMusicAfterCall(reason: "车机恢复音乐焦点")
                 }
             }
             // 1.7.2 statistic chain default (v171-log.md): Baidu
@@ -1275,7 +1272,7 @@ final class CarLifeSession {
         if phoneState == .idle {
             let defaults = UserDefaults.standard
             phoneNotificationsEnabled = (defaults.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 &&
-                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? true)
+                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? false)
         }
         if phoneState == .incoming || phoneState == .dialing {
             let result = "\(phoneState) 等待期非音乐下行写入 \(ringingBytes)B，峰值 \(ringingPeak)"
@@ -1288,6 +1285,7 @@ final class CarLifeSession {
         if phoneTimeline.count > 16 { phoneTimeline.removeFirst(phoneTimeline.count - 16) }
         log?("[电话通知] CallKit=\(state) 就绪=\(phoneNoticeReady)")
         flushPhoneNotice()
+        if state == .idle { restoreMusicAfterCall(reason: "CallKit idle") }
     }
 
     func setPhoneStateFromCallKit(_ state: PhoneState) {
@@ -1309,7 +1307,7 @@ final class CarLifeSession {
         if legacyPhoneActive, !phoneNotificationsEnabled {
             let defaults = UserDefaults.standard
             phoneNotificationsEnabled = (defaults.object(forKey: "duylCallPlan") as? Int ?? 2) == 2 &&
-                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? true)
+                (defaults.object(forKey: "duylPhoneNotifications") as? Bool ?? false)
         }
         guard phoneNotificationsEnabled else { return }
         let desired: Int64 = legacyPhoneActive ? 1 : 0
@@ -1330,6 +1328,30 @@ final class CarLifeSession {
         } else {
             flushLegacyPhoneNotice()
             log?("[电话通知] modesChanged 电话占用=\(active)，无 CallKit 走 1.10.26 兜底")
+        }
+    }
+
+    /// 1.11.12【猜测】蓝牙通话挂断后接回 CarPlay 音道：play HID +
+    /// FOREGROUND + 模块表，2/5 秒复核媒体流未重开再补发。
+    /// 18:13/18:15 两通挂断后媒体流 31–35 秒才重 SETUP，
+    /// 单次 play 不够，用户需手动切回。
+    private func restoreMusicAfterCall(reason: String) {
+        guard wired, active, authenticated, phoneState == .idle, liveCall == nil else { return }
+        musicHeld = false
+        onControl?(.play)
+        send(1, 65563)
+        sendModuleStatus(force: true)
+        log?("[音频] 挂断接回 CarPlay 音道（\(reason)）：play+FOREGROUND+模块表")
+        for delay in [2.0, 5.0] {
+            scheduleAfter?(delay) { [weak self] in
+                guard let self, self.active, self.phoneState == .idle,
+                      self.liveCall == nil,
+                      self.openAudio[.music]?.stream.role != .media else { return }
+                self.onControl?(.play)
+                self.send(1, 65563)
+                self.sendModuleStatus(force: true)
+                self.log?("[音频] 挂断接回复核 \(delay)s：媒体流未重开，补发 play+FOREGROUND+模块表")
+            }
         }
     }
 
@@ -1913,6 +1935,16 @@ final class CarLifeSession {
 
     @discardableResult
     private func audioPacket(_ stream: CarLifeAudioStream, _ pcm: Data, peak: Int) -> Int {
+        // 1.11.12 用户定调：通话走蓝牙，CarPlay 通话音频 mute 不抢道。
+        // 电话通知关闭（默认）时 alert/telephony 下行不写车机，
+        // 只保留蓝牙 HFP 通话；音乐/导航/Siri 不受影响。
+        // alert 含 navigation/prompt，只在通话期 mute 铃声，
+        // 平时导航播报照常。
+        if !phoneNotificationsEnabled,
+           stream.role == .telephony ||
+           (stream.role == .alert && (phoneState != .idle || liveCall != nil)) {
+            return 0
+        }
         guard authenticated,
               (8_000...48_000).contains(stream.rate), (1...2).contains(stream.channels),
               !pcm.isEmpty, pcm.count.isMultiple(of: stream.channels * 2),
