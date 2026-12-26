@@ -13,9 +13,10 @@ struct CarLifeAudioStream {
     let rate: Int
     let channels: Int
     let uplink: CallUplinkMeter?
+    let automaticWiredCall: Bool
 
     init(type: Int, audioType: String, rate: Int, channels: Int, plan: Int, overrideChannel: Int,
-         uplink: CallUplinkMeter? = nil) {
+         uplink: CallUplinkMeter? = nil, wired: Bool = false) {
         self.type = type
         self.uplink = uplink
         // OpenXPlay Relay AudioPolicy：default 不是第二路 telephony。
@@ -27,8 +28,15 @@ struct CarLifeAudioStream {
         default: role = audioType.isEmpty && type == 102 ? .media : .other
         }
         let manual = (role == .telephony || audioType == "default") && [3, 4].contains(overrideChannel)
-        if manual {
+        // 本车实测 A/B 两种控制下 ch3 均听到人声。只改变有线方案 2 自动通话；
+        // ch5 的 360449 仍单独用于车机麦，语音消息和 default 不跟随此项。
+        automaticWiredCall = wired && plan == 2 && role == .telephony && overrideChannel == 0
+        if automaticWiredCall {
+            lane = .music
+        } else if manual {
             lane = overrideChannel == 4 ? .prompt : .music
+        } else if role == .telephony && overrideChannel == 5 {
+            lane = .voice
         } else if plan == 1 {
             lane = role == .alert ? .prompt : .music
         } else {
@@ -38,8 +46,7 @@ struct CarLifeAudioStream {
             case .voice, .telephony: lane = .voice
             }
         }
-        // 经典方案和手动对照保留原格式；自动分流只转换音乐。
-        let stereo48k = role == .media || manual || plan == 1
+        let stereo48k = role == .media || manual || automaticWiredCall || (plan == 1 && lane != .voice)
         self.rate = stereo48k ? 48_000 : rate
         self.channels = stereo48k ? 2 : channels
     }
@@ -66,6 +73,11 @@ final class CallUplinkMeter {
     }
     private let lock = NSLock()
     private var counts: Counts?
+    private var lifetime = Counts()
+    var totals: Counts {
+        lock.lock(); defer { lock.unlock() }
+        return lifetime
+    }
     private var alternateMic = false
     // B 组已关闭原车机麦，若提前挂断，下一次 SETUP 不可复用旧的两秒开麦租约。
     var needsFreshOpen: Bool {
@@ -87,8 +99,7 @@ final class CallUplinkMeter {
     /// 采集包为编码前的大端 PCM；保活包单列，避免把填静音算成麦克风有效。
     func record(_ pcm: Data?) {
         lock.lock(); defer { lock.unlock() }
-        guard counts != nil else { return }
-        guard let pcm else { counts?.padding += 1; return }
+        guard let pcm else { lifetime.padding += 1; counts?.padding += 1; return }
         let peak = pcm.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
             var peak = 0
             for i in stride(from: 0, to: bytes.count - 1, by: 2) {
@@ -97,6 +108,9 @@ final class CallUplinkMeter {
             }
             return peak
         }
+        lifetime.packets += 1
+        lifetime.peak = max(peak, lifetime.peak)
+        if peak >= 256 { lifetime.audible += 1 }
         counts?.packets += 1
         if peak >= 256 { counts?.audible += 1 }
         if peak > (counts?.peak ?? 0) { counts?.peak = peak }
@@ -172,6 +186,7 @@ enum CallProbeCheck: String, CaseIterable {
 }
 
 enum CallProbeAction {
+    case inspect
     case start, stop
     case resetChecks
     case heard(UUID, voice: Bool)

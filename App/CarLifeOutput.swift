@@ -800,6 +800,14 @@ final class CarLifeSession {
     private var liveCall: CarLifeAudioStream?
     private var mainAudio: CarLifeAudioStream?
     private var lastCallEndedAt: TimeInterval?
+    private var callBeganAt = 0.0
+    private var callFirstMicCount = 0
+    private var callLastMicAt: TimeInterval?
+    private var callLongestGap = 0.0
+    private var callDownBytes = 0
+    private var callDownPeak = 0
+    private var comparedLanes = false
+    private var lastCallSummary = ""
     private var pendingProbe: (id: UUID, update: (CallProbeStatus) -> Void)?
     private var callProbe: CallProbe?
     private var manualChecks: [CallProbeCheck: Bool] = [:]
@@ -814,6 +822,8 @@ final class CarLifeSession {
     // window; sustained VR=1 (1.10.6) pinned the cluster in
     // VR-listening, resend/rotation never opened ch5.
     private var carMicOpen = false
+    private let wired: Bool
+    private var streamMic = false
     /// 1.10.24: call lifecycle independent of mic lane/VR.
     private var callStateActive = false
     private var plan2CallActive = false  // 1.10.36 方案2通话态(不依赖callSchemeA)
@@ -826,7 +836,8 @@ final class CarLifeSession {
     private var streamReady = false
     private var pendingHandshake: (() -> Void)?
     private var pendingWaits = 0
-    init(peer: String, width: Int, height: Int, maxFPS: Int) {
+    init(peer: String, width: Int, height: Int, maxFPS: Int, wired: Bool = false) {
+        self.wired = wired
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
     }
 
@@ -857,6 +868,11 @@ final class CarLifeSession {
             guard authenticated, message.id == 0x58001, !message.payload.isEmpty,
                   message.payload.count.isMultiple(of: 2) else { return }
             noteCarMicFrame(message)
+            if liveCall != nil {
+                let now = audioTime()
+                callLongestGap = max(callLongestGap, now - (callLastMicAt ?? callBeganAt))
+                callLastMicAt = now
+            }
             callProbe?.micFrames += 1
             onCarMicPCM?(message.payload, message.channel, message.id)
             return
@@ -939,6 +955,10 @@ final class CarLifeSession {
                 log?(CWL("98307 兜底重发 FOREGROUND+MODULE 一次"))
             }
         case 98343, 98344, 98316, 98345:
+            if message.id == 98344, authenticated, let status = try? proto(),
+               status.number(1) == 4, let value = status.number(2) {
+                log?("[车机语音] 模块4=\(value) 麦请求=\(carMicOpen) 累计回传=\(carMicFramesSeen) 电话流=\(liveCall != nil)")
+            }
             // 仅模块 3 是音乐焦点；模块 4 的语音状态不得暂停或恢复音乐。
             if message.id == 98344, authenticated, let status = try? proto(),
                status.number(1) == 3, let value = status.number(2) {
@@ -1202,7 +1222,35 @@ final class CarLifeSession {
             if preserveCallState { return }
             finishProbe("车机麦请求已变更", restore: false)
         }
-        applyCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState)
+        let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
+        // 有线方案 2 使用公开 Stream 的请求生命周期。录音请求替换只交接所有者，
+        // 不向车机伪造电话开始/结束，也不反复切换语音识别模块。
+        if streamMic || (wired && plan2 && open && !carMicOpen && !callStateActive) {
+            applyStreamMic(open, isCall: isCall, preserveCallState: preserveCallState)
+        } else {
+            applyCarMicOpen(open, isCall: isCall, preserveCallState: preserveCallState)
+        }
+    }
+
+    @discardableResult
+    private func applyStreamMic(_ open: Bool, isCall: Bool, preserveCallState: Bool = false) -> Bool {
+        if open {
+            let reuse = carMicOpen && streamMic
+            guard reuse || (channels[5] != nil && send(1, 65572, wireType: 0)) else {
+                log?("[车机麦 B] 开麦失败：检查 ch1/ch5")
+                return false
+            }
+            streamMic = true
+            carMicOpen = true
+            plan2CallActive = isCall
+            log?("[车机麦 B] \(reuse ? "请求交接，保持开麦" : "65572 type0") 通话=\(isCall)")
+            return true
+        }
+        let sent = !carMicOpen || send(1, 65571, wireType: 0)
+        carMicOpen = false
+        if !preserveCallState { streamMic = false; plan2CallActive = false }
+        log?("[车机麦 B] 关麦 type0 成功=\(sent) 停流恢复=\(preserveCallState)")
+        return sent
     }
     private func applyCarMicOpen(_ open: Bool, isCall: Bool, preserveCallState: Bool = false) {
         let callSchemeA = UserDefaults.standard.object(forKey: "duylCallScheme") as? Int != 1
@@ -1290,7 +1338,7 @@ final class CarLifeSession {
         _ = oxPayload
         let plan2 = (UserDefaults.standard.object(forKey: "duylCallPlan") as? Int ?? 2) == 2
         // 保留通话重开麦克风的短窗口；真正结束后的查询重发也必须是 VR=0。
-        let vrRunning = vrRunning || plan2CallActive || (plan2 && carMicOpen)
+        let vrRunning = vrRunning || (!streamMic && (plan2CallActive || (plan2 && carMicOpen)))
         // 1.10.16: Baidu layer restore 1.7.2 (baecce7) table
         // [1,2,3,4,6,8,9] all-zero; 1..6 with 2/3=1 (1.10.8)
         // stalled Baidu handshake (98371 then no 98313).
@@ -1399,6 +1447,18 @@ final class CarLifeSession {
         return marked.isEmpty ? "人工场景尚未记录" : marked.joined(separator: "\n")
     }
 
+    /// 常规通话全程统计，不发送提示音，不切换通道，也不占用检测计数器。
+    private func callSummary(_ call: CarLifeAudioStream) -> String {
+        let now = audioTime()
+        let gap = now - (callLastMicAt ?? callBeganAt)
+        let tx = call.uplink?.totals
+        let route = comparedLanes ? "包含高级分组对照" : "ch\(call.lane.rawValue) \(call.rate)Hz/\(call.channels)声道"
+        return "通话时长 \(Int(now - callBeganAt)) 秒 · \(route)\n" +
+            "日常下行写入 \(callDownBytes)B，峰值 \(callDownPeak)\n" +
+            "车机麦 ch5 收到 \(carMicFramesSeen - callFirstMicCount) 帧，最长间断 \(Int(max(callLongestGap, gap) * 1000))ms，距末帧 \(Int(gap * 1000))ms\n" +
+            "采集 \(tx?.packets ?? 0) 包，有电平 \(tx?.audible ?? 0) 包，补静音 \(tx?.padding ?? 0) 包。统计不代表对方实际听到。"
+    }
+
     private func startCallTest(wait: Bool, update: @escaping (CallProbeStatus) -> Void) {
         let stream = mainAudio.map { "\($0.role.rawValue) ch\($0.lane.rawValue) \($0.rate)Hz/\($0.channels)声道" } ?? "无"
         let ended = lastCallEndedAt.map { "\(Int((audioTime() - $0) * 1000))ms前" } ?? "无"
@@ -1433,13 +1493,19 @@ final class CarLifeSession {
             }
             return
         }
-        guard call.lane == .voice, call.rate == 48_000, call.channels == 1 else {
+        guard call.automaticWiredCall || (call.lane == .voice && call.rate == 48_000 && call.channels == 1) else {
             unavailable("当前是 ch\(call.lane.rawValue) · \(call.rate)Hz/\(call.channels)声道。请将通话下行选「自动」，重新接通微信语音（48k 单声道）。")
             return
         }
         // 首轮允许先填人工清单；已有上一轮报告时，开始新轮次先丢弃旧结果。
         if !lastCallProbeBaseReport.isEmpty { manualChecks.removeAll() }
         if openAudio[call.lane]?.stream.id == call.id { endAudio(call.lane, reason: "开始检测") }
+        if streamMic {
+            // 只有明确进入高级 A/B 对照，才临时启用旧 A 组通话控制。
+            applyStreamMic(false, isCall: true)
+            applyCarMicOpen(true, isCall: true)
+        }
+        comparedLanes = true
         lastCallProbeBaseReport = ""
         let probe = CallProbe(meter: meter, update: update,
                               manualChecks: { [weak self] in self?.manualCheckValues() ?? [:] })
@@ -1449,6 +1515,15 @@ final class CarLifeSession {
 
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
         switch action {
+        case .inspect:
+            guard callProbe == nil else { return }
+            pendingProbe = nil
+            let summary = liveCall.map { callSummary($0) } ?? lastCallSummary
+            let prompt = liveCall != nil ? "当前通话实况，未切换音频。" :
+                (summary.isEmpty ? "本次连接尚未收到电话流。" : "本次连接最近一次通话已结束。")
+            log?("[通话实况] \(prompt) \(summary)")
+            update(CallProbeStatus(prompt: prompt, detail: summary, manualChecks: manualCheckValues(),
+                                   observation: "\(Date()) \(prompt)\n\(summary)"))
         case .resetChecks:
             guard callProbe == nil else { return }
             pendingProbe = nil
@@ -1519,7 +1594,8 @@ final class CarLifeSession {
             // B 组对照公开 CarlifeSession.setMicrophone / CarlifeFraming.encode：
             // 先退出旧通话及 VR 状态，再单发 type 0 的开麦；不改握手和其他控制帧。
             applyCarMicOpen(false, isCall: true)
-            guard send(1, 65572, wireType: 0) else {
+            let opened = wired ? applyStreamMic(true, isCall: true) : send(1, 65572, wireType: 0)
+            guard opened else {
                 finishProbe("B 组开麦发送失败", restore: true)
                 return
             }
@@ -1552,17 +1628,25 @@ final class CarLifeSession {
         guard let probe = callProbe else { return }
         callProbe = nil
         if probe.results.count == probe.index { probe.finishStep(partial: true, log: log) }
-        _ = probe.meter.snapshot(stop: true, alternateMic: probe.relayMic && (!restore || linkClosed))
+        _ = probe.meter.snapshot(stop: true, alternateMic: (wired || probe.relayMic) && (!restore || linkClosed))
         if !linkClosed {
             if openAudio[probe.source.lane]?.stream.id == probe.source.id {
                 endAudio(probe.source.lane, reason: reason)
             }
-            if probe.relayMic {
+            if wired {
+                // A 组中途退出也要退掉临时电话/VR 状态。B 组结束直接交接，绝不切回 A。
+                if !probe.relayMic { applyCarMicOpen(false, isCall: true) }
+                if restore, liveCall != nil {
+                    applyStreamMic(true, isCall: true)
+                } else if streamMic {
+                    applyStreamMic(false, isCall: true)
+                }
+            } else if probe.relayMic {
                 _ = send(1, 65571, wireType: 0)
                 if restore, liveCall != nil { applyCarMicOpen(true, isCall: true) }
             }
         }
-        let info = "A：原方案 2；B：公开开关麦帧对照（仅 type 0）。ch5 单声道，ch3/ch4 双声道，均为 48kHz。\n有电平包：编码前峰值 ≥256/32768 的 20ms 采集包。送车机是写入统计，不代表扬声器出声。"
+        let info = "A：旧通话控制；B：公开开关麦帧（仅 type 0，有线方案 2 日常路径）。ch5 单声道，ch3/ch4 双声道，均为 48kHz。\n有电平包：编码前峰值 ≥256/32768 的 20ms 采集包。送车机是写入统计，不代表扬声器出声。"
         let baseReport = (["DuylCarPlay · 有线通话检测 · \(Date())", reason, info] + probe.results).joined(separator: "\n")
         lastCallProbeBaseReport = baseReport
         let report = reportWithManualChecks(baseReport)
@@ -1582,11 +1666,17 @@ final class CarLifeSession {
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 liveCall = stream
+                callBeganAt = audioTime()
+                callFirstMicCount = carMicFramesSeen
+                callLastMicAt = nil; callLongestGap = 0
+                callDownBytes = 0; callDownPeak = 0; comparedLanes = false
             }
         case .ended(let stream):
             if stream.id == mainAudio?.id { mainAudio = nil }
             if stream.id == liveCall?.id {
                 finishProbe("通话流结束", restore: false)
+                lastCallSummary = callSummary(stream)
+                log?("[通话实况] \(lastCallSummary)")
                 lastCallEndedAt = audioTime()
                 liveCall = nil
             }
@@ -1600,7 +1690,16 @@ final class CarLifeSession {
                     probe.received += 1
                     probe.peak = max(probe.peak, peak)
                     let output: Data
-                    if probe.source.channels == 2 {
+                    if stream.channels == 2 && probe.source.channels == 1 {
+                        // 自动有线下行已经展开为双声道，ch5 对照只取一个声道。
+                        var mono = Data(capacity: pcm.count / 2)
+                        pcm.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                            for i in stride(from: 0, to: bytes.count - 3, by: 4) {
+                                mono.append(bytes[i]); mono.append(bytes[i+1])
+                            }
+                        }
+                        output = mono
+                    } else if stream.channels == 1 && probe.source.channels == 2 {
                         var stereo = Data(capacity: pcm.count * 2)
                         pcm.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
                             for i in stride(from: 0, to: bytes.count - 1, by: 2) {
@@ -1616,7 +1715,11 @@ final class CarLifeSession {
                 }
                 if stream.lane == probe.source.lane { return }
             }
-            audioPacket(stream, pcm, peak: peak)
+            let written = audioPacket(stream, pcm, peak: peak)
+            if stream.id == liveCall?.id {
+                callDownBytes += written
+                callDownPeak = max(callDownPeak, peak)
+            }
         }
     }
 
@@ -1659,7 +1762,8 @@ final class CarLifeSession {
             if stream.role != .media { checkSilence(opened) }
         }
         guard let current = openAudio[lane] else { return 0 }
-        if audible { current.lastSound = now }
+        // 双向电话即使无人说话也在持续传包。只在真正停包、拆流或替换时释放其下行。
+        if audible || (wired && stream.role == .telephony) { current.lastSound = now }
         let before = current.bytes
         writeAudio(pcm, to: current)
         let written = current.bytes - before
@@ -1942,6 +2046,7 @@ final class CarLifeSession {
     func close(reason: String, linkClosed: Bool = false) {
         guard active else { return }
         finishProbe("车机连接结束", restore: false, linkClosed: linkClosed)
+        if streamMic && !linkClosed { applyStreamMic(false, isCall: plan2CallActive) }
         pendingProbe?.update(CallProbeStatus(prompt: "等待期间车机连接已结束，请分享报告。", manualChecks: manualCheckValues(),
                                              observation: "检测未启动 · \(Date())\n等待期间车机连接结束"))
         pendingProbe = nil

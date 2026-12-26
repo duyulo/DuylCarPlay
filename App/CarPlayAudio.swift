@@ -164,7 +164,7 @@ final class CarPlayAudio {
         let meter = type == 100 && audioType == "telephony" && microphonePort != nil ? CallUplinkMeter() : nil
         let stream = CarLifeAudioStream(type: type, audioType: audioType, rate: format.sampleRate,
                                         channels: format.channels, plan: plan,
-                                        overrideChannel: settings.integer(forKey: "duylCallDownlinkChannel"), uplink: meter)
+                                        overrideChannel: settings.integer(forKey: "duylCallDownlinkChannel"), uplink: meter, wired: wired)
         self.stream = stream
         // 建流时固定出口；本机预览没有 CarLife 接收端，仍由 AVAudioEngine 播放。
         let audioRoute = settings.integer(forKey: "duylAudioRoute")
@@ -747,7 +747,10 @@ final class NativeMicrophone {
     /// default), 1 = 1400 ms (Gemini: head-unit lane needs
     /// 1.0-1.2 s; conflicts with 1.10.3, manual A/B test).
     private var carProbeMs: Int {
-        UserDefaults.standard.object(forKey: "duylCarProbe") as? Int == 1 ? 1400 : 800
+        // 有线方案 2 的 B 组切换后，实车约 1.55–1.59 秒才记录到车机麦回传。
+        // 仅给自动选麦的 24k 前导语音留足等待时间，避免提前启动手机麦。
+        if speechGrace > 0 { return 2_000 }
+        return UserDefaults.standard.object(forKey: "duylCarProbe") as? Int == 1 ? 1400 : 800
     }
     /// 1.10.17 call timing switch (assistant disagreement,
     /// settled: 嬴政 correct, 商鞅 conceded):
@@ -1228,7 +1231,7 @@ final class NativeMicrophone {
                     // 1.10.20 GPT排序: dual frames once per session,
                     // no 800ms resend (resets head-unit audio pipe).
                     self.carMicResent = true
-                    self.onLog?("[CALL-TX] 通话探测 \(self.carProbeMs)ms 无 ch5，双帧同会话只发一次不重发，保持车机通道等 ch5（本地兜底 4s 后判）")
+                    self.onLog?("[CALL-TX] 通话探测 \(self.carProbeMs)ms 无 ch5，继续等车机麦，不切手机麦")
                 }
                 return
             }
@@ -1243,7 +1246,7 @@ final class NativeMicrophone {
             let limit = self.combo.isCar && real == 0 ? carProbe : (peak < Self.hitPeakThreshold ? (self.isCall ? 5.0 : 1.2) : 3.0)
             if elapsed >= limit, real == 0 || peak < Self.hitPeakThreshold {
                 let reason = self.combo.isCar && real == 0
-                    ? "\(self.carProbeMs)ms 无 ch5 数据（车机未送，已重发开麦帧）"
+                    ? "\(self.carProbeMs)ms 无 ch5 数据"
                     : (real == 0 ? "3 秒无真实包（峰值 \(peak)）" : "\(String(format: "%.1f", elapsed)) 秒只有静音包（真实包 \(real)，峰值 \(peak)/32768 低于命中阈值 \(Self.hitPeakThreshold)，疑 CarAudio 自环）")
                 self.advanceCombo(reason: reason)
             }
@@ -2281,7 +2284,7 @@ final class MicAutoTester {
                 // Silent at halfway: resend open + BT hint.
                 if self.peak < 256 {
                     Self.carMicOpen?(true, false, false)
-                    self.onLog?("车机麦克风无声提示：已重发开麦帧；蓝牙 HFP 可能抢占车机麦，断开 iPhone 与车机蓝牙后重试")
+                    self.onLog?("车机麦克风测试：1.5 秒内未检测到有效电平，继续等 ch5")
                 }
             }
             queue.asyncAfter(deadline: .now() + 3) {

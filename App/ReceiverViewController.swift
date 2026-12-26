@@ -2992,10 +2992,10 @@ extension ReceiverViewController {
                                  self?.log(idx == 1 ? CWL("通话方案已切 2 OpenXPlay通话（下次通话生效）") : CWL("通话方案已切 1 经典通话（下次通话生效）"))
                              })
                 ]),
-                SettingsSection(CWL("通话下行测试"), footer: CWL("自动：方案 2 通话和语音识别走 ch5，提示音和其他声音走 ch4，音乐走 ch3；方案 1 通话走 ch3。手动档保留 telephony/default 对照，不改麦克风。请挂断后切换再拨。"), [
+                SettingsSection(CWL("通话下行通道"), footer: CWL("有线方案 2 自动：对方声音走 ch3，车机麦回传走 ch5；语音识别走 ch5，提示音走 ch4。手动档只改下行，挂断后再切换。"), [
                     .control(CWL("通话下行通道"), icon: ("phone.fill", .systemGreen),
-                             savedChoice("duylCallDownlinkChannel", items: [CWL("自动（方案 2：ch5）"), CWL("ch3（媒体）"), CWL("ch4（导航语音）")], values: [0, 3, 4]) { [weak self] idx in
-                                 self?.log("[CALL-RX] 通话下行已选\(["自动", "ch3", "ch4"][idx])，下次建立音频流生效")
+                             savedChoice("duylCallDownlinkChannel", items: [CWL("自动（有线 ch3）"), CWL("ch3（媒体）"), CWL("ch4（导航语音）"), CWL("ch5（语音）")], values: [0, 3, 4, 5]) { [weak self] idx in
+                                 self?.log("[CALL-RX] 通话下行已选\(["自动", "ch3", "ch4", "ch5"][idx])，下次建立音频流生效")
                              })
                 ]),
                 SettingsSection(CWL("按声音类型"), footer: CWL("分类型出口设置暂只保存，实际蓝牙、扬声器和有线仍由总出口决定。CarLife 的音乐、提示和通话会按音频角色分流。"), [
@@ -3040,13 +3040,13 @@ extension ReceiverViewController {
                 callTestPrompt.text = "先选 CarLife 有线（USB），声音出口选自动或 MyLife（有线）。"
             } else if !phoneMicrophoneEnabled || (settings.object(forKey: "duylCallPlan") as? Int ?? 2) != 2
                         || settings.integer(forKey: "duylCallDownlinkChannel") != 0 {
-                callTestPrompt.text = "请返回声音设置，打开麦克风，选择方案 2 和自动 ch5，再接通微信。"
+                callTestPrompt.text = "建议打开麦克风，选择方案 2 和自动下行（有线 ch3）。"
             } else if !carLifeConnected {
                 callTestPrompt.text = "停车后，连接有线 CarLife。\n等车机显示画面，再接通微信语音。"
             } else {
-                callTestPrompt.text = "停车后接通微信语音。\n保持通话，回到这里点开始。"
+                callTestPrompt.text = "正常通话即可。接通或挂断后，点「查看通话实况」。"
             }
-            callTestDetail.text = "先完成下方人工清单：让对方依次拨微信语音、微信视频和手机号，再做三种车机外呼；每项都记录铃声、界面、接听按键和双方声音。然后保持微信语音接通，做六组协议检测；最后挂断并观察语音输入、音乐和锁屏保活。"
+            callTestDetail.text = "本次有线连接自动统计电话流、车机麦间断和采集包，不保存录音。查看实况不切通道、不播放提示音。"
         }
         let controller = page(CWL("一通电话自动检测")) { [unowned self] in
             var controls: [SettingsRow]
@@ -3072,7 +3072,10 @@ extension ReceiverViewController {
                 })
             } else {
                 controls = [
-                    .action("已接通，开始自动检测", icon: ("play.circle.fill", .systemGreen)) { [weak self] in
+                    .action("查看通话实况（当前或最近一次）", icon: ("waveform", .systemGreen)) { [weak self] in
+                        self?.runCallTest(.inspect)
+                    },
+                    .action("高级：六组对照（会切换声音）", icon: ("play.circle.fill", .systemOrange)) { [weak self] in
                         self?.runCallTest(.start)
                     }
                 ]
@@ -3103,7 +3106,7 @@ extension ReceiverViewController {
             }
             let help: String
             if self.callTestStep == nil {
-                help = "先按下方人工清单逐项实测并点“正常/异常”，再接通微信语音点开始。随后完成 A/B × ch5/ch3/ch4 六组；每组自动记录下行、车机麦回传、编码和静音收尾，并等待人工提交。"
+                help = "实况是点击时的统计，再点可刷新。日常使用只需查看实况。高级对照会切换开麦方式、播放提示音并等待人工提交。"
             } else if self.callTestWaitingForSubmit {
                 help = "本组已结束。请按实际听感选择三项结果，再点「提交本组并进入下一组」；未提交不会进入下一组。"
             } else {

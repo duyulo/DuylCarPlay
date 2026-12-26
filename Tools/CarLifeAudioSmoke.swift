@@ -127,13 +127,96 @@ struct CarLifeAudioSmoke {
         precondition(music.ids.suffix(2) == [196609, 196614])
         session.close(reason: "测试结束")
         precondition(music.ids.last == 196610)
-        try testProbe()
+        try testWiredCall()
+        try testProbe(wired: false)
+        try testProbe(wired: true)
         print("PASS: CarLife handshake, role lanes, PCM, silence, teardown, mic, VR, focus, manual ch3/ch4")
     }
 
+    /// 重放语音转电话、连续静音、停包、重开和挂断。实况读取不应发任何车机控制。
+    static func testWiredCall() throws {
+        let session = CarLifeSession(peer: "wired", width: 1280, height: 720, maxFPS: 30, wired: true)
+        let cmd = AudioTestLink(1), music = AudioTestLink(3), voice = AudioTestLink(5)
+        for link in [cmd, music, AudioTestLink(4), voice] { session.attach(link) }
+        try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
+        try session.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data()))
+        precondition(session.authenticated)
+        var now = 0.0
+        var pending: [() -> Void] = []
+        session.audioTime = { now }
+        session.scheduleAfter = { _, work in pending.append(work) }
+        let meter = CallUplinkMeter()
+        let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
+                                      plan: 2, overrideChannel: 0, uplink: meter, wired: true)
+        let forced = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
+                                        plan: 2, overrideChannel: 5, wired: true)
+        let speech = CarLifeAudioStream(type: 100, audioType: "speechrecognition", rate: 24_000, channels: 1,
+                                        plan: 2, overrideChannel: 0, wired: true)
+        precondition(call.automaticWiredCall && call.lane == .music && call.channels == 2 && call.rate == 48_000)
+        precondition(forced.lane == .voice && forced.channels == 1 && !forced.automaticWiredCall)
+        precondition(speech.lane == .voice && speech.channels == 1 && speech.rate == 24_000)
+        let start = cmd.frames.count
+        session.audio(.started(speech))
+        session.setCarMicOpen(true)
+        session.audio(.ended(speech))
+        session.audio(.started(call))
+        session.setCarMicOpen(true, isCall: true)
+        session.setCarMicOpen(true, isCall: true)
+        precondition(Array(cmd.ids.dropFirst(start)) == [65572] && cmd.frames.last?.stamp == 0)
+        let silence = Data(count: 3840)
+        for i in 0...500 {
+            now = Double(i) / 50
+            session.audio(.pcm(call, silence, peak: 0))
+            if i > 0 && i % 100 == 0 { pending.removeFirst()() }
+        }
+        precondition(music.ids.filter { $0 == 196609 }.count == 1 && !music.ids.contains(196610))
+        precondition(voice.frames.isEmpty && pending.count == 1)
+        try session.receive(CarLifeMessage(channel: 5, id: 360449, payload: Data([0, 1])))
+        meter.record(Data([1, 0]))
+        meter.record(nil)
+        session.callTest(.inspect) { status in
+            precondition(status.observation.contains("ch3 48000Hz/2声道") && status.detail.contains("ch5 收到 1 帧"))
+            precondition(status.detail.contains("有电平 1 包，补静音 1 包"))
+        }
+        precondition(!meter.testing && cmd.frames.count == start + 1 && music.ids.last == 196614)
+        now = 12.1
+        pending.removeFirst()()
+        precondition(music.ids.last == 196610)
+        session.setCarMicOpen(false, isCall: true, preserveCallState: true)
+        session.setCarMicOpen(true, isCall: true, preserveCallState: true)
+        session.audio(.pcm(call, silence, peak: 0))
+        session.audio(.ended(call))
+        session.setCarMicOpen(false, isCall: true)
+        precondition(music.ids.suffix(3) == [196609, 196614, 196610])
+        precondition(Array(cmd.ids.dropFirst(start)) == [65572, 65571, 65572, 65571])
+        precondition(cmd.frames.dropFirst(start).allSatisfy { $0.stamp == 0 })
+        session.callTest(.inspect) { status in
+            precondition(status.prompt.contains("已结束") && status.detail.contains("有电平 1 包"))
+        }
+        // 电话关麦后，独立语音请求仍能重新开麦并连续接收 ch5，且不覆盖通话统计。
+        let beforeSpeech = cmd.frames.count
+        var received = 0
+        session.onCarMicPCM = { _, channel, id in
+            precondition(channel == 5 && id == 360449)
+            received += 1
+        }
+        session.audio(.started(speech))
+        session.setCarMicOpen(true)
+        for _ in 0..<50 {
+            try session.receive(CarLifeMessage(channel: 5, id: 360449, payload: Data([0, 1])))
+        }
+        session.audio(.ended(speech))
+        session.setCarMicOpen(false)
+        precondition(received == 50 && Array(cmd.ids.dropFirst(beforeSpeech)) == [65572, 65571])
+        precondition(cmd.frames.dropFirst(beforeSpeech).allSatisfy { $0.stamp == 0 })
+        session.callTest(.inspect) { status in precondition(status.detail.contains("ch5 收到 1 帧")) }
+        session.close(reason: "日常通话结束")
+        print("PASS: wired mic handover, type 0, stable ch3, ch5 capture, passive report, stall and teardown")
+    }
+
     /// 用虚拟时钟跑完整通话，检查真实写出的帧、屏幕提示，以及取消后遗留的定时器。
-    static func testProbe() throws {
-        let session = CarLifeSession(peer: "probe", width: 1280, height: 720, maxFPS: 30)
+    static func testProbe(wired: Bool) throws {
+        let session = CarLifeSession(peer: "probe", width: 1280, height: 720, maxFPS: 30, wired: wired)
         let cmd = AudioTestLink(1), music = AudioTestLink(3), prompt = AudioTestLink(4), voice = AudioTestLink(5)
         for link in [cmd, music, prompt, voice] { session.attach(link) }
         try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
@@ -176,7 +259,7 @@ struct CarLifeAudioSmoke {
         session.audio(.ended(downOnly))
         let meter = CallUplinkMeter()
         let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
-                                      plan: 2, overrideChannel: 0, uplink: meter)
+                                      plan: 2, overrideChannel: 0, uplink: meter, wired: wired)
         session.audio(.started(call))
         precondition(call.speechGrace(wired: true, plan: 2, source: 0) == 0)
         test(.start)
@@ -187,13 +270,14 @@ struct CarLifeAudioSmoke {
         advance(to: 0)
         precondition(status.step != nil && status.observation.isEmpty)
         let mono = Data([0x34, 0x12])
+        let input = wired ? mono + mono : mono
         for (i, link) in [voice, music, prompt, voice, music, prompt].enumerated() {
             let base = Double(i * 9)
             let step = status.step!
             precondition(meter.testing && meter.needsFreshOpen == (i >= 3))
             precondition(status.prompt.contains("第\(i + 1)组") && status.prompt.contains("听车机"))
             let start = link.frames.count
-            session.audio(.pcm(call, mono, peak: 4660))
+            session.audio(.pcm(call, input, peak: 4660))
             precondition(link.frames.count == start)
             advance(to: base + 0.5)
             let format = try CarLifeProto(parsing: link.frames[start].payload)
@@ -205,7 +289,7 @@ struct CarLifeAudioSmoke {
             meter.record(Data([0x01, 0x00]))
             advance(to: base + 2)
             precondition(status.prompt.contains("听对方"))
-            session.audio(.pcm(call, mono, peak: 4660))
+            session.audio(.pcm(call, input, peak: 4660))
             precondition(link.frames.last?.payload == (channels == 1 ? mono : mono + mono))
             if i == 1 { test(.mark(step, .voice)) }
             if i == 2 { test(.mark(step, .uplink)) }
@@ -230,10 +314,10 @@ struct CarLifeAudioSmoke {
             status.report.contains("微信视频来电：车机铃声=未记录"))
         precondition(lines[0].contains("提示音=听到") && lines[1].contains("人声=听到") && lines[2].contains("对方听到我=听到"))
         precondition(lines.filter { $0.contains("人声=听到") }.count == 1)
-        precondition(cmd.frames.filter { $0.id == 65572 }.map(\.stamp) == [3, 0, 3])
-        precondition(cmd.frames.filter { $0.id == 65571 }.map(\.stamp) == [3, 0])
-        session.audio(.pcm(call, mono, peak: 4660))
-        precondition(voice.frames.last?.payload == mono)
+        precondition(cmd.frames.filter { $0.id == 65572 }.map(\.stamp) == (wired ? [0, 3, 0] : [3, 0, 3]))
+        precondition(cmd.frames.filter { $0.id == 65571 }.map(\.stamp) == (wired ? [0, 3] : [3, 0]))
+        session.audio(.pcm(call, input, peak: 4660))
+        precondition((wired ? music : voice).frames.last?.payload == input)
 
         test(.check(.incomingVoiceRing, passed: true))
         precondition(status.report.contains("微信语音来电：车机铃声=正常"))
@@ -242,6 +326,7 @@ struct CarLifeAudioSmoke {
         advance(to: 65)
         precondition(status.waitingForSubmit)
         test(.stop)
+        if wired { precondition(cmd.frames.last?.id == 65572 && cmd.frames.last?.stamp == 0) }
         let count = voice.frames.count
         precondition(!meter.testing && status.report.contains("未完成") && voice.frames.count == count)
         test(.start)

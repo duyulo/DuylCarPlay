@@ -89,12 +89,14 @@ final class WiredCarLifeOutput: NSObject {
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
         queue.async { [weak self] in
             guard let session = self?.session else {
-                if case .start = action {
+                switch action {
+                case .start, .inspect:
                     self?.log("[通话检测] 点击开始：当前无有线会话")
                     DispatchQueue.main.async {
                         update(CallProbeStatus(prompt: "请连接 USB，等待车机显示 CarPlay 画面。",
                                                observation: "检测未启动 · \(Date())\n当前无有线会话"))
                     }
+                default: break
                 }
                 return
             }
@@ -267,7 +269,7 @@ final class WiredCarLifeOutput: NSObject {
         inbound = Data(); outbound = []; outboundBytes = 0
         firstBytesLogged = false; authAnswered = false
         feeder.reset()
-        let session = CarLifeSession(peer: acc.name, width: videoWidth, height: videoHeight, maxFPS: maxFPS)
+        let session = CarLifeSession(peer: acc.name, width: videoWidth, height: videoHeight, maxFPS: maxFPS, wired: true)
         session.log = { [weak self] in self?.log("CarLife 有线 \($0)") }
         session.onState = { [weak self] in self?.state($0) }
         session.onConnected = { [weak self] in DispatchQueue.main.async { self?.onConnected?() } }
