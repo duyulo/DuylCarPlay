@@ -1336,9 +1336,10 @@ final class CarLifeSession {
     /// 18:13/18:15 两通挂断后媒体流 31–35 秒才重 SETUP，
     /// 单次 play 不够，用户需手动切回。
     private func restoreMusicAfterCall(reason: String) {
-        guard wired, active, authenticated, phoneState == .idle, liveCall == nil else { return }
+        guard active, authenticated, phoneState == .idle, liveCall == nil else { return }
         musicHeld = false
         onControl?(.play)
+        guard wired else { return }
         send(1, 65563)
         sendModuleStatus(force: true)
         log?("[音频] 挂断接回 CarPlay 音道（\(reason)）：play+FOREGROUND+模块表")
