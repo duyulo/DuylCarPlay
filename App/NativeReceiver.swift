@@ -32,6 +32,10 @@ final class NativeReceiver {
     private var generation = UUID()
     /// 1.9.9: live media session for head-unit mic feed (queue-confined).
     private weak var currentMedia: CarPlayMediaSession?
+    private var channelCheckID = UUID()
+    private var projectionCallback: DispatchWorkItem?
+    private var lastProjectionFrameAt: TimeInterval?
+    private var lastFeedbackAt: TimeInterval?
     private var airPlayIdentity: AirPlayCredentials?
     private let carLife = CarLifeOutput()
     private let wiredCarLife = WiredCarLifeOutput()
@@ -59,7 +63,7 @@ final class NativeReceiver {
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onProjectionVideoReady: (() -> Void)?
     var onFailure: (() -> Void)?
-    var onEventChannelClosed: (() -> Void)?
+    var onMediaStalled: ((String) -> Void)?
 
     /// 1.10.8: route car mic open/close to both outputs.
     func setCarMicOpen(_ open: Bool, isCall: Bool = false, preserveCallState: Bool = false) {
@@ -182,6 +186,9 @@ final class NativeReceiver {
                         self.log(CWL("收到控制连接"))
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
                     case .failed, .cancelled:
+                        if self.sessions[id] === state, let media = state.media, media === self.currentMedia {
+                            self.channelClosed("控制 \(update)")
+                        }
                         state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
                     default: break
                     }
@@ -308,7 +315,57 @@ final class NativeReceiver {
     private static func containsRandomAccess(_ accessUnit: Data, codec: VideoCodec) -> Bool {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
+    // 只在真实通道异常关闭后复查。按接收队列中的帧和反馈判断，不依赖前台预览或 USB 心跳。
+    private func channelClosed(_ reason: String) {
+        guard lastProjectionFrameAt != nil, let stalled = onMediaStalled else { return }
+        let check = UUID()
+        channelCheckID = check
+        let closedAt = ProcessInfo.processInfo.systemUptime
+        log("[MEDIA-HEALTH] \(reason) 关闭，2秒后复核投屏")
+        func recheck() {
+            guard self.channelCheckID == check, let lastFrame = self.lastProjectionFrameAt else { return }
+            let media = self.currentMedia
+            let video = media?.hasVideoChannel == true
+            let event = media?.hasEventChannel == true
+            let now = ProcessInfo.processInfo.systemUptime
+            let feedback = self.lastFeedbackAt ?? 0
+            if event && video {
+                self.log("[MEDIA-HEALTH] 通道已恢复，取消重连")
+                return
+            }
+            let freshFrame = lastFrame > closedAt && now - lastFrame < 6
+            let freshFeedback = feedback > closedAt && now - feedback < 6
+            let liveCall = media?.callInProgress == true &&
+                (now - closedAt < 10 || freshFeedback || media?.hasRecentCallPCM == true)
+            // 有画面或反馈也不代表触控事件还能送达。非通话期最多给通道 10 秒自行恢复。
+            if liveCall || ((freshFrame || freshFeedback) && now - closedAt < 10) {
+                if now - closedAt < 4 { self.log("[MEDIA-HEALTH] 仍有活动，暂缓重连：视频=\(video) 反馈=\(freshFeedback) 电话=\(liveCall)") }
+                self.queue.asyncAfter(deadline: .now() + 2) { recheck() }
+                return
+            }
+            self.log("[MEDIA-HEALTH] 投屏失效：事件=\(event) 视频=\(video) 距上帧=\(Int((now - lastFrame) * 1000))ms 距反馈=\(feedback > 0 ? Int((now - feedback) * 1000) : -1)ms")
+            self.channelCheckID = UUID()
+            // 只退役本轮本机控制和媒体，保留监听、USB、车机握手与画中画。
+            if let media, let id = self.sessions.first(where: { $0.value.media === media })?.key {
+                self.sessions.removeValue(forKey: id)?.media = nil
+                self.connections.removeValue(forKey: id)?.cancel()
+                media.stop()
+            }
+            self.currentMedia = nil
+            self.touchSlots.reset()
+            self.localSkipping = false
+            self.keyframeWantedSince = nil
+            self.projectionCallback?.cancel()
+            let work = DispatchWorkItem { stalled(reason) }
+            self.projectionCallback = work
+            DispatchQueue.main.async(execute: work)
+        }
+        queue.asyncAfter(deadline: .now() + 2) { recheck() }
+    }
+
     private func stopOnQueue() {
+        projectionCallback?.cancel(); projectionCallback = nil
+        channelCheckID = UUID(); lastProjectionFrameAt = nil; lastFeedbackAt = nil; currentMedia = nil
         DispatchQueue.main.async { [weak self] in self?.discoveryService?.stop(); self?.discoveryService = nil }
         generation = UUID(); listener?.cancel(); listener = nil
         carLife.stop()
@@ -401,7 +458,11 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
-                media.onEventChannelClosed = { [weak self] in DispatchQueue.main.async { self?.onEventChannelClosed?() } }
+                media.wiredCarLifeEnabled = configuration.carLifeWiredEnabled
+                media.onChannelClosed = { [weak self, weak media] reason in
+                    guard let self, let media, self.currentMedia === media else { return }
+                    self.channelClosed(reason)
+                }
                 media.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                 // 1.8.9: wired CarLife audio PCM forward.
                 // Only claim the PCM tap when a CarLife output exists;
@@ -416,12 +477,15 @@ final class NativeReceiver {
                 if let nightMode { media.setNightMode(nightMode) }
                 var reportedProjectionVideo = false
                 let projectionVideoReady = onProjectionVideoReady
-                media.onVideo = { [weak self] data, codec in
-                    guard let self else { return }
+                media.onVideo = { [weak self, weak media] data, codec in
+                    guard let self, let media, self.currentMedia === media else { return }
+                    self.lastProjectionFrameAt = ProcessInfo.processInfo.systemUptime
                     let keyframe = Self.containsRandomAccess(data, codec: codec)
                     if keyframe, !reportedProjectionVideo, let projectionVideoReady {
                         reportedProjectionVideo = true
-                        DispatchQueue.main.async { projectionVideoReady() }
+                        let work = DispatchWorkItem { projectionVideoReady() }
+                        self.projectionCallback = work
+                        DispatchQueue.main.async(execute: work)
                     }
                     if keyframe { self.keyframeArrived() }
                     if configuration.carLifeEnabled { self.carLife.append(data, codec: codec) }
@@ -444,6 +508,10 @@ final class NativeReceiver {
                     }
                 }
                 state.media = media
+                // 新会话取消上代排队中的恢复或首帧通知。保留本轮曾出图的时间，
+                // 以便新流在首帧前断开时也能恢复；旧时间早于关闭时间，不算新帧。
+                projectionCallback?.cancel(); projectionCallback = nil
+                channelCheckID = UUID(); lastFeedbackAt = nil
                 currentMedia = media
             }
             do {
@@ -488,6 +556,7 @@ final class NativeReceiver {
             log(CWL("已生成 MFiSAP 响应，正在等待 iPhone 接受"))
             return RTSPResponse(body: body)
         case ("POST", "/feedback"):
+            if let media = state.media, currentMedia === media { lastFeedbackAt = ProcessInfo.processInfo.systemUptime }
             if let feedback = try state.media?.feedback() {
                 return RTSPResponse(body: feedback, contentType: "application/x-apple-binary-plist")
             }
@@ -526,6 +595,10 @@ final class NativeReceiver {
                 log("CarPlay TEARDOWN details: no property-list dictionary; bytes=\(request.body.count)")
             }
             if try state.media?.teardown(request.body) == true {
+                if let media = state.media, media === currentMedia {
+                    projectionCallback?.cancel(); projectionCallback = nil
+                    channelCheckID = UUID(); lastFeedbackAt = nil; currentMedia = nil
+                }
                 state.media = nil
                 log("CarPlay TEARDOWN: all media stopped; control connection may remain open")
             }

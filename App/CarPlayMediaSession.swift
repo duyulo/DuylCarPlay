@@ -49,11 +49,14 @@ final class CarPlayMediaSession {
     var onAudio: ((CarLifeAudioEvent) -> Void)?
     /// 1.9.0: phone-microphone capture state for UI.
     var onMicrophoneState: ((Bool, String) -> Void)?
+    var wiredCarLifeEnabled = false
     /// Queue-confined source lifecycle. No timer: a quiet TCP stream can be a static page.
     /// Consumers opt in; existing output transports keep their current stop policies.
     var onVideoSourceState: ((UUID, Bool) -> Void)?
-    /// 1.10.22: event channel (HID + forceKeyFrame) closed mid-session.
-    var onEventChannelClosed: (() -> Void)?
+    var onChannelClosed: ((String) -> Void)?
+    var hasVideoChannel: Bool { video != nil }
+    var callInProgress: Bool { audio[100]?.audioType == "telephony" }
+    var hasRecentCallPCM: Bool { audio[100]?.hasRecentCallPCM == true }
     init(queue: DispatchQueue, secret: SymmetricKey, peerAddress: String, audioEnabled: Bool, hevc: Bool,
          verifiedStreams: VerifiedMediaStreams? = nil) {
         self.queue = queue; self.secret = secret; self.peerAddress = peerAddress
@@ -99,16 +102,22 @@ final class CarPlayMediaSession {
                             onLog?(CWL("麦克风上行格式不支持（{1}/{2} 声道），不采集", [String(describing: format.name), String(describing: format.channels)]))
                         }
                     }
+                    let setupStarted = ProcessInfo.processInfo.systemUptime
                     audio.removeValue(forKey: type.intValue)?.stop()
                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort,
-                        type: type.intValue, audioType: audioType, onAudio: onAudio)
+                        type: type.intValue, audioType: audioType, onAudio: onAudio, wired: wiredCarLifeEnabled)
                     output.onLog = { [weak self] in self?.onLog?($0) }
                     output.onMicrophoneState = { [weak self] capturing, detail in self?.onMicrophoneState?(capturing, detail) }
                     // Capture starts at SETUP, not on first downlink
                     // packet: Siri/call uplink is requested before
                     // (or without) downlink audio.
+                    let built = ProcessInfo.processInfo.systemUptime
                     output.beginMicrophone()
+                    if requestsMicrophone {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        onLog?("[音频时序] \(audioType) 建流 \(Int((built - setupStarted) * 1000))ms，上行交接 \(Int((now - built) * 1000))ms")
+                    }
                     audio[type.intValue] = output
                     hadAudio = true
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
@@ -135,7 +144,7 @@ final class CarPlayMediaSession {
             let listener = try MediaTCPListener(queue: queue, peerAddress: peerAddress); eventListener = listener
             listener.onConnection = { [weak self, weak listener] connection in
                 guard let self else { return }
-                guard self.verifiedStreams == nil || self.eventListener === listener else { connection.stop(); return }
+                guard let listener, self.eventListener === listener else { connection.stop(); return }
                 self.acceptEvent(connection)
             }
             if let proposed = values["features"] as? [String] {
@@ -172,13 +181,14 @@ final class CarPlayMediaSession {
         videoPackets = 0
         videoBytes = 0
         let listener = try MediaTCPListener(queue: queue, peerAddress: peerAddress); videoListener = listener
-        listener.onConnection = { [weak self] connection in
-            guard let self, self.video == nil else { connection.stop(); return }
+        listener.onConnection = { [weak self, weak listener] connection in
+            guard let self, let listener, self.videoListener === listener, self.video == nil else { connection.stop(); return }
             self.videoBytes = 0
             self.videoPackets = 0
             self.video = connection; self.onLog?(CWL("视频 TCP 通道已连接"))
-            connection.onBytes = { [weak self] bytes in
-                guard let self, let screen = self.screen else { return }
+            connection.reportsTerminalState = true
+            connection.onBytes = { [weak self, weak connection] bytes in
+                guard let self, let connection, self.video === connection, let screen = self.screen else { return }
                 self.videoBytes += bytes.count
                 do {
                     for unit in try screen.append(bytes) {
@@ -190,7 +200,12 @@ final class CarPlayMediaSession {
                     }
                 } catch { self.onLog?(CWL("视频数据被拒绝：{1}", [String(describing: error)])); throw error }
             }
-            connection.onClose = { [weak self] _ in self?.video = nil; self?.onLog?(CWL("视频通道已关闭")) }
+            connection.onClose = { [weak self, weak connection] reason in
+                guard let self, let connection, self.video === connection else { return }
+                self.video = nil
+                self.onLog?("视频通道已关闭：\(reason)")
+                self.onChannelClosed?("视频 \(reason)")
+            }
             connection.start()
             self.armFirstVideoRecovery()
         }
@@ -257,12 +272,12 @@ final class CarPlayMediaSession {
             return
         }
         event = connection
-        connection.reportsTerminalState = verifiedStreams != nil
+        connection.reportsTerminalState = true
         eventCipher = ControlCipher(readKey: PairVerify.derive(secret, salt: "Events-Salt", info: "Events-Read-Encryption-Key"),
             writeKey: PairVerify.derive(secret, salt: "Events-Salt", info: "Events-Write-Encryption-Key"))
         onLog?(CWL("加密事件通道已连接"))
         connection.onBytes = { [weak self, weak connection] bytes in
-            guard let self, let connection, self.verifiedStreams == nil || self.event === connection, let cipher = self.eventCipher else { return }
+            guard let self, let connection, self.event === connection, let cipher = self.eventCipher else { return }
             for request in try self.eventParser.append(cipher.receive(bytes)) {
                 if request.method.hasPrefix("RTSP/") || request.method.hasPrefix("HTTP/") {
                     // Answer to one of our commands; only failures are worth a log line.
@@ -272,10 +287,11 @@ final class CarPlayMediaSession {
                 try connection.send(cipher.encrypt(RTSPResponse().encoded(for: request)))
             }
         }
-        connection.onClose = { [weak self, weak connection] _ in
-            guard let self, self.verifiedStreams == nil || self.event === connection else { return }
-            self.event = nil; self.eventCipher = nil; self.onLog?(CWL("事件通道已关闭"))
-            self.onEventChannelClosed?()
+        connection.onClose = { [weak self, weak connection] reason in
+            guard let self, let connection, self.event === connection else { return }
+            self.event = nil; self.eventCipher = nil
+            self.onLog?("事件通道已关闭：\(reason)")
+            self.onChannelClosed?("事件 \(reason)")
         }
         connection.start()
         flushNightMode()

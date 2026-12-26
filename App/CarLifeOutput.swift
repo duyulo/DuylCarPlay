@@ -798,6 +798,9 @@ final class CarLifeSession {
     }
     private var openAudio: [AudioLane: OpenAudio] = [:]
     private var liveCall: CarLifeAudioStream?
+    private var mainAudio: CarLifeAudioStream?
+    private var lastCallEndedAt: TimeInterval?
+    private var pendingProbe: (id: UUID, update: (CallProbeStatus) -> Void)?
     private var callProbe: CallProbe?
     private var manualChecks: [CallProbeCheck: Bool] = [:]
     private var lastCallProbeBaseReport = ""
@@ -1396,37 +1399,67 @@ final class CarLifeSession {
         return marked.isEmpty ? "人工场景尚未记录" : marked.joined(separator: "\n")
     }
 
+    private func startCallTest(wait: Bool, update: @escaping (CallProbeStatus) -> Void) {
+        let stream = mainAudio.map { "\($0.role.rawValue) ch\($0.lane.rawValue) \($0.rate)Hz/\($0.channels)声道" } ?? "无"
+        let ended = lastCallEndedAt.map { "\(Int((audioTime() - $0) * 1000))ms前" } ?? "无"
+        let ready = active && authenticated && scheduleAfter != nil && [1, 3, 4, 5].allSatisfy { channels[$0] != nil }
+        let detail = "有线就绪=\(ready) type100=\(stream) 电话流=\(liveCall != nil) 上行计数器=\(liveCall?.uplink != nil) 车机麦已请求=\(carMicOpen) 方案2通话态=\(plan2CallActive) 最近电话拆流=\(ended)"
+        log?("[通话检测] \(wait ? "点击开始" : "延迟复查") \(detail)")
+        func unavailable(_ prompt: String) {
+            log?("[通话检测] 未启动：\(prompt)")
+            update(CallProbeStatus(prompt: prompt, detail: detail, manualChecks: manualCheckValues(),
+                                   observation: "检测未启动 · \(Date())\n\(prompt)\n\(detail)"))
+        }
+        guard ready else { unavailable("请先连接有线 CarLife，等车机显示画面。"); return }
+        guard let call = liveCall, let meter = call.uplink, carMicOpen, plan2CallActive else {
+            if wait, let scheduleAfter {
+                let request = UUID()
+                pendingProbe = (request, update)
+                update(CallProbeStatus(prompt: "正在等待 CarPlay 电话流和车机麦，请保持接通，3 秒后自动复查。", detail: detail, manualChecks: manualCheckValues()))
+                scheduleAfter(3) { [weak self] in
+                    guard let self, self.pendingProbe?.id == request, self.active else { return }
+                    self.pendingProbe = nil
+                    self.startCallTest(wait: false, update: update)
+                }
+            } else if liveCall == nil {
+                let reason = mainAudio?.role == .voice ? "当前只有语音识别流。" : (lastCallEndedAt == nil ? "有线端未收到电话流。" : "上一条电话流已结束。")
+                unavailable(reason + "双方有声也可能走其他音频路径。请查看微信的音频输出并分享报告。")
+            } else if liveCall?.uplink == nil {
+                unavailable("已有电话下行，但没有上行计数器。请检查麦克风总开关，分享报告。")
+            } else if !carMicOpen {
+                unavailable("电话流已建立，车机开麦请求尚未生效。请分享报告。")
+            } else {
+                unavailable("车机麦已请求，但未进入方案 2 通话态。请确认通话方案并分享报告。")
+            }
+            return
+        }
+        guard call.lane == .voice, call.rate == 48_000, call.channels == 1 else {
+            unavailable("当前是 ch\(call.lane.rawValue) · \(call.rate)Hz/\(call.channels)声道。请将通话下行选「自动」，重新接通微信语音（48k 单声道）。")
+            return
+        }
+        // 首轮允许先填人工清单；已有上一轮报告时，开始新轮次先丢弃旧结果。
+        if !lastCallProbeBaseReport.isEmpty { manualChecks.removeAll() }
+        if openAudio[call.lane]?.stream.id == call.id { endAudio(call.lane, reason: "开始检测") }
+        lastCallProbeBaseReport = ""
+        let probe = CallProbe(meter: meter, update: update,
+                              manualChecks: { [weak self] in self?.manualCheckValues() ?? [:] })
+        callProbe = probe
+        beginProbeStep(probe)
+    }
+
     func callTest(_ action: CallProbeAction, update: @escaping (CallProbeStatus) -> Void) {
         switch action {
         case .resetChecks:
             guard callProbe == nil else { return }
+            pendingProbe = nil
             manualChecks.removeAll()
             lastCallProbeBaseReport = ""
             update(CallProbeStatus(prompt: "人工场景已清空，请按清单逐项测试并记录。",
                                    detail: manualCheckSummary(), manualChecks: manualCheckValues()))
         case .start:
             guard callProbe == nil else { return }
-            guard active, authenticated, scheduleAfter != nil,
-                  [1, 3, 4, 5].allSatisfy({ channels[$0] != nil }) else {
-                update(CallProbeStatus(prompt: "请先连接有线 CarLife，等车机显示画面。"))
-                return
-            }
-            guard let call = liveCall, let meter = call.uplink, carMicOpen, plan2CallActive else {
-                update(CallProbeStatus(prompt: "还没有可检测的双向通话。请确认方案 2 和麦克风总开关已开，接通微信语音后回到这里再点开始。"))
-                return
-            }
-            guard call.lane == .voice, call.rate == 48_000, call.channels == 1 else {
-                update(CallProbeStatus(prompt: "当前是 ch\(call.lane.rawValue) · \(call.rate)Hz/\(call.channels)声道。请将通话下行选「自动」，重新接通微信语音（48k 单声道）。"))
-                return
-            }
-            // 首轮允许先填人工清单；已有上一轮报告时，开始新轮次先丢弃旧结果。
-            if !lastCallProbeBaseReport.isEmpty { manualChecks.removeAll() }
-            if openAudio[call.lane]?.stream.id == call.id { endAudio(call.lane, reason: "开始检测") }
-            lastCallProbeBaseReport = ""
-            let probe = CallProbe(meter: meter, update: update,
-                                  manualChecks: { [weak self] in self?.manualCheckValues() ?? [:] })
-            callProbe = probe
-            beginProbeStep(probe)
+            pendingProbe = nil
+            startCallTest(wait: true, update: update)
         case .heard(let step, let voice):
             guard let probe = callProbe, probe.source.id == step else { return }
             if voice { probe.heardVoice.toggle() } else { probe.heardCue.toggle() }
@@ -1466,6 +1499,7 @@ final class CarLifeSession {
                                        manualChecks: values))
             }
         case .stop:
+            pendingProbe = nil
             finishProbe("手动停止", restore: true)
         }
     }
@@ -1543,14 +1577,17 @@ final class CarLifeSession {
         guard active else { return }
         switch event {
         case .started(let stream):
+            if stream.type == 100 { mainAudio = stream }
             if stream.role == .media { musicHeld = false }
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 liveCall = stream
             }
         case .ended(let stream):
+            if stream.id == mainAudio?.id { mainAudio = nil }
             if stream.id == liveCall?.id {
                 finishProbe("通话流结束", restore: false)
+                lastCallEndedAt = audioTime()
                 liveCall = nil
             }
             if openAudio[stream.lane]?.stream.id == stream.id { endAudio(stream.lane, reason: "拆流") }
@@ -1905,6 +1942,10 @@ final class CarLifeSession {
     func close(reason: String, linkClosed: Bool = false) {
         guard active else { return }
         finishProbe("车机连接结束", restore: false, linkClosed: linkClosed)
+        pendingProbe?.update(CallProbeStatus(prompt: "等待期间车机连接已结束，请分享报告。", manualChecks: manualCheckValues(),
+                                             observation: "检测未启动 · \(Date())\n等待期间车机连接结束"))
+        pendingProbe = nil
+        mainAudio = nil
         liveCall = nil
         if linkClosed {
             openAudio.removeAll()

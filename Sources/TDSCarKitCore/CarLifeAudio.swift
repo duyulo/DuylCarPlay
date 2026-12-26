@@ -7,6 +7,7 @@ struct CarLifeAudioStream {
     enum Lane: Int, CaseIterable { case music = 3, prompt = 4, voice = 5 }
 
     let id = UUID()
+    let type: Int
     let role: Role
     let lane: Lane
     let rate: Int
@@ -15,6 +16,7 @@ struct CarLifeAudioStream {
 
     init(type: Int, audioType: String, rate: Int, channels: Int, plan: Int, overrideChannel: Int,
          uplink: CallUplinkMeter? = nil) {
+        self.type = type
         self.uplink = uplink
         // OpenXPlay Relay AudioPolicy：default 不是第二路 telephony。
         switch audioType {
@@ -40,6 +42,11 @@ struct CarLifeAudioStream {
         let stereo48k = role == .media || manual || plan == 1
         self.rate = stereo48k ? 48_000 : rate
         self.channels = stereo48k ? 2 : channels
+    }
+
+    /// 有线自动选麦时，给短暂的语音识别流留出切入电话的时间，不提前激活手机录音。
+    func speechGrace(wired: Bool, plan: Int, source: Int) -> TimeInterval {
+        wired && plan == 2 && source == 0 && type == 100 && role == .voice && rate == 24_000 ? 3 : 0
     }
 }
 
@@ -180,4 +187,5 @@ struct CallProbeStatus {
     var report = ""
     var waitingForSubmit = false
     var manualChecks: [String: Bool] = [:]
+    var observation = ""
 }

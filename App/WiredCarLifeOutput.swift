@@ -90,7 +90,11 @@ final class WiredCarLifeOutput: NSObject {
         queue.async { [weak self] in
             guard let session = self?.session else {
                 if case .start = action {
-                    DispatchQueue.main.async { update(CallProbeStatus(prompt: "请连接 USB，等待车机显示 CarPlay 画面。")) }
+                    self?.log("[通话检测] 点击开始：当前无有线会话")
+                    DispatchQueue.main.async {
+                        update(CallProbeStatus(prompt: "请连接 USB，等待车机显示 CarPlay 画面。",
+                                               observation: "检测未启动 · \(Date())\n当前无有线会话"))
+                    }
                 }
                 return
             }

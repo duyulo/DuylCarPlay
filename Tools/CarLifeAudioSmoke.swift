@@ -139,7 +139,7 @@ struct CarLifeAudioSmoke {
         try session.receive(CarLifeMessage(channel: 1, id: 98305, payload: Data([8, 2, 16, 0])))
         try session.receive(CarLifeMessage(channel: 1, id: 98307, payload: Data()))
         precondition(session.authenticated)
-        var now = 0.0
+        var now = -12.0
         var scheduled: [(Double, () -> Void)] = []
         session.audioTime = { now }
         session.scheduleAfter = { delay, body in scheduled.append((now + delay, body)) }
@@ -156,14 +156,36 @@ struct CarLifeAudioSmoke {
         test(.resetChecks)
         test(.check(.incomingVoiceRing, passed: false))
         precondition(status.manualChecks[CallProbeCheck.incomingVoiceRing.rawValue] == false)
+        let speech = CarLifeAudioStream(type: 100, audioType: "speechrecognition", rate: 24_000, channels: 1, plan: 2, overrideChannel: 0)
+        precondition(speech.speechGrace(wired: true, plan: 2, source: 0) == 3)
+        precondition(speech.speechGrace(wired: false, plan: 2, source: 0) == 0)
+        precondition(speech.speechGrace(wired: true, plan: 1, source: 0) == 0)
+        precondition(speech.speechGrace(wired: true, plan: 2, source: 2) == 0)
+        session.audio(.started(speech))
         test(.start)
-        precondition(status.step == nil && status.prompt.contains("双向通话"))
+        precondition(status.step == nil && status.prompt.contains("自动复查"))
+        advance(to: -9)
+        precondition(status.observation.contains("语音识别流") && status.detail.contains("24000Hz"))
+        precondition(status.manualChecks[CallProbeCheck.incomingVoiceRing.rawValue] == false)
+        session.audio(.ended(speech))
+        let downOnly = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1, plan: 2, overrideChannel: 0)
+        session.audio(.started(downOnly))
+        test(.start)
+        advance(to: -6)
+        precondition(status.step == nil && status.observation.contains("没有上行计数器"))
+        session.audio(.ended(downOnly))
         let meter = CallUplinkMeter()
         let call = CarLifeAudioStream(type: 100, audioType: "telephony", rate: 48_000, channels: 1,
                                       plan: 2, overrideChannel: 0, uplink: meter)
         session.audio(.started(call))
-        session.setCarMicOpen(true, isCall: true)
+        precondition(call.speechGrace(wired: true, plan: 2, source: 0) == 0)
         test(.start)
+        advance(to: -3)
+        precondition(status.step == nil && status.observation.contains("开麦请求尚未生效"))
+        test(.start)
+        session.setCarMicOpen(true, isCall: true)
+        advance(to: 0)
+        precondition(status.step != nil && status.observation.isEmpty)
         let mono = Data([0x34, 0x12])
         for (i, link) in [voice, music, prompt, voice, music, prompt].enumerated() {
             let base = Double(i * 9)
@@ -236,8 +258,18 @@ struct CarLifeAudioSmoke {
         let commands = cmd.frames.count
         advance(to: 130)
         precondition(!meter.testing && meter.needsFreshOpen && status.report.contains("通话流结束"))
+        test(.start)
+        advance(to: 133)
+        precondition(status.observation.contains("上一条电话流已结束"))
+        test(.start)
+        test(.stop)
+        advance(to: 137)
+        precondition(status.prompt.contains("自动复查") && !meter.testing)
         precondition(cmd.frames.count == commands && cmd.frames.last?.id == 65571 && cmd.frames.last?.stamp == 0)
+        test(.start)
         session.close(reason: "检测测试结束")
+        advance(to: 141)
+        precondition(status.observation.contains("等待期间车机连接结束") && !meter.testing)
         print("PASS: guided call probe, six groups, cue/voice, meter, restore, cancellation, early teardown")
     }
 }

@@ -78,6 +78,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var callTestStep: UUID?
     private var callTestWaitingForSubmit = false
     private var callTestReport = ""
+    private var callTestObservation = ""
+    private var appBuildLabel: String {
+        let info = Bundle.main.infoDictionary
+        return "DuylCarPlay \(info?["CFBundleShortVersionString"] as? String ?? "-") (\(info?["CFBundleVersion"] as? String ?? "-"))"
+    }
     private var callTestManualResults: [CallProbeCheck: Int] = [:]
     private var soundOutput: SoundOutput {
         // CarLife output: wired audio claims the CarPlay audio
@@ -535,10 +540,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
-    private var lastVideoAt: Date?
+    private var projectionRecoveryID: UUID?
     private var lastAutoRestartAt: Date?
-    private var mediaWatchdog: Timer?
-    private var eventChannelDead = false
     private var identity: AccessoryIdentity?
     private var running = false
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
@@ -1073,27 +1076,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ])
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onControlVerified = { [weak self] in self?.sameDevice.didVerifyControl() }
-        receiver.onEventChannelClosed = { [weak self] in
-            guard let self, self.running, self.displayedVideo else { return }
-            self.eventChannelDead = true
-            let generation = self.localStartupID
-            self.log("[MEDIA-HEALTH] 事件通道关闭，2秒后自动重启CarPlay")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self, self.running, self.displayedVideo, self.localStartupID == generation else { return }
-                self.autoRestartCarPlay(reason: "事件通道关闭")
-            }
-        }
-        mediaWatchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            // Static page can be quiet: silence alone never restarts.
-            // Only silence + dead event channel (freeze signature) does.
-            guard let self, self.running, self.displayedVideo, self.eventChannelDead,
-                  let last = self.lastVideoAt, Date().timeIntervalSince(last) > 10 else { return }
-            self.log("[MEDIA-HEALTH] 视频静默超过10秒且事件通道已死，自动重启CarPlay")
-            self.autoRestartCarPlay(reason: "视频静默且事件通道已死")
-        }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
-            self.lastVideoAt = Date(); self.eventChannelDead = false
             // Nothing local is visible in the background without PiP: save the decoding work.
             if UIApplication.shared.applicationState == .background && !self.pictureInPicture.canKeepSessionInBackground {
                 self.skippedLocalVideo = true; return
@@ -1219,6 +1203,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
+            if let self, self.projectionRecoveryID != nil {
+                self.autoRestartCarPlay(reason: "本机投屏恢复失败：" + message)
+                return
+            }
             self?.stop(reason: "本机配件会话结束 onFinished")
             self?.statusLabel.text = message
         }
@@ -1440,7 +1428,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     deinit {
-        mediaWatchdog?.invalidate()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
     }
@@ -2074,6 +2061,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             stop(reason: manual ? "手动点按停止按钮" : "程序化 toggleReceiver 停止", manual: manual)
             return
         }
+        log("[启动版本] \(appBuildLabel)")
         // 启动前核对 Wi-Fi（对照 OpenXPlay WiFiStartupCheck）：明确不一致
         // 阻断并提示；读不到/超时放行。超时阈值为我方取值，非对方确证值。
         var decided = false
@@ -2167,8 +2155,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
+            receiver.onMediaStalled = { [weak self] reason in
+                guard let self, self.running, self.localStartupID == startupID, self.projectionRecoveryID == nil else { return }
+                let recovery = UUID()
+                self.projectionRecoveryID = recovery
+                let restarted = self.sameDevice.restartWiredProjection()
+                guard self.running, self.localStartupID == startupID, self.projectionRecoveryID == recovery else { return }
+                guard restarted else {
+                    self.autoRestartCarPlay(reason: reason)
+                    return
+                }
+                self.log("[MEDIA-HEALTH] \(reason)，保留 USB 车机会话，仅重连本机投屏")
+                self.updateProjectionActivity("reconnecting")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID, self.projectionRecoveryID == recovery else { return }
+                    self.autoRestartCarPlay(reason: "本机重连10秒未收到关键帧")
+                }
+            }
             receiver.onProjectionVideoReady = { [weak self] in
                 guard let self, self.running, self.localStartupID == startupID else { return }
+                if self.projectionRecoveryID != nil {
+                    self.projectionRecoveryID = nil
+                    self.log("[MEDIA-HEALTH] 本机重连已收到关键帧，取消完整重启")
+                }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - startupAt) * 1000)
                 self.log("本机 CarPlay 启动计时：收到首个视频关键帧，累计 \(elapsed) ms")
                 self.sameDevice.didReceiveVideo()
@@ -2310,12 +2319,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !preservingProjectionActivity { endProjectionActivity() }
         localStartupID = nil
         receiver.onProjectionVideoReady = nil
+        receiver.onMediaStalled = nil
+        projectionRecoveryID = nil
         networkStartupTask?.cancel()
         networkStartupTask = nil
         waitingForNetwork = false
         clearStartupHint()
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
-        running = false; keepAlive.carPlayActive = false; lastVideoAt = nil; eventChannelDead = false
+        running = false; keepAlive.carPlayActive = false
         sessionHasVehicleButton = false
         pictureInPicture.stop { [weak self] in
             guard let self, !self.running else { return }
@@ -2458,7 +2469,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func autoRestartCarPlay(reason: String) {
         guard running, modeControl.selectedSegmentIndex == 1 else { return }
         if let last = lastAutoRestartAt, Date().timeIntervalSince(last) < 30 {
-            log("[MEDIA-HEALTH] 自动重启去重（30秒内已重启），跳过：\(reason)"); return
+            guard let recovery = projectionRecoveryID else { return }
+            log("[MEDIA-HEALTH] 完整重启限频，等待30秒间隔：\(reason)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(1, 30 - Date().timeIntervalSince(last))) { [weak self] in
+                guard let self, self.projectionRecoveryID == recovery else { return }
+                self.autoRestartCarPlay(reason: reason)
+            }
+            return
         }
         lastAutoRestartAt = Date()
         restartCarPlay(reason: reason)
@@ -3017,11 +3034,11 @@ extension ReceiverViewController {
         callTestPrompt.numberOfLines = 0
         callTestPrompt.font = .preferredFont(forTextStyle: .title3)
         callTestPrompt.adjustsFontForContentSizeCategory = true
-        if callTestStep == nil, callTestReport.isEmpty {
+        if callTestStep == nil, callTestReport.isEmpty, callTestObservation.isEmpty {
             let settings = UserDefaults.standard
             if !wiredAudioActive || outputMode != .carLifeWired {
                 callTestPrompt.text = "先选 CarLife 有线（USB），声音出口选自动或 MyLife（有线）。"
-            } else if !phoneMicrophoneEnabled || settings.integer(forKey: "duylCallPlan") != 2
+            } else if !phoneMicrophoneEnabled || (settings.object(forKey: "duylCallPlan") as? Int ?? 2) != 2
                         || settings.integer(forKey: "duylCallDownlinkChannel") != 0 {
                 callTestPrompt.text = "请返回声音设置，打开麦克风，选择方案 2 和自动 ch5，再接通微信。"
             } else if !carLifeConnected {
@@ -3062,12 +3079,23 @@ extension ReceiverViewController {
                 controls.append(.action("清空人工记录并重新测试", icon: ("arrow.counterclockwise", .systemGray)) { [weak self] in
                     self?.runCallTest(.resetChecks)
                 })
-                if !self.callTestReport.isEmpty {
+                if !self.callTestReport.isEmpty || !self.callTestObservation.isEmpty {
                     controls.insert(.action("分享检测报告", icon: ("square.and.arrow.up", .systemBlue)) { [weak self] in
                         guard let self else { return }
                         let file = FileManager.default.temporaryDirectory.appendingPathComponent("DuylCarPlay-通话检测.txt")
                         do {
-                            try self.callTestReport.write(to: file, atomically: true, encoding: .utf8)
+                            var report = self.appBuildLabel + "\n"
+                            if !self.callTestObservation.isEmpty {
+                                report += self.callTestObservation + "\n"
+                                for check in CallProbeCheck.allCases {
+                                    if let value = self.callTestManualResults[check] {
+                                        report += "\(check.title)=\(value == 1 ? "正常" : "异常")\n"
+                                    }
+                                }
+                                if !self.callTestReport.isEmpty { report += "\n以下为此前的分组报告：\n" }
+                            }
+                            report += self.callTestReport
+                            try report.write(to: file, atomically: true, encoding: .utf8)
                             self.presentShareSheet(for: file)
                         } catch { self.alert("报告导出失败", error.localizedDescription) }
                     }, at: 0)
@@ -3095,26 +3123,35 @@ extension ReceiverViewController {
     private func runCallTest(_ action: CallProbeAction) {
         if case .resetChecks = action {
             callTestReport = ""
+            callTestObservation = ""
             callTestManualResults.removeAll()
             (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
         }
         receiver.callTest(action) { [weak self] status in
             guard let self else { return }
+            let hadReport = !self.callTestReport.isEmpty || !self.callTestObservation.isEmpty
             let changed = self.callTestStep != status.step
             let waitingChanged = self.callTestWaitingForSubmit != status.waitingForSubmit
             let manual = status.manualChecks.reduce(into: [CallProbeCheck: Int]()) { result, item in
                 if let check = CallProbeCheck(rawValue: item.key) { result[check] = item.value ? 1 : 0 }
             }
-            let manualChanged = self.callTestManualResults != manual
+            let preserveManual = status.step == nil && status.report.isEmpty && manual.isEmpty
+            let manualChanged = !preserveManual && self.callTestManualResults != manual
             self.callTestStep = status.step
             self.callTestWaitingForSubmit = status.waitingForSubmit
-            self.callTestManualResults = manual
+            if !preserveManual { self.callTestManualResults = manual }
             self.callTestPrompt.text = status.prompt
-            self.callTestDetail.text = status.step == nil && status.report.isEmpty && !self.callTestReport.isEmpty
-                ? "这次尚未开始。分享按钮仍对应上一次的报告。" : status.detail
+            self.callTestDetail.text = status.detail
+            if !status.observation.isEmpty {
+                let route = AVAudioSession.sharedInstance().currentRoute
+                let ports = "本 App 输入=\(route.inputs.map { $0.portType.rawValue }) 输出=\(route.outputs.map { $0.portType.rawValue })"
+                self.log("[通话检测] \(self.appBuildLabel) \(ports)")
+                self.callTestObservation = status.observation + "\n" + ports
+            } else if status.step != nil { self.callTestObservation = "" }
             if !status.report.isEmpty { self.callTestReport = status.report }
             else if status.step != nil { self.callTestReport = "" }
-            if changed || waitingChanged || manualChanged { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
+            let hasReport = !self.callTestReport.isEmpty || !self.callTestObservation.isEmpty
+            if changed || waitingChanged || manualChanged || hadReport != hasReport { (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload() }
         }
     }
 

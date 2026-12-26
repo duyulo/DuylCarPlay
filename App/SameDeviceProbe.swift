@@ -69,6 +69,13 @@ final class SameDeviceProbe {
             }
         } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
     }
+    /// 复用仍在监听的本机端口，车机 USB 会话由接收端继续持有。
+    func restartWiredProjection() -> Bool {
+        guard active, expectsLocalControl, let configuration, configuration.carLifeWiredEnabled,
+              let identity else { return false }
+        start(configuration: configuration, identity: identity)
+        return active
+    }
     func stop() {
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
