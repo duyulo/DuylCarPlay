@@ -461,7 +461,8 @@ struct CarLifeAudioSmoke {
         test(.stop)
         advance(to: 137)
         precondition(status.prompt.contains("自动复查") && !meter.testing)
-        precondition(cmd.frames.count == commands && cmd.frames.last?.id == 65571 && cmd.frames.last?.stamp == 0)
+        // 有线方案B通话收尾在 65571 后补 VR=0 模块表 65574（1.11.11）。
+        precondition(cmd.frames.count == commands && cmd.frames.last?.id == (wired ? 65574 : 65571) && (wired || cmd.frames.last?.stamp == 0))
         test(.start)
         session.close(reason: "检测测试结束")
         advance(to: 141)
