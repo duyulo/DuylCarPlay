@@ -99,6 +99,7 @@ struct CarLifeAudioSmoke {
         let modules = try CarLifeProto(parsing: cmd.frames.last!.payload).messages(2)
         precondition(modules.contains { $0.number(1) == 4 && $0.number(2) == 0 })
 
+        now = 10
         try receive(98344, Data([8, 4, 16, 0]))
         precondition(controls.isEmpty)
         for _ in 0..<2 { try receive(98344, Data([8, 3, 16, 0])) }
@@ -106,7 +107,7 @@ struct CarLifeAudioSmoke {
         precondition(controls == [.pause] && music.ids == [196609, 196614, 196610])
         try receive(98344, Data([8, 3, 16, 1]))
         session.audio(.pcm(song, packet, peak: 0))
-        precondition(music.ids.suffix(2) == [196609, 196614] && controls == [.pause])
+        precondition(music.ids.suffix(2) == [196609, 196614] && controls == [.pause, .play])
         let manual = stream("telephony", 3)
         session.audio(.pcm(manual, packet, peak: 257))
         session.audio(.ended(song))
@@ -118,7 +119,7 @@ struct CarLifeAudioSmoke {
         try receive(425992, Data([8, 31]), channel: 6)
         session.audio(.pcm(song, packet, peak: 0))
         try receive(425992, Data([8, 31]), channel: 6)
-        precondition(controls == [.pause, .pause, .play])
+        precondition(controls == [.pause, .play, .pause, .play])
         try receive(98344, Data([8, 3, 16, 0]))
         session.audio(.ended(song))
         let next = stream("media")

@@ -1004,14 +1004,23 @@ final class CarLifeSession {
             if message.id == 98344, authenticated, let status = try? proto(),
                status.number(1) == 3, let value = status.number(2) {
                 if value == 0 {
-                    if openAudio[.music]?.stream.role == .media {
+                    // 通话 END 后车机会迟到上报一次 module3=0；此时
+                    // 已没有电话占用，不能把刚重建的音乐再次暂停。
+                    let callJustEnded = lastCallEndedAt.map { audioTime() - $0 < 3 } ?? false
+                    if liveCall == nil && callJustEnded {
+                        log?("[音频] 忽略通话结束后的迟到音乐失焦")
+                    } else if openAudio[.music]?.stream.role == .media {
                         musicHeld = true
                         endAudio(.music, reason: "车机失去音乐焦点")
                         onControl?(.pause)
                     }
                 } else if musicHeld {
                     musicHeld = false
-                    log?("[音频] 车机恢复音乐焦点，允许音乐重新开流")
+                    // 车机失焦时我们主动暂停了媒体；仅清除标记不会让
+                    // iOS 播放器自动恢复，导致挂断后一直无声。焦点恢复
+                    // 时只补一次播放 HID，下一次媒体 SETUP 仍由车机发起。
+                    onControl?(.play)
+                    log?("[音频] 车机恢复音乐焦点，已发送播放并允许音乐重新开流")
                 }
             }
             // 1.7.2 statistic chain default (v171-log.md): Baidu
@@ -1383,7 +1392,10 @@ final class CarLifeSession {
         }
         let sent = !carMicOpen || send(1, 65571, wireType: 0)
         carMicOpen = false
-        if !preserveCallState { streamMic = false; plan2CallActive = false }
+        if !preserveCallState {
+            streamMic = false; plan2CallActive = false
+            if isCall { sendModuleStatus(force: true); log?("[CALL-STATE] 方案B通话收尾：更新模块表 VR=0") }
+        }
         log?("[车机麦 B] 关麦 type0 成功=\(sent) 停流恢复=\(preserveCallState)")
         return sent
     }
@@ -1807,6 +1819,14 @@ final class CarLifeSession {
             if stream.role == .telephony {
                 if liveCall?.id != stream.id { finishProbe("通话流已替换", restore: false) }
                 carMicFallbackA = false
+                // speechRecognition→telephony 在同一连接上会留下旧的
+                // ch5 开麦租约。先关再开，确保新电话流拿到新一代车机
+                // 麦通道，避免只收到一帧静音后回退到错误的单向路由。
+                if wired, streamMic, carMicOpen {
+                    _ = applyStreamMic(false, isCall: true, preserveCallState: true)
+                    _ = applyStreamMic(true, isCall: true, preserveCallState: true)
+                    log?("[CALL-TX] telephony 建流重置 ch5 车机麦租约")
+                }
                 liveCall = stream
                 if !phoneCallKitObserved {
                     legacyPhoneActive = true
@@ -1825,6 +1845,14 @@ final class CarLifeSession {
                 log?("[通话实况] \(lastCallSummary)")
                 lastCallEndedAt = audioTime()
                 liveCall = nil
+                // 车机可能在通话期间丢失媒体焦点，而恢复通知只会
+                // 由车机再次上报 module3=1。电话结束时若本会话曾
+                // 主动暂停音乐，立即补播放，避免焦点恢复帧缺失时永久静音。
+                if musicHeld {
+                    musicHeld = false
+                    onControl?(.play)
+                    log?("[音频] 通话结束收尾：恢复被通话暂停的音乐")
+                }
                 if !phoneCallKitObserved {
                     legacyPhoneActive = phoneActivityActive
                     flushLegacyPhoneNotice()
